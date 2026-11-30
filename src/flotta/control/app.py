@@ -20,6 +20,10 @@ its memory*, and a dashboard that shows a fleet should not carry that.
 sweeping and nothing about the fleet's contents, and a liveness probe cannot
 hold a credential.
 
+`/public/founding` is open too. It reports how many Founding Studio places
+are taken, how many remain, and the total of five. It names no org and no
+person. The marketing site reads it with GET.
+
 The bind guard survives, with a smaller job. It used to mean "there is no way
 to authenticate this, so do not expose it"; it now means "auth is not
 configured, so do not expose it". Copying Hermes's own gate was deliberate: M3
@@ -781,6 +785,7 @@ def create_app(
     """
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
+    from flotta.founding import FoundingCors, SpotsCache
     from flotta.mail import (
         DECLINE_REASON_MAX,
         Message,
@@ -1403,6 +1408,8 @@ def create_app(
 
     app = FastAPI(title="Flotta control plane", lifespan=lifespan)
     app.state.loop_state = state
+    app.state.founding_spots = SpotsCache()
+    app.add_middleware(FoundingCors)
 
     @app.exception_handler(LimitReachedError)
     def _limit_reached(_request: Request, exc: LimitReachedError) -> Any:
@@ -1490,6 +1497,36 @@ def create_app(
                 "reconcile_loop": loop,
             },
             status_code=200 if healthy else 503,
+        )
+
+    def _read_founding_spots() -> dict[str, int]:
+        """The public count, from the same query the cap uses."""
+        from flotta.founding import spots
+
+        store = store_factory()
+        try:
+            return spots(store.founding_taken())
+        finally:
+            store.close()
+
+    @app.get("/public/founding")
+    def public_founding(request: Request) -> Any:
+        """How many Founding Studio places are left.
+
+        No credential. The body is taken, remaining and total, and nothing
+        else. taken is how many founding orgs are approved, the same count
+        the cap enforces. remaining is never negative. A browser on the
+        marketing site may read this with GET. The answer is reused for a
+        few seconds, and the sign-up still counts under its own lock.
+        """
+        from fastapi.responses import JSONResponse
+
+        from flotta.founding import FOUNDING_SPOTS_CACHE_S
+
+        body = request.app.state.founding_spots.get(_read_founding_spots)
+        return JSONResponse(
+            body,
+            headers={"Cache-Control": f"public, max-age={FOUNDING_SPOTS_CACHE_S}"},
         )
 
     # -- orgs and clients (M11.7) ------------------------------------------

@@ -137,6 +137,9 @@ OPEN_ROUTES = frozenset(
         # What a visitor may know of the operator's templates before signing up
         # (FLOTTA-269): whether each is offered and what it sets up, never its words.
         "public_agent_templates",
+        # Three numbers for the marketing site: how many Founding Studio places
+        # are taken. Never an org, a person, or an email.
+        "public_founding",
     }
 )
 

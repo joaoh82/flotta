@@ -541,3 +541,71 @@ def test_two_founding_approvals_cannot_both_take_the_last_place(pg_store):
         if pg_store.get_org(f"last-{index}").status == "pending"
     )
     assert pending.trial_from is None
+
+
+def test_the_public_founding_count_matches_the_cap_on_postgres(pg_store):
+    """`GET /public/founding` is `_founding_count` on Postgres, with no credential.
+
+    Pending, declined and a studio org are not places. An approved founding
+    org counts during its trial (`price_until` is empty) and still counts
+    after it is suspended. The body is the three numbers and nothing else.
+    """
+    from fastapi.testclient import TestClient
+
+    from flotta.control.test_sign_in import _app
+    from flotta.founding import FOUNDING_CAP, Attribution, spots
+
+    pg_store.sign_up(
+        "pending@example.com",
+        "pending-pg",
+        "Pending Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    pg_store.sign_up(
+        "declined@example.com",
+        "declined-pg",
+        "Declined Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    assert pg_store.decide_org("declined-pg", approve=False).status == "declined"
+    pg_store.sign_up(
+        "studio@example.com",
+        "studio-pg",
+        "Studio Agency",
+        attribution=Attribution(plan="studio", interval="month"),
+    )
+    pg_store.decide_org("studio-pg", approve=True)
+    pg_store.sign_up(
+        "founding@example.com",
+        "founding-pg",
+        "Founding Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    approved = pg_store.decide_org("founding-pg", approve=True)
+    assert approved.price_until is None
+    pg_store.suspend_org("founding-pg")
+    assert pg_store.founding_taken() == pg_store._founding_count() == 1
+
+    with TestClient(_app(pg_store._url)) as client:
+        answer = client.get("/public/founding")
+    assert answer.status_code == 200
+    assert (
+        answer.json()
+        == spots(1)
+        == {
+            "taken": 1,
+            "remaining": FOUNDING_CAP - 1,
+            "total": FOUNDING_CAP,
+        }
+    )
+    assert set(answer.json()) == {"taken", "remaining", "total"}
+    for secret in (
+        "pending@example.com",
+        "declined@example.com",
+        "founding@example.com",
+        "pending-pg",
+        "founding-pg",
+        "Pending Agency",
+        "Founding Agency",
+    ):
+        assert secret not in answer.text

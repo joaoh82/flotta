@@ -3328,6 +3328,15 @@ class FleetStore:
 
         return self._founding_count() < FOUNDING_CAP
 
+    def founding_taken(self) -> int:
+        """How many founding places are taken.
+
+        The same count the cap enforces (`_founding_count`): approved founding
+        orgs, including ones later suspended or closed. Pending and declined
+        orgs are not in it. `GET /public/founding` reports this number.
+        """
+        return self._founding_count()
+
     def _emit_signup(self, created: tuple[User, Org, Membership]) -> None:
         """`signup_completed`, after the org is committed. Never fails the sign-up."""
         user, org, _membership = created
