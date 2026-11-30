@@ -609,3 +609,40 @@ def test_the_public_founding_count_matches_the_cap_on_postgres(pg_store):
         "Founding Agency",
     ):
         assert secret not in answer.text
+
+
+def test_the_public_read_stops_a_slow_query_and_leaves_the_pool(pg_store):
+    """A 2s statement timeout cancels the count's connection and no other.
+
+    The connection is not reused, so the limit ends with it. A later open of
+    the same database waits as long as it always has.
+    """
+    import time
+
+    from flotta import db
+    from flotta.founding import FOUNDING_SPOTS_DB_TIMEOUT_S
+    from flotta.store import FleetStore
+
+    started = time.monotonic()
+    store = FleetStore(
+        pg_store._url,
+        prepare=False,
+        reuse=False,
+        connect_timeout=FOUNDING_SPOTS_DB_TIMEOUT_S,
+        statement_timeout_ms=int(FOUNDING_SPOTS_DB_TIMEOUT_S * 1000),
+    )
+    try:
+        with pytest.raises(Exception) as caught:
+            store._conn.execute("SELECT pg_sleep(5)")
+    finally:
+        store.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.5, elapsed
+    assert "timeout" in str(caught.value).lower()
+
+    plain = db.connect(pg_store._url, reuse=True)
+    try:
+        show = plain.execute("SHOW statement_timeout").fetchone()["statement_timeout"]
+    finally:
+        plain.close()
+    assert show in {"0", "0ms"}, show

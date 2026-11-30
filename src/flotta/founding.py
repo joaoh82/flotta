@@ -14,7 +14,9 @@ five approved founding orgs is the whole offer.
 
 `GET /public/founding` reports that count as taken, remaining and total.
 The marketing site reads it. The number is cached for a few seconds in the
-process that serves it. An approval does not read that cache.
+process that serves it. An approval does not read that cache. The read waits
+a couple of seconds for the database, and a failure answers 503 rather than
+an old count.
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ FOUNDING_CAP = 5
 #: How long one process may reuse `GET /public/founding`, in seconds.
 #: The sign-up and the approval count under the orgs lock and do not read it.
 FOUNDING_SPOTS_CACHE_S = 5
+#: How long that read waits for a connection, and again for the count, in
+#: seconds. Other routes keep the pool's own timeouts. A failure is not stored.
+FOUNDING_SPOTS_DB_TIMEOUT_S = 2
 #: Browsers on the marketing site. The web app (app.flotta.dev) is not here.
 #: `www` is an alias of the site host. Local stand-ins are http only, any port.
 MARKETING_ORIGINS = frozenset(
@@ -251,7 +256,8 @@ class SpotsCache:
     """One process's copy of the public count, reused for a few seconds.
 
     The cap does not read this. A load that raises is not stored, so a failed
-    read is tried again on the next request. Callers get a copy.
+    read is tried again on the next request, and an expired count is not
+    served in its place. Callers get a copy.
     """
 
     def __init__(self, ttl_s: float = FOUNDING_SPOTS_CACHE_S) -> None:

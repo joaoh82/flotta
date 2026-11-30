@@ -21,6 +21,7 @@ from flotta.control.test_sign_in import _app
 from flotta.founding import (
     FOUNDING_CAP,
     FOUNDING_SPOTS_CACHE_S,
+    FOUNDING_SPOTS_DB_TIMEOUT_S,
     MARKETING_ORIGINS,
     Attribution,
     SpotsCache,
@@ -362,6 +363,102 @@ def test_the_spots_cache_serves_one_read_and_drops_a_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="db"):
         cache.get(boom)
     assert cache.get(load) == spots(3)
+
+
+def test_a_database_error_is_503_and_a_fresh_count_is_still_served(api, monkeypatch):
+    """A stuck read answers 503. A count from the last few seconds is still served.
+
+    The failure is not kept, so the next read tries again. The body of the
+    503 is one word and nothing the database might have been holding.
+    """
+    assert FOUNDING_SPOTS_DB_TIMEOUT_S == 2
+    clock = {"now": 2_000.0}
+    monkeypatch.setattr("flotta.founding._monotonic", lambda: clock["now"])
+    real = FleetStore.founding_taken
+    state = {"fail": False}
+
+    def maybe(self):
+        if state["fail"]:
+            raise RuntimeError("secret-org@example.com")
+        return real(self)
+
+    monkeypatch.setattr(FleetStore, "founding_taken", maybe)
+    first = api.get("/public/founding")
+    assert first.status_code == 200
+    assert first.json() == {"taken": 0, "remaining": 5, "total": 5}
+
+    state["fail"] = True
+    clock["now"] = 2_000.0 + FOUNDING_SPOTS_CACHE_S - 0.1
+    cached = api.get("/public/founding", headers={"Origin": "https://flotta.dev"})
+    assert cached.status_code == 200
+    assert cached.json() == first.json()
+    assert cached.headers["access-control-allow-origin"] == "https://flotta.dev"
+
+    clock["now"] = 2_000.0 + FOUNDING_SPOTS_CACHE_S
+    failed = api.get("/public/founding", headers={"Origin": "https://flotta.dev"})
+    assert failed.status_code == 503
+    assert failed.json() == {"detail": "unavailable"}
+    assert failed.headers["cache-control"] == "public, max-age=5"
+    assert failed.headers["access-control-allow-origin"] == "https://flotta.dev"
+    assert "secret-org@example.com" not in failed.text
+    assert "taken" not in failed.json()
+    # The failure was not stored, so the same moment tries the database again.
+    assert api.get("/public/founding").status_code == 503
+
+    state["fail"] = False
+    recovered = api.get("/public/founding")
+    assert recovered.status_code == 200
+    assert recovered.json() == {"taken": 0, "remaining": 5, "total": 5}
+
+
+def _busy_timeout(store) -> int:
+    row = store._conn.execute("PRAGMA busy_timeout").fetchone()
+    return int(row["timeout"])
+
+
+def test_the_public_bound_is_this_connection_only(tmp_path):
+    """A 2s busy wait stays on the connection that asked for it."""
+    path = tmp_path / "fleet.db"
+    with FleetStore(path) as store:
+        assert _busy_timeout(store) == 5000
+    with FleetStore(path, connect_timeout=FOUNDING_SPOTS_DB_TIMEOUT_S) as store:
+        assert _busy_timeout(store) == 2000
+    with FleetStore(path) as plain:
+        assert _busy_timeout(plain) == 5000
+        plain.bound_public_read(FOUNDING_SPOTS_DB_TIMEOUT_S)
+        assert _busy_timeout(plain) == 2000
+    with FleetStore(path) as after:
+        assert _busy_timeout(after) == 5000
+
+
+def test_the_public_count_opens_off_the_pool(monkeypatch):
+    """The control plane's factory bounds that one open and leaves the pool alone."""
+    from flotta.control import app as control_app
+    from flotta.db import DatabaseError
+
+    seen: list[tuple[tuple, dict]] = []
+
+    def fake_connect(*args, **kwargs):
+        seen.append((args, kwargs))
+        raise DatabaseError("down")
+
+    monkeypatch.setattr("flotta.store.db.connect", fake_connect)
+    monkeypatch.setattr(control_app, "postgres_target", lambda: "postgres://db.example/flotta")
+
+    with pytest.raises(DatabaseError, match="down"):
+        control_app._store_factory()
+    assert seen[-1][1]["reuse"] is True
+    assert seen[-1][1]["connect_timeout"] is None
+
+    seen.clear()
+    token = control_app._public_read_timeout.set(FOUNDING_SPOTS_DB_TIMEOUT_S)
+    try:
+        with pytest.raises(DatabaseError, match="down"):
+            control_app._store_factory()
+    finally:
+        control_app._public_read_timeout.reset(token)
+    assert seen[-1][1]["reuse"] is False
+    assert seen[-1][1]["connect_timeout"] == FOUNDING_SPOTS_DB_TIMEOUT_S
 
 
 def test_a_burst_loads_the_count_once():
