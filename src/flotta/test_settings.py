@@ -84,6 +84,11 @@ def test_every_catalogued_setting_actually_changes_something():
         # agency is told how much of its allowance is left (FLOTTA-250).
         "FLOTTA_ARCHITECT_MODEL",
         "FLOTTA_ARCHITECT_MONTHLY_EUR",
+        # Read by `settings.topics_monthly_eur_nano`, through `layered`, in
+        # `topics.admit` before each call that groups an agency's clients' asks
+        # (FLOTTA-283): `control/test_topics_api.py` sets it and sees a run
+        # end `capped` with no call sent.
+        "FLOTTA_TOPICS_MONTHLY_EUR",
         # Read by `provision.resolve_closed_retention_days`, through `layered`,
         # in every loop sweep (`purge_closed_orgs`) and in `/api/orgs`'s
         # `purge_after` (FLOTTA-224): how long a closed org's rows are kept.

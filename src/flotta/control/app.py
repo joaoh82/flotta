@@ -1357,6 +1357,7 @@ def create_app(
         handoff_notices: asyncio.Task | None = None
         runs: asyncio.Task | None = None
         pulls_task: asyncio.Task | None = None
+        asks_task: asyncio.Task | None = None
         if warm_release_cache is not None:
             # On its own thread: startup does not wait for it, and a lookup
             # that fails costs the first panel a wait, which is what it cost
@@ -1395,6 +1396,11 @@ def create_app(
             pulls_task = asyncio.create_task(
                 run_pull_request_loop(store_factory, token_for=_sweep_token, fetch=_github_fetch)
             )
+            # Each agency's clients' asks, grouped into topics once a day
+            # (FLOTTA-283). Its own task: a model's answer never holds up a sweep.
+            from flotta.topics import run_topics_loop
+
+            asks_task = asyncio.create_task(run_topics_loop(store_factory, run=_topics_run))
             if carry_run is not None:
                 from flotta.runner import run_run_loop
 
@@ -1435,6 +1441,12 @@ def create_app(
                 pulls_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pulls_task
+            if asks_task is not None:
+                asks_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asks_task
+            if "client" in topics_state:
+                await topics_state["client"].aclose()
 
     app = FastAPI(title="Flotta control plane", lifespan=lifespan)
     app.state.loop_state = state
@@ -10151,6 +10163,210 @@ def create_app(
             return {"box": _box_dict(_scoped_box(store, token, box.id)), **result}
         finally:
             store.close()
+
+    # -- what people ask (FLOTTA-283, `flotta.topics`) -----------------------------
+    #
+    # An agency's clients' asks, grouped into topics once a day by a model the
+    # fleet pays for. These routes are the agency's own: never a client's
+    # people, who are told there is no such org.
+
+    topics_state: dict[str, Any] = {}
+
+    async def _topics_run(org_id: str) -> str:
+        """One org's daily run, with this process's key and endpoint for the call."""
+        import json as jsonlib
+        import os
+        import uuid
+
+        import httpx
+
+        from flotta import architect, topics
+        from flotta.gateway import app as gateway
+        from flotta.inference import is_openrouter
+
+        provider_key = (os.environ.get(architect.KEY_ENV) or "").strip()
+        base_url = (os.environ.get("FLOTTA_MODEL_BASE_URL") or "").strip().rstrip("/")
+        reported = is_openrouter(base_url)
+
+        async def send(payload: dict[str, Any], admitted: topics.Admitted) -> tuple[int, Any]:
+            if "client" not in topics_state:
+                topics_state["client"] = httpx.AsyncClient(
+                    transport=architect_transport, timeout=topics.TIMEOUT_S, trust_env=False
+                )
+            raw = jsonlib.dumps(payload).encode()
+            response = await topics_state["client"].post(
+                f"{base_url}/chat/completions",
+                content=raw,
+                headers={
+                    "authorization": f"Bearer {provider_key}",
+                    "content-type": "application/json",
+                    "accept-encoding": "identity",
+                },
+            )
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            usage = body.get("usage") if isinstance(body, dict) else None
+            counted = gateway._reported(usage)
+            answered = response.status_code == 200
+            if counted is not None:
+                tokens = counted
+            elif answered:
+                # An answer with no count is priced from its size: never free.
+                tokens = (
+                    gateway._estimated_tokens(len(raw)),
+                    gateway._estimated_tokens(len(response.content)),
+                    0,
+                )
+            else:
+                tokens = (0, 0, 0)
+
+            def write() -> None:
+                store = store_factory()
+                try:
+                    store.record_architect_usage(
+                        org=org_id,
+                        user_id="",
+                        model=admitted.model,
+                        upstream="openrouter" if reported else "custom",
+                        tokens_in=tokens[0],
+                        tokens_out=tokens[1],
+                        tokens_cached=tokens[2],
+                        idempotency_key=uuid.uuid4().hex,
+                        eur_per_usd=admitted.eur_per_usd,
+                        status=response.status_code,
+                        estimated=counted is None and answered,
+                        reported_cost_nano=gateway._reported_cost(usage) if reported else None,
+                        now=datetime.now(UTC),
+                        purpose=topics.PURPOSE,
+                    )
+                finally:
+                    store.close()
+
+            await asyncio.to_thread(write)
+            return response.status_code, body
+
+        return await topics.run_for_org(
+            store_factory,
+            org_id,
+            send=send if provider_key and base_url else None,
+            cost_is_reported=reported,
+        )
+
+    #: One org's run, as the loop calls it: also what a test calls.
+    app.state.group_asks = _topics_run
+
+    @app.get("/api/orgs/{org_id}/topics")
+    def org_topics(
+        org_id: str,
+        days: int = 30,
+        client: str | None = None,
+        box: str | None = None,
+        token: Token | None = needs_read,
+    ) -> Any:
+        """What an org's clients' people asked its agents, grouped by topic,
+        over the last `days` (7, 30 or 90), most asked first.
+
+        For the agency's own people: an owner or a member. A client's person is
+        told there is no such org, and no token reads another org's.
+
+        - `asks` is every ask in the period, `unmatched` the ones under no
+          topic, `people` how many different people asked, and `enough` whether
+          that is enough asks to say what is asked most.
+        - Each topic has its `name`, an `example` (one ask, short, in the
+          person's words), `asked` and `asked_before` (the period before, for a
+          trend), `people`, and `boxes`, most first: `{box_id, box_name,
+          box_display_name, client, asked}`.
+        - `?client=` and `?box=` keep only one client's or one agent's asks.
+        - `read_at` is when the asks were last read and grouped, and `outcome`
+          how that went (`flotta.topics.run_for_org`): `capped` is an agency
+          whose allowance for the month is used, whose topics are from before.
+        - `on` is the agency's switch (`PUT`). Off, there is nothing to list.
+        """
+        _agency_of(token, org_id)
+        from flotta import topics
+
+        try:
+            period = topics.check_days(days)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            return {
+                "org": org_id,
+                **topics.report(
+                    store, org_id, days=period, now=datetime.now(UTC), client=client, box=box
+                ),
+            }
+        finally:
+            store.close()
+
+    @app.get("/api/orgs/{org_id}/topics/{topic_id}/asks")
+    def org_topic_asks(
+        org_id: str,
+        topic_id: str,
+        days: int = 30,
+        client: str | None = None,
+        box: str | None = None,
+        token: Token | None = needs_read,
+    ) -> Any:
+        """The newest asks under one topic, with what each person said: up to
+        50 of `{run_id, box_id, client, asked_at, said}`. The agency's own
+        people only, as the topics are; `said` is the start of the message, as
+        a run's prompt is."""
+        _agency_of(token, org_id)
+        from flotta import topics
+
+        try:
+            period = topics.check_days(days)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            topic = next((t for t in store.org_topics(org_id) if t.id == topic_id), None)
+            if topic is None:
+                raise HTTPException(status_code=404, detail=f"no topic {topic_id!r}")
+            asks = store.asks_of_topic(
+                org_id,
+                topic.id,
+                since=datetime.now(UTC) - timedelta(days=period),
+                client=client,
+                box=box,
+            )
+        finally:
+            store.close()
+        for ask in asks:
+            ask["said"] = topics.clipped(topics.own_words(ask["said"]), 400)
+        return {"topic": {"id": topic.id, "name": topic.name}, "asks": asks}
+
+    @app.put("/api/orgs/{org_id}/topics")
+    def put_org_topics(org_id: str, body: dict[str, Any], token: Token | None = needs_admin) -> Any:
+        """Turn "what people ask" on or off for an org: `{"on": false}`. Its owner's.
+
+        Off stops the grouping and its model calls, and deletes what was kept:
+        the topics and each ask's row. The conversations themselves are runs,
+        and are untouched. On again starts from the runs there are.
+        """
+        _admin_of(token, org_id)
+        on = body.get("on")
+        if not isinstance(on, bool):
+            raise HTTPException(status_code=422, detail='expected {"on": true} or {"on": false}')
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            store.set_topics_on(org_id, on)
+        finally:
+            store.close()
+        _log.info(
+            "what people ask: %s for %s, by %s",
+            "on" if on else "off",
+            org_id,
+            token.subject if token is not None else "operator",
+        )
+        return {"org": org_id, "on": on}
 
     # -- the Architect (FLOTTA-250, `flotta.architect`) ---------------------------
     #

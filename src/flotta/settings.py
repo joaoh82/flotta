@@ -99,6 +99,8 @@ SPEND_CEILING_EUR_DEFAULT = "500"
 #: (FLOTTA-250). The fleet pays for them, so this is what one agency's
 #: Architect can cost its operator at most, give or take a call in flight.
 ARCHITECT_MONTHLY_EUR_DEFAULT = "10"
+#: What grouping one org's clients' asks into topics may cost in a month (FLOTTA-283).
+TOPICS_MONTHLY_EUR_DEFAULT = "2"
 
 #: Every setting the fleet exposes. Adding one here is what makes it settable —
 #: there is deliberately no way to write a key that is not in this list.
@@ -254,6 +256,19 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         kind="money",
         default=ARCHITECT_MONTHLY_EUR_DEFAULT,
+    ),
+    Setting(
+        key="FLOTTA_TOPICS_MONTHLY_EUR",
+        label='"What people ask": monthly allowance',
+        help=(
+            'Euros of model calls each agency\'s "What people ask" may use in a '
+            "calendar month: once a day its clients' asks are grouped into topics, "
+            "on the fleet's own model key and the Architect's model. An agency "
+            "that has used it keeps the topics it has, and its asks are grouped "
+            "again next month. It is not billed to the agency."
+        ),
+        kind="money",
+        default=TOPICS_MONTHLY_EUR_DEFAULT,
     ),
     Setting(
         key="FLOTTA_CLOSED_RETENTION_DAYS",
@@ -535,6 +550,17 @@ def architect_monthly_eur_nano(store: Any, env: Mapping[str, str] | None = None)
         layered(store, env).get("FLOTTA_ARCHITECT_MONTHLY_EUR"),
         "FLOTTA_ARCHITECT_MONTHLY_EUR",
         ARCHITECT_MONTHLY_EUR_DEFAULT,
+    )
+
+
+def topics_monthly_eur_nano(store: Any, env: Mapping[str, str] | None = None) -> int:
+    """What grouping each org's clients' asks into topics may cost in a calendar
+    month, in euro nanos (FLOTTA-283). Never zero and never missing, like the
+    Architect's: an agency turns "What people ask" off with its own switch."""
+    return _positive_eur_nano(
+        layered(store, env).get("FLOTTA_TOPICS_MONTHLY_EUR"),
+        "FLOTTA_TOPICS_MONTHLY_EUR",
+        TOPICS_MONTHLY_EUR_DEFAULT,
     )
 
 

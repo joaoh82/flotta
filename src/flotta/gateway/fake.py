@@ -31,6 +31,8 @@ _WORDS = ("Hello", " from", " the", " fake", " upstream")
 #: follow-ups; a test holds the two together. Written out so this module, which
 #: the gateway's own suite imports, needs nothing of the control plane's.
 _NEXT_STEPS = "flotta:next-steps"
+#: And of a call that groups asks into topics (`flotta.topics.MARK`).
+_TOPICS = "flotta:topics"
 _FOLLOW_UPS = ("Tell me more about that", "\nWhat should I do first?", "\nCan you give an example?")
 
 
@@ -173,6 +175,9 @@ def _decide(body: dict[str, Any]) -> tuple[tuple[str, ...], list[dict[str, Any]]
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
     first = messages[0] if messages and isinstance(messages[0], dict) else {}
+    if first.get("role") == "system" and _text_of(first.get("content")).startswith(_TOPICS):
+        # A call to group asks into topics (FLOTTA-283): JSON, as a model is asked for.
+        return (_grouped(_text_of(last.get("content"))),), []
     if first.get("role") == "system" and _text_of(first.get("content")).startswith(_NEXT_STEPS):
         # A call for follow-ups (FLOTTA-282): three lines, as a model is asked for.
         return _FOLLOW_UPS, []
@@ -199,6 +204,38 @@ def _decide(body: dict[str, Any]) -> tuple[tuple[str, ...], list[dict[str, Any]]
                 }
             ]
     return _WORDS, []
+
+
+def _grouped(listed: str) -> str:
+    """Asks put under topics the way the stand-in can: by their first two words.
+
+    "Move a visit for Ana" and "Move a visit to Friday" are one topic, named
+    for those words, unless a topic that exists already starts with them.
+    Enough to see "what people ask" fill for $0.
+    """
+    existing: dict[str, str] = {}
+    groups: dict[str, list[int]] = {}
+    asks = False
+    for line in listed.splitlines():
+        line = line.strip()
+        if line == "Asks:":
+            asks = True
+        elif not asks and line.startswith("- "):
+            existing[" ".join(line[2:].lower().split()[:2])] = line[2:]
+        elif asks:
+            number, dot, said = line.partition(". ")
+            if dot and number.isdigit():
+                groups.setdefault(" ".join(said.lower().split()[:2]), []).append(int(number))
+    topics = [
+        {
+            "name": existing.get(key) or key.capitalize(),
+            "asks": numbers,
+            "example": numbers[0],
+        }
+        for key, numbers in groups.items()
+        if key and (len(numbers) > 1 or key in existing)
+    ]
+    return json.dumps({"topics": topics})
 
 
 def _arguments(schema: dict[str, Any], text: str) -> dict[str, Any]:

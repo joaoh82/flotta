@@ -1407,3 +1407,122 @@ def test_a_persons_turns_are_read_out_of_the_agents_newest_only(store, box):
 
     assert store.chat_turns_by(box.id, "ana", scan=3) == []
     assert len(store.chat_turns_by(box.id, "ana", scan=4)) == 1
+
+
+# -- what people ask (FLOTTA-283) ------------------------------------------------
+
+
+def _ask(store, box, said, *, by="ana", client=True, at):
+    run = store.open_chat_run(
+        box.id, said, input={"session_id": "c", "by": by, "client": client}, started_at=at
+    )
+    store.finish_chat_run(run.id, box.id, "done", output="ok")
+    return run.id
+
+
+def test_asks_are_read_once_and_only_a_clients_persons_turns(store, box):
+    start = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    first = _ask(store, box, "Move a visit", at=start)
+    _ask(store, box, "Checking it works", by="olivia", client=False, at=start + timedelta(hours=1))
+    second = _ask(store, box, "Move a visit too", by="ben", at=start + timedelta(hours=2))
+    late = _ask(store, box, "Just now", at=start + timedelta(hours=5))
+    window = {"since": start - timedelta(days=1), "before": start + timedelta(hours=3)}
+
+    assert store.collect_asks(box.org, **window) == 2
+    assert store.collect_asks(box.org, **window) == 0
+
+    waiting = store.asks_to_group(box.org, since=window["since"], limit=10, max_tries=3)
+    assert [(a.run_id, a.prompt, a.tries) for a in waiting] == [
+        (second, "Move a visit too", 0),
+        (first, "Move a visit", 0),
+    ]
+    # The next read goes on from where this one stopped.
+    assert store.collect_asks(box.org, since=window["since"], before=start + timedelta(days=1)) == 1
+    assert late in {
+        a.run_id for a in store.asks_to_group(box.org, since=window["since"], limit=10, max_tries=3)
+    }
+
+
+def test_asks_are_filed_under_topics_counted_and_tried(store, box):
+    start = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    runs = [
+        _ask(store, box, f"Move a visit {n}", by=by, at=start + timedelta(minutes=n))
+        for n, by in enumerate(["ana", "ben", "ana"])
+    ]
+    hello = _ask(store, box, "Hello", at=start + timedelta(minutes=9))
+    since = start - timedelta(days=1)
+    store.collect_asks(box.org, since=since, before=start + timedelta(days=1))
+
+    store.file_asks(
+        box.org, [(None, "Move a visit", "Move a visit 0", runs[:2])], shown=[*runs, hello]
+    )
+    # The same name again is the same topic, and an id from nowhere is ignored.
+    store.file_asks(box.org, [("tp-made-up", "move a VISIT", "x", runs[2:])], shown=runs[2:])
+
+    (topic,) = store.org_topics(box.org)
+    assert (topic.name, topic.example) == ("Move a visit", "Move a visit 0")
+    assert store.topics_most_asked(box.org, since=since, limit=5) == [topic]
+    counts = store.topic_counts(box.org, since=since, before=since - timedelta(days=1))
+    assert sorted((c.topic_id or "", c.asked, c.asked_before) for c in counts) == [
+        ("", 1, 0),
+        (topic.id, 3, 0),
+    ]
+    assert store.topic_people(box.org, since=since) == (2, {topic.id: 2})
+    (left,) = store.asks_to_group(box.org, since=since, limit=10, max_tries=3)
+    assert (left.run_id, left.tries) == (hello, 1)
+    assert store.asks_to_group(box.org, since=since, limit=10, max_tries=1) == []
+    said = store.asks_of_topic(box.org, topic.id, since=since)
+    assert [a["said"] for a in said] == ["Move a visit 2", "Move a visit 1", "Move a visit 0"]
+    assert store.asks_of_topic(box.org, topic.id, since=since, client="nobody") == []
+
+
+def test_what_people_ask_is_on_until_an_org_turns_it_off_which_deletes_it(store, box):
+    start = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    run = _ask(store, box, "Move a visit", at=start)
+    since = start - timedelta(days=1)
+    store.collect_asks(box.org, since=since, before=start + timedelta(days=1))
+    store.file_asks(box.org, [(None, "Move a visit", "Move a visit", [run])], shown=[run])
+    store.note_topic_run(box.org, outcome="done", now=start)
+
+    assert store.topics_on(box.org)
+    assert store.topic_run(box.org).outcome == "done"
+    assert store.topic_runs() == {box.org: start}
+    store.set_topics_on(box.org, False)
+    store.set_topics_on(box.org, False)
+
+    assert not store.topics_on(box.org)
+    assert store.topics_off() == {box.org}
+    assert store.org_topics(box.org) == []
+    assert store.topic_run(box.org) is None
+    # Off, nothing is read or kept, whoever asks.
+    assert store.collect_asks(box.org, since=since, before=start + timedelta(days=1)) == 0
+    store.note_topic_run(box.org, outcome="done", now=start)
+    assert store.topic_run(box.org) is None
+
+    store.set_topics_on(box.org, True)
+
+    assert store.collect_asks(box.org, since=since, before=start + timedelta(days=1)) == 1
+    with pytest.raises(UnknownEntityError):
+        store.set_topics_on("no-such-org", False)
+
+
+def test_a_call_on_the_fleets_key_is_summed_by_what_it_was_for(store, box):
+    start = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    for purpose, key in (("architect", "a"), ("topics", "b"), ("topics", "c")):
+        store.record_architect_usage(
+            org=box.org,
+            user_id="",
+            model="m",
+            upstream="openrouter",
+            tokens_in=1,
+            tokens_out=1,
+            idempotency_key=key,
+            eur_per_usd=Decimal("1"),
+            reported_cost_nano=1_000,
+            now=start,
+            purpose=purpose,
+        )
+
+    assert store.architect_spend(box.org, since=start).eur_nano == 1_000
+    assert store.architect_spend(box.org, since=start, purpose="topics").eur_nano == 2_000
+    assert store.architect_spend_by_org(since=start)[box.org][1] == 1
