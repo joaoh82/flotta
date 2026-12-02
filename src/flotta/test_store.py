@@ -28,6 +28,7 @@ from flotta.store import (
     FleetStore,
     InvalidStatusError,
     InvalidTransitionError,
+    ToolLimitError,
     UnknownEntityError,
     is_terminal,
 )
@@ -1526,3 +1527,41 @@ def test_a_call_on_the_fleets_key_is_summed_by_what_it_was_for(store, box):
     assert store.architect_spend(box.org, since=start).eur_nano == 1_000
     assert store.architect_spend(box.org, since=start, purpose="topics").eur_nano == 2_000
     assert store.architect_spend_by_org(since=start)[box.org][1] == 1
+
+
+# -- an agent's tools (FLOTTA-284) -----------------------------------------------
+
+
+def test_an_agents_tools_are_kept_in_the_order_made_and_are_its_own(store, box):
+    other = store.create_box("eng-c")
+    spec = {
+        "name": "Move a visit",
+        "description": "",
+        "icon": "calendar",
+        "prompt": "Move {Patient}.",
+        "fields": [{"label": "Patient", "kind": "text", "required": True}],
+        "topic_id": "tp-1",
+    }
+
+    first = store.add_tool(box.id, spec, limit=2)
+    second = store.add_tool(box.id, {**spec, "name": "Recall list", "topic_id": None}, limit=2)
+    theirs = store.add_tool(other.id, {**spec, "name": "Theirs"}, limit=2)
+
+    assert [t.name for t in store.tools_of([box.id])] == ["Move a visit", "Recall list"]
+    assert [t.name for t in store.tools_of([other.id, box.id])].count("Theirs") == 1
+    assert store.tools_of([]) == []
+    assert first.fields == spec["fields"] and first.topic_id == "tp-1"
+    with pytest.raises(ToolLimitError):
+        store.add_tool(box.id, spec, limit=2)
+    # Another agent's tool is no tool of this one's, whatever its id.
+    assert store.get_tool(box.id, theirs.id) is None
+    assert store.update_tool(box.id, theirs.id, spec) is None
+    assert not store.remove_tool(box.id, theirs.id)
+
+    changed = store.update_tool(box.id, first.id, {**spec, "name": "Move it", "topic_id": None})
+
+    assert (changed.name, changed.topic_id) == ("Move it", "tp-1")
+    assert store.remove_tool(box.id, second.id)
+    assert [t.name for t in store.tools_of([box.id])] == ["Move it"]
+    with pytest.raises(UnknownEntityError):
+        store.add_tool("b-000000000000", spec, limit=2)

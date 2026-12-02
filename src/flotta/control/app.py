@@ -4892,6 +4892,136 @@ def create_app(
         finally:
             store.close()
 
+    # -- an agent's tools (FLOTTA-284, `flotta.agent_tools`) --------------------
+    #
+    # Prepared tasks an agency gives an agent. Kept here and sent by nobody: a
+    # front end lists them to whoever may talk to the agent and writes the
+    # message. Not the tools an agent calls, which are MCP connections.
+
+    def _tool_view(tool: Any, token: Token | None) -> dict[str, Any]:
+        """A tool as a caller reads it. Where it came from is the agency's to know."""
+        view = {
+            "id": tool.id,
+            "box_id": tool.box_id,
+            "name": tool.name,
+            "description": tool.description,
+            "icon": tool.icon,
+            "prompt": tool.prompt,
+            "fields": tool.fields,
+        }
+        if token is None or token.allows(SCOPE_FLEET_WRITE):
+            view["topic_id"] = tool.topic_id
+            view["updated_at"] = tool.updated_at
+        return view
+
+    def _sees_tools(token: Token | None) -> bool:
+        """Anyone but a client's viewer, who cannot talk to an agent: a tool is
+        a way to ask one, so a viewer is shown none."""
+        return not _portal_reader(token)
+
+    @app.get("/api/tools")
+    def list_tools(token: Token | None = needs_read) -> Any:
+        """Every tool of the agents the caller may see: its org's, or its
+        client's. For a front end's home, in one read. A client's viewer, who
+        cannot talk to an agent, is answered none."""
+        if not _sees_tools(token):
+            return {"tools": []}
+        store = store_factory()
+        try:
+            boxes = [b for b in _scoped_boxes(store, token) if not is_terminal("box", b.status)]
+            tools = store.tools_of([b.id for b in boxes])
+            return {"tools": [_tool_view(t, token) for t in tools]}
+        finally:
+            store.close()
+
+    @app.get("/api/boxes/{box_id}/tools")
+    def list_box_tools(box_id: str, token: Token | None = needs_read) -> Any:
+        """One agent's tools, in the order they were made."""
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            if not _sees_tools(token):
+                return {"tools": []}
+            return {"tools": [_tool_view(t, token) for t in store.tools_of([box.id])]}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/tools", status_code=201)
+    def add_box_tool(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
+        """Give an agent a tool: `{"name", "description", "icon", "prompt",
+        "fields", "topic_id"}` (`flotta.agent_tools.checked`). The agency's own
+        people's. At most `agent_tools.MAX_TOOLS` an agent: one more is a 409."""
+        from flotta import agent_tools
+        from flotta.store import ToolLimitError
+
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                tool = store.add_tool(
+                    box.id, agent_tools.checked(body), limit=agent_tools.MAX_TOOLS
+                )
+            except agent_tools.InvalidTool as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except ToolLimitError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store.add_event(
+                "box",
+                box.id,
+                "tool_added",
+                {"tool": tool.id, "name": tool.name, "by": token.subject if token else "operator"},
+            )
+            return {"tool": _tool_view(tool, token)}
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/tools/{tool_id}")
+    def put_box_tool(
+        box_id: str, tool_id: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """Replace one of an agent's tools whole. A tool of another agent is a 404."""
+        from flotta import agent_tools
+
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            try:
+                tool = store.update_tool(box.id, tool_id, agent_tools.checked(body))
+            except agent_tools.InvalidTool as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if tool is None:
+                raise HTTPException(status_code=404, detail=f"no tool {tool_id!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "tool_changed",
+                {"tool": tool.id, "name": tool.name, "by": token.subject if token else "operator"},
+            )
+            return {"tool": _tool_view(tool, token)}
+        finally:
+            store.close()
+
+    @app.delete("/api/boxes/{box_id}/tools/{tool_id}")
+    def delete_box_tool(box_id: str, tool_id: str, token: Token | None = needs_write) -> Any:
+        """Take a tool away from an agent. A tool of another agent is a 404."""
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            tool = store.get_tool(box.id, tool_id)
+            if tool is None or not store.remove_tool(box.id, tool_id):
+                raise HTTPException(status_code=404, detail=f"no tool {tool_id!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "tool_removed",
+                {"tool": tool.id, "name": tool.name, "by": token.subject if token else "operator"},
+            )
+            return {"removed": tool.id}
+        finally:
+            store.close()
+
     @app.put("/api/boxes/{box_id}/instructions")
     def set_instructions(
         box_id: str, body: dict[str, Any], token: Token | None = needs_write
