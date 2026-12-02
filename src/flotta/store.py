@@ -1009,12 +1009,16 @@ PURGED_BY: dict[str, str] = {
             "memberships",
             "org_alerts",
             "org_branding",
+            "org_topic_runs",
+            "org_topics_off",
             "orgs",
             "pull_requests",
             "report_notices",
             "requests",
             "run_approvals",
             "sessions",
+            "topic_asks",
+            "topics",
             "triggers",
             "usage",
         )
@@ -1658,6 +1662,49 @@ def _architect_chat(row: Any) -> ArchitectChat:
 
 class ArchitectChatFullError(RuntimeError):
     """A person has as many chats, or a chat as many messages, as are kept."""
+
+
+@dataclass(frozen=True, slots=True)
+class Topic:
+    """Something an org's clients' people ask its agents about (FLOTTA-283)."""
+
+    id: str
+    org: str
+    name: str
+    #: One ask that says it, short: a client's person's own words.
+    example: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class Ask:
+    """One ask waiting to be grouped: the run it is, what was said, and how
+    often a model has read it and put it under nothing."""
+
+    run_id: str
+    prompt: str
+    tries: int
+
+
+@dataclass(frozen=True, slots=True)
+class TopicCount:
+    """How often one topic (or none) was asked of one agent of one client, in a
+    period and in the one before it."""
+
+    topic_id: str | None
+    box_id: str
+    client_id: str
+    asked: int
+    asked_before: int
+
+
+@dataclass(frozen=True, slots=True)
+class TopicRun:
+    """Where the grouping of an org's asks stands: when it last ran and how."""
+
+    org: str
+    ran_at: str
+    outcome: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -2791,6 +2838,8 @@ class FleetStore:
             gone("architect_usage", "org_id = ?", o)
             gone("architect_messages", "org_id = ?", o)
             gone("architect_chats", "org_id = ?", o)
+            for table in ("topic_asks", "topics", "org_topic_runs", "org_topics_off"):
+                gone(table, "org_id = ?", o)
             gone("api_keys", "org_id = ?", o)
             gone("triggers", "org_id = ?", o)
             gone("budgets", "org_id = ?", o)
@@ -5545,8 +5594,13 @@ class FleetStore:
         estimated: bool = False,
         reported_cost_nano: int | None = None,
         now: datetime | None = None,
+        purpose: str = "architect",
     ) -> int | None:
         """One of the Architect's model calls, for `org`, asked for by `user_id`.
+
+        `purpose` is what the fleet paid for: the Architect's own calls, or
+        another use on the same key with its own allowance (`topics`,
+        FLOTTA-283, which names no person).
 
         Priced as an agent's call is (`record_usage`): the upstream's own
         figure when it reports one, else the catalogue's price, else nothing,
@@ -5585,8 +5639,8 @@ class FleetStore:
         self._conn.execute(
             "INSERT INTO architect_usage (id, org_id, user_id, model, upstream, tokens_in, "
             "tokens_out, tokens_cached, currency, upstream_cost_nano, eur_per_usd, cost_eur_nano, "
-            "status, estimated, cost_reported, at, idempotency_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "status, estimated, cost_reported, at, idempotency_key, purpose) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (idempotency_key) DO NOTHING",
             (
                 f"au-{uuid.uuid4().hex}",
@@ -5606,6 +5660,7 @@ class FleetStore:
                 1 if reported_cost_nano else 0,
                 _instant(moment),
                 idempotency_key,
+                purpose,
             ),
         )
         row = self._conn.execute(
@@ -5614,14 +5669,15 @@ class FleetStore:
         ).fetchone()
         return None if row["cost_eur_nano"] is None else int(row["cost_eur_nano"])
 
-    def architect_spend(self, org: str, *, since: datetime) -> Spend:
-        """What `org`'s Architect has cost since `since`. `unpriced` counts the
+    def architect_spend(self, org: str, *, since: datetime, purpose: str = "architect") -> Spend:
+        """What `org`'s Architect has cost since `since`, or another `purpose`
+        on the fleet's key: each has its own allowance. `unpriced` counts the
         calls with no euro cost, which the sum is short by."""
         row = self._conn.execute(
             "SELECT COALESCE(SUM(cost_eur_nano), 0) AS eur_nano, "
             "COUNT(*) - COUNT(cost_eur_nano) AS unpriced "
-            "FROM architect_usage WHERE org_id = ? AND at >= ?",
-            (org, _instant(since)),
+            "FROM architect_usage WHERE org_id = ? AND at >= ? AND purpose = ?",
+            (org, _instant(since), purpose),
         ).fetchone()
         return Spend(eur_nano=int(row["eur_nano"]), unpriced=int(row["unpriced"]))
 
@@ -5631,7 +5687,8 @@ class FleetStore:
         rows = self._conn.execute(
             "SELECT org_id, COALESCE(SUM(cost_eur_nano), 0) AS eur_nano, "
             "COUNT(*) - COUNT(cost_eur_nano) AS unpriced, COUNT(*) AS calls "
-            "FROM architect_usage WHERE at >= ? GROUP BY org_id ORDER BY org_id",
+            "FROM architect_usage WHERE at >= ? AND purpose = 'architect' "
+            "GROUP BY org_id ORDER BY org_id",
             (_instant(since),),
         ).fetchall()
         return {
@@ -5641,6 +5698,321 @@ class FleetStore:
             )
             for r in rows
         }
+
+    # -- what people ask (FLOTTA-283, `flotta.topics`) ---------------------------
+
+    def set_topics_on(self, org_id: str, on: bool) -> None:
+        """Whether `org_id`'s clients' asks are grouped into topics.
+
+        A row means off, so an org nobody has decided about has them. Turning
+        it off deletes what was kept: the topics, each ask's row and where the
+        reading stood. Turning it on again starts from the runs there are.
+        """
+        if self.get_org(org_id) is None:
+            raise UnknownEntityError(f"no org {org_id!r}")
+        if on:
+            self._conn.execute("DELETE FROM org_topics_off WHERE org_id = ?", (org_id,))
+            return
+        with self._conn.transaction(guard="topic_asks"):
+            self._conn.execute(
+                "INSERT INTO org_topics_off (org_id, updated_at) VALUES (?, ?) "
+                "ON CONFLICT (org_id) DO NOTHING",
+                (org_id, _utcnow()),
+            )
+            for table in ("topic_asks", "topics", "org_topic_runs"):
+                self._conn.execute(f"DELETE FROM {table} WHERE org_id = ?", (org_id,))
+
+    def topics_on(self, org_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT org_id FROM org_topics_off WHERE org_id = ?", (org_id,)
+        ).fetchone()
+        return row is None
+
+    def topics_off(self) -> set[str]:
+        """Every org that turned it off. One query for the loop, not one per org."""
+        rows = self._conn.execute("SELECT org_id FROM org_topics_off").fetchall()
+        return {str(r["org_id"]) for r in rows}
+
+    def topic_run(self, org_id: str) -> TopicRun | None:
+        row = self._conn.execute(
+            "SELECT org_id, ran_at, outcome FROM org_topic_runs WHERE org_id = ?", (org_id,)
+        ).fetchone()
+        return TopicRun(row["org_id"], row["ran_at"], row["outcome"]) if row else None
+
+    def topic_runs(self) -> dict[str, datetime]:
+        """When each org's asks were last grouped, for the loop to find who is due."""
+        rows = self._conn.execute("SELECT org_id, ran_at FROM org_topic_runs").fetchall()
+        return {str(r["org_id"]): datetime.fromisoformat(r["ran_at"]) for r in rows}
+
+    def note_topic_run(self, org_id: str, *, outcome: str, now: datetime | None = None) -> None:
+        """A run of `org_id`'s grouping ended, with how it went. Never for an
+        org that turned it off meanwhile: that would bring its row back."""
+        moment = _instant(now or datetime.now(UTC))
+        with self._conn.transaction(guard="topic_asks"):
+            if not self.topics_on(org_id):
+                return
+            self._conn.execute(
+                "INSERT INTO org_topic_runs (org_id, ran_at, outcome) VALUES (?, ?, ?) "
+                "ON CONFLICT (org_id) DO UPDATE SET ran_at = excluded.ran_at, "
+                "outcome = excluded.outcome",
+                (org_id, moment, outcome),
+            )
+
+    def collect_asks(
+        self,
+        org_id: str,
+        *,
+        since: datetime,
+        before: datetime,
+        now: datetime | None = None,
+        limit: int = 5_000,
+    ) -> int:
+        """Give a row to each ask of `org_id`'s not read yet: the `chat` runs a
+        client's person said (`input.client`), from `since` up to `before`,
+        oldest first. Returns how many were new.
+
+        It reads on from where it stopped (`org_topic_runs.read_through`), so
+        the turns an agency's own people said are passed once and not again.
+        At most `limit` runs a time; the rest are read by the next.
+        """
+        moment = _instant(now or datetime.now(UTC))
+        with self._conn.transaction(guard="topic_asks"):
+            if not self.topics_on(org_id):
+                return 0
+            mark = self._conn.execute(
+                "SELECT read_through, read_through_id FROM org_topic_runs WHERE org_id = ?",
+                (org_id,),
+            ).fetchone()
+            after = mark["read_through"] if mark and mark["read_through"] else _instant(since)
+            after_id = (mark["read_through_id"] if mark else None) or ""
+            after = max(after, _instant(since))
+            rows = self._conn.execute(
+                "SELECT id, box_id, client_id, created_at, input_json FROM tasks "
+                "WHERE org_id = ? AND trigger_kind = 'chat' AND created_at < ? "
+                "AND (created_at > ? OR (created_at = ? AND id > ?)) "
+                "ORDER BY created_at, id LIMIT ?",
+                (org_id, _instant(before), after, after, after_id, max(0, limit)),
+            ).fetchall()
+            added = 0
+            for row in rows:
+                try:
+                    given = json.loads(row["input_json"]) if row["input_json"] else None
+                except ValueError:
+                    given = None
+                if not isinstance(given, dict) or given.get("client") is not True:
+                    continue
+                by = given.get("by")
+                seen = self._conn.execute(
+                    "SELECT run_id FROM topic_asks WHERE run_id = ?", (row["id"],)
+                ).fetchone()
+                if seen is not None:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO topic_asks (run_id, org_id, client_id, box_id, by_person, "
+                    "asked_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        row["id"],
+                        org_id,
+                        row["client_id"],
+                        row["box_id"],
+                        by if isinstance(by, str) else "",
+                        row["created_at"],
+                    ),
+                )
+                added += 1
+            if rows:
+                last = rows[-1]
+                self._conn.execute(
+                    "INSERT INTO org_topic_runs (org_id, ran_at, outcome, read_through, "
+                    "read_through_id) VALUES (?, ?, 'reading', ?, ?) "
+                    "ON CONFLICT (org_id) DO UPDATE SET read_through = excluded.read_through, "
+                    "read_through_id = excluded.read_through_id",
+                    (org_id, moment, last["created_at"], last["id"]),
+                )
+        return added
+
+    def asks_to_group(
+        self, org_id: str, *, since: datetime, limit: int, max_tries: int
+    ) -> list[Ask]:
+        """`org_id`'s asks under no topic yet, with what was said: the ones no
+        model has read first, then the newest. Not the ones read `max_tries`
+        times, and not one whose run is gone."""
+        rows = self._conn.execute(
+            "SELECT a.run_id, a.tries, t.prompt FROM topic_asks a "
+            "JOIN tasks t ON t.id = a.run_id "
+            "WHERE a.org_id = ? AND a.topic_id IS NULL AND a.asked_at >= ? AND a.tries < ? "
+            "ORDER BY a.tries, a.asked_at DESC, a.run_id LIMIT ?",
+            (org_id, _instant(since), max_tries, max(0, limit)),
+        ).fetchall()
+        return [Ask(r["run_id"], r["prompt"] or "", int(r["tries"])) for r in rows]
+
+    def org_topics(self, org_id: str) -> list[Topic]:
+        rows = self._conn.execute(
+            "SELECT id, org_id, name, example, created_at FROM topics WHERE org_id = ? "
+            "ORDER BY created_at, id",
+            (org_id,),
+        ).fetchall()
+        return [Topic(r["id"], r["org_id"], r["name"], r["example"], r["created_at"]) for r in rows]
+
+    def topics_most_asked(self, org_id: str, *, since: datetime, limit: int) -> list[Topic]:
+        """`org_id`'s topics, the most asked since `since` first: the ones a
+        model is told exist."""
+        counts = {
+            r["topic_id"]: int(r["n"])
+            for r in self._conn.execute(
+                "SELECT topic_id, COUNT(*) AS n FROM topic_asks WHERE org_id = ? "
+                "AND topic_id IS NOT NULL AND asked_at >= ? GROUP BY topic_id",
+                (org_id, _instant(since)),
+            ).fetchall()
+        }
+        topics = self.org_topics(org_id)
+        topics.sort(key=lambda t: (-counts.get(t.id, 0), t.created_at, t.id))
+        return topics[: max(0, limit)]
+
+    def file_asks(
+        self,
+        org_id: str,
+        groups: Sequence[tuple[str | None, str, str, Sequence[str]]],
+        *,
+        shown: Sequence[str],
+        now: datetime | None = None,
+    ) -> None:
+        """Put asks under their topics, and count a try for each ask a model
+        read (`shown`) and put under none.
+
+        Each group is `(topic id or None, name, example, run ids)`. With no
+        id the topic is made, or the org's topic of that name is used: two
+        runs must not make one topic twice. Only this org's asks and topics
+        are touched, whatever the ids say.
+        """
+        moment = _instant(now or datetime.now(UTC))
+        with self._conn.transaction(guard="topic_asks"):
+            if not self.topics_on(org_id):
+                return
+            known = {t.name.casefold(): t.id for t in self.org_topics(org_id)}
+            ids = set(known.values())
+            filed: set[str] = set()
+            for topic_id, name, example, run_ids in groups:
+                if topic_id is None or topic_id not in ids:
+                    topic_id = known.get(name.casefold())
+                if topic_id is None:
+                    topic_id = f"tp-{uuid.uuid4().hex[:12]}"
+                    self._conn.execute(
+                        "INSERT INTO topics (id, org_id, name, example, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (topic_id, org_id, name, example, moment),
+                    )
+                    known[name.casefold()] = topic_id
+                    ids.add(topic_id)
+                for run_id in run_ids:
+                    self._conn.execute(
+                        "UPDATE topic_asks SET topic_id = ? WHERE run_id = ? AND org_id = ? "
+                        "AND topic_id IS NULL",
+                        (topic_id, run_id, org_id),
+                    )
+                    filed.add(run_id)
+            for run_id in shown:
+                if run_id not in filed:
+                    self._conn.execute(
+                        "UPDATE topic_asks SET tries = tries + 1 WHERE run_id = ? AND org_id = ? "
+                        "AND topic_id IS NULL",
+                        (run_id, org_id),
+                    )
+
+    def _asks_where(
+        self, org_id: str, client: str | None, box: str | None, *, of: str = ""
+    ) -> tuple[str, list[Any]]:
+        """The filter every read of `topic_asks` shares; `of` is its alias and a dot."""
+        where, params = f"{of}org_id = ?", [org_id]
+        if client is not None:
+            where += f" AND {of}client_id = ?"
+            params.append(client)
+        if box is not None:
+            where += f" AND {of}box_id = ?"
+            params.append(box)
+        return where, params
+
+    def topic_counts(
+        self,
+        org_id: str,
+        *,
+        since: datetime,
+        before: datetime,
+        client: str | None = None,
+        box: str | None = None,
+    ) -> list[TopicCount]:
+        """How often each topic was asked of each agent since `since`, and from
+        `before` up to it: a period and the one before. Asks under no topic
+        are the rows with no `topic_id`."""
+        where, params = self._asks_where(org_id, client, box)
+        cut = _instant(since)
+        rows = self._conn.execute(
+            "SELECT topic_id, box_id, client_id, "
+            "SUM(CASE WHEN asked_at >= ? THEN 1 ELSE 0 END) AS asked, "
+            "SUM(CASE WHEN asked_at < ? THEN 1 ELSE 0 END) AS asked_before "
+            f"FROM topic_asks WHERE {where} AND asked_at >= ? "
+            "GROUP BY topic_id, box_id, client_id",
+            (cut, cut, *params, _instant(before)),
+        ).fetchall()
+        return [
+            TopicCount(
+                r["topic_id"], r["box_id"], r["client_id"], int(r["asked"]), int(r["asked_before"])
+            )
+            for r in rows
+        ]
+
+    def topic_people(
+        self,
+        org_id: str,
+        *,
+        since: datetime,
+        client: str | None = None,
+        box: str | None = None,
+    ) -> tuple[int, dict[str, int]]:
+        """How many different people asked since `since`: in all, and by topic."""
+        where, params = self._asks_where(org_id, client, box)
+        params.append(_instant(since))
+        everyone = self._conn.execute(
+            f"SELECT COUNT(DISTINCT by_person) AS n FROM topic_asks WHERE {where} "
+            "AND asked_at >= ?",
+            params,
+        ).fetchone()
+        rows = self._conn.execute(
+            "SELECT topic_id, COUNT(DISTINCT by_person) AS n FROM topic_asks "
+            f"WHERE {where} AND asked_at >= ? AND topic_id IS NOT NULL GROUP BY topic_id",
+            params,
+        ).fetchall()
+        return int(everyone["n"]), {str(r["topic_id"]): int(r["n"]) for r in rows}
+
+    def asks_of_topic(
+        self,
+        org_id: str,
+        topic_id: str,
+        *,
+        since: datetime,
+        client: str | None = None,
+        box: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """The newest asks under one of `org_id`'s topics, with what was said:
+        `{run_id, box_id, client, asked_at, said}`. A run that is gone is not listed."""
+        where, params = self._asks_where(org_id, client, box, of="a.")
+        rows = self._conn.execute(
+            "SELECT a.run_id, a.box_id, a.client_id, a.asked_at, t.prompt FROM topic_asks a "
+            f"JOIN tasks t ON t.id = a.run_id WHERE {where} AND a.topic_id = ? "
+            "AND a.asked_at >= ? ORDER BY a.asked_at DESC, a.run_id LIMIT ?",
+            (*params, topic_id, _instant(since), max(0, limit)),
+        ).fetchall()
+        return [
+            {
+                "run_id": r["run_id"],
+                "box_id": r["box_id"],
+                "client": r["client_id"],
+                "asked_at": r["asked_at"],
+                "said": r["prompt"] or "",
+            }
+            for r in rows
+        ]
 
     # -- a person's conversations with the Architect (FLOTTA-250) ---------------
 

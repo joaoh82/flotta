@@ -1480,6 +1480,67 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        50,
+        "what people ask: each client's person's ask, the topic it fell into, and the switch",
+        # FLOTTA-283. `topic_asks` is one row for each turn a client's person
+        # said to an agent (a `chat` run the door recorded with a client's
+        # ticket): who, to which agent, when, and the topic it was grouped
+        # into, or none. It holds no words: those stay in `tasks.prompt`, and
+        # a topic keeps one short example. Counted by org, client, agent and
+        # time, so a page's figures are sums over this table and not over JSON.
+        # `tries` is how often an ask was shown to the model and fitted nothing;
+        # past `topics.MAX_TRIES` it is left alone.
+        #
+        # `org_topic_runs` is where the grouping stands for an org: how far
+        # into its runs it has read, and how the last run went. `org_topics_off`
+        # is the agency's switch, and a row means off, as `box_next_steps_off`.
+        #
+        # The grouping's model calls are the fleet's to pay, like the
+        # Architect's, so they go in `architect_usage` under their own
+        # `purpose` and have their own allowance.
+        (
+            """
+            CREATE TABLE topics (
+                id          TEXT PRIMARY KEY,
+                org_id      TEXT NOT NULL REFERENCES orgs(id),
+                name        TEXT NOT NULL,
+                example     TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX topics_org ON topics (org_id)",
+            """
+            CREATE TABLE topic_asks (
+                run_id      TEXT PRIMARY KEY,
+                org_id      TEXT NOT NULL REFERENCES orgs(id),
+                client_id   TEXT NOT NULL,
+                box_id      TEXT NOT NULL,
+                by_person   TEXT NOT NULL DEFAULT '',
+                asked_at    TEXT NOT NULL,
+                topic_id    TEXT,
+                tries       INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            "CREATE INDEX topic_asks_org_at ON topic_asks (org_id, asked_at)",
+            """
+            CREATE TABLE org_topic_runs (
+                org_id           TEXT PRIMARY KEY,
+                ran_at           TEXT NOT NULL,
+                outcome          TEXT NOT NULL,
+                read_through     TEXT,
+                read_through_id  TEXT
+            )
+            """,
+            """
+            CREATE TABLE org_topics_off (
+                org_id      TEXT PRIMARY KEY,
+                updated_at  TEXT NOT NULL
+            )
+            """,
+            "ALTER TABLE architect_usage ADD COLUMN purpose TEXT NOT NULL DEFAULT 'architect'",
+        ),
+    ),
 )
 
 

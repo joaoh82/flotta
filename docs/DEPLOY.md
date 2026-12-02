@@ -1336,6 +1336,7 @@ Two fleet settings, in HQ or with `PUT /api/settings`:
 | --- | --- | --- |
 | `FLOTTA_ARCHITECT_MODEL` | the model that answers; it must call tools well | the model for new agents |
 | `FLOTTA_ARCHITECT_MONTHLY_EUR` | what each agency may use in a calendar month (UTC) | 10 |
+| `FLOTTA_TOPICS_MONTHLY_EUR` | what grouping each agency's clients' asks into topics may use in a calendar month, on the same key and model ("What people ask", FLOTTA-283) | 2 |
 
 - **The caller does not choose the model**, and an answer is at most 4,096 tokens.
 - **The allowance is checked before every call and fails closed.** Used up is a

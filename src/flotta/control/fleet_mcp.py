@@ -281,6 +281,25 @@ TOOLS: tuple[Tool, ...] = (
         required=("agent",),
     ),
     Tool(
+        "list_asked_topics",
+        "What people ask",
+        "What the clients' people asked the agency's agents most, grouped by topic: each "
+        "topic's name, one example in a person's own words, how often it was asked and by how "
+        "many people, of which agents, and how often in the period before. The asks are read "
+        "and grouped once a day (`read_at`). Always say the period with a figure.",
+        "/api/orgs/{org}/topics",
+        args={
+            "days": {
+                "type": "integer",
+                "enum": [7, 30, 90],
+                "description": "The period, in days up to now. 30 if left out.",
+            },
+            "client": {**_CLIENT, "description": "Only what this client's people asked."},
+        },
+        query={"days": "days", "client": "client"},
+        trim=("topics", "first"),
+    ),
+    Tool(
         "list_approvals",
         "Approvals waiting",
         "What agents are waiting for a person to approve, across the agency.",
