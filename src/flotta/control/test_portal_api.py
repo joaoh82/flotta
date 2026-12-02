@@ -3,7 +3,8 @@
 `portal:read` is a client viewer's, and only theirs: its own client's runs,
 without the agency's words; its usage and limits, once the agency shows the
 client what its agents cost; and the approvals of runs the agency lets the
-client answer. A client user, who talks to the agents, has none of it.
+client answer. A client user, who talks to the agents, reads those runs the
+same way (FLOTTA-285) and has none of the rest.
 """
 
 from __future__ import annotations
@@ -104,11 +105,130 @@ def test_a_viewer_sees_no_ones_conversations(api, fleet):
     assert api.get(f"/api/runs/{chat.id}", headers=VIEWER).status_code == 404
 
 
-def test_a_client_user_still_reads_no_runs(api, fleet):
+# -- a client's user reads the same runs, the same way (FLOTTA-285) -------------
+
+
+def test_a_client_user_reads_its_clients_runs_as_a_viewer_does(api, fleet):
     run = _run(fleet)
 
-    for path in (f"/api/runs/{run.id}", f"/api/boxes/{X}/runs", "/api/clients/acme/runs"):
+    listed = api.get("/api/clients/acme/runs", headers=CLIENT_USER)
+    whole = api.get("/api/runs", headers=CLIENT_USER)
+    by_box = api.get(f"/api/boxes/{X}/runs", headers=CLIENT_USER)
+    one = api.get(f"/api/runs/{run.id}", headers=CLIENT_USER)
+
+    for answer in (listed, whole, by_box, one):
+        assert answer.status_code == 200, answer.text
+    views = (
+        listed.json()["runs"][0],
+        whole.json()["runs"][0],
+        by_box.json()["runs"][0],
+        one.json(),
+    )
+    for view in views:
+        assert view["id"] == run.id
+        for withheld in ("prompt", "input", "resolved_by", "resolved_note"):
+            assert withheld not in view, withheld
+        assert "cost" not in view
+
+
+def test_a_client_user_never_reads_what_a_run_cost(api, fleet):
+    """The switch is about what a client's viewers see: a user is not one."""
+    run = _run(fleet)
+    _show_spend(api)
+
+    one = api.get(f"/api/runs/{run.id}", headers=CLIENT_USER).json()
+    lists = (
+        api.get(path, headers=CLIENT_USER).json()["runs"][0]
+        for path in ("/api/clients/acme/runs", "/api/runs", f"/api/boxes/{X}/runs")
+    )
+
+    assert "cost" not in one
+    assert all("cost" not in view for view in lists)
+    assert "cost" in api.get(f"/api/runs/{run.id}", headers=VIEWER).json()
+
+
+def test_a_client_user_reads_no_conversation_as_a_run(api, fleet):
+    """Not even its own: a conversation is read where it was had."""
+    chat = _run(fleet, kind="chat", prompt="hello")
+    notice = _run(fleet, kind="notice", prompt="a pull request merged")
+    work = _run(fleet)
+
+    for path in ("/api/clients/acme/runs", "/api/runs", f"/api/boxes/{X}/runs"):
+        listed = [r["id"] for r in api.get(path, headers=CLIENT_USER).json()["runs"]]
+        assert listed == [work.id], path
+    assert api.get(f"/api/runs/{chat.id}", headers=CLIENT_USER).status_code == 404
+    assert api.get(f"/api/runs/{notice.id}", headers=CLIENT_USER).status_code == 404
+
+
+def test_a_client_user_reads_no_other_clients_runs(api, fleet):
+    with FleetStore(fleet) as store:
+        store.create_client("agency-x", "globex", "Globex")
+        other = store.create_box("intake", org="agency-x", client="globex")
+        theirs = store.create_run(other.id, "Globex's work", trigger_kind="schedule")
+
+    assert api.get(f"/api/runs/{theirs.id}", headers=CLIENT_USER).status_code == 404
+    assert api.get("/api/clients/globex/runs", headers=CLIENT_USER).status_code == 404
+    assert api.get(f"/api/boxes/{other.id}/runs", headers=CLIENT_USER).status_code == 404
+    assert api.get("/api/runs", headers=CLIENT_USER).json()["runs"] == []
+
+
+def test_a_client_user_is_told_what_is_under_way_and_not_what_was_asked(api, fleet):
+    run = _run(fleet)
+    with FleetStore(fleet) as store:
+        other = store.create_box("intake", org="agency-x", client="acme")
+        chat = store.create_run(other.id, "hello", trigger_kind="chat")
+        store.start_run(run.id)
+        store.start_run(chat.id)
+
+    working = api.get("/api/working", headers=CLIENT_USER)
+
+    assert working.status_code == 200, working.text
+    assert [(w["run_id"], w["about"]) for w in working.json()["working"]] == [(run.id, None)]
+
+
+def test_a_client_user_gains_nothing_else_of_the_portals(api, fleet):
+    """Runs, and no more: triggers, the trail and spend stay as they were."""
+    _run(fleet)
+    _show_spend(api)
+
+    for path in (
+        f"/api/boxes/{X}/triggers",
+        "/api/clients/acme/audit",
+        "/api/orgs/agency-x/budgets",
+        "/api/orgs/agency-x/usage?client=acme",
+        "/api/orgs/agency-x/budget-events",
+    ):
         assert api.get(path, headers=CLIENT_USER).status_code == 403, path
+
+
+def test_a_client_user_starts_and_settles_no_run(api, fleet):
+    run = _run(fleet)
+
+    asked = api.post(f"/api/boxes/{X}/runs", json={"prompt": "do things"}, headers=CLIENT_USER)
+    resolved = api.post(f"/api/runs/{run.id}/resolve", json={}, headers=CLIENT_USER)
+
+    assert asked.status_code == 403
+    assert resolved.status_code == 403
+
+
+@pytest.mark.parametrize("held", ["agent", "ticket"])
+def test_a_token_for_one_agent_is_not_a_client_user(api, fleet, held):
+    """An agent's own token and a chat ticket hold `box:chat` too: not a person's."""
+    run = _run(fleet)
+    box = _ids(fleet)[X]
+    subject = f"box:{box}" if held == "agent" else "ana"
+    token = mint(
+        subject=subject,
+        scopes={SCOPE_FLEET_READ, SCOPE_BOX_CHAT},
+        key=KEY,
+        org="agency-x",
+        client="acme",
+        box=box,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    for path in (f"/api/runs/{run.id}", f"/api/boxes/{X}/runs", "/api/clients/acme/runs"):
+        assert api.get(path, headers=headers).status_code == 403, path
 
 
 def test_a_viewer_reads_no_other_clients_runs(api, fleet):

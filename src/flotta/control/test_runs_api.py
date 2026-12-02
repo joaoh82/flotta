@@ -3,7 +3,8 @@
 Every route here is also in the tenancy sweeps (`BOX_ROUTES` in
 `test_tenancy.py`, `test_route_scope.py`), which hold the 404 for another
 org's agent. These are the answers that are particular to runs: who may ask
-for one, and that a client's people see none (D21).
+for one, and that a client's people ask for none (D21; what they read of
+them is `test_portal_api.py`'s).
 """
 
 from __future__ import annotations
@@ -192,14 +193,20 @@ def test_a_clients_system_asks_for_and_reads_its_own_runs(api):
     [{SCOPE_FLEET_READ, SCOPE_BOX_CHAT}, {SCOPE_FLEET_READ}],
     ids=["client_user", "client_reader"],
 )
-def test_a_clients_people_neither_ask_for_runs_nor_see_them(api, scopes):
-    """But a client viewer, who reads its own (D29): `test_portal_api.py`."""
-    run = _ask(api).json()
+def test_a_clients_people_ask_for_no_runs(api, scopes):
     person = _bearer(*scopes, org="agency-x", client="acme")
 
     assert _ask(api, headers=person).status_code == 403
+
+
+def test_a_client_token_that_only_reads_sees_no_runs(api):
+    """A client's people read their own (D29, FLOTTA-285): `test_portal_api.py`.
+    `fleet:read` alone is neither a viewer nor someone who talks to its agents."""
+    run = _ask(api).json()
+    reader = _bearer(SCOPE_FLEET_READ, org="agency-x", client="acme")
+
     for path in (f"/api/runs/{run['id']}", f"/api/boxes/{X}/runs", "/api/clients/acme/runs"):
-        assert api.get(path, headers=person).status_code == 403, path
+        assert api.get(path, headers=reader).status_code == 403, path
 
 
 def test_a_run_needs_something_to_do(api):
