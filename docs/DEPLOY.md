@@ -343,7 +343,9 @@ clients (`?since=`, `?status=`, as an agent's list takes them), and
 `GET /api/working`, each agent with a run under way and a line on what it is
 about (`?box=` for one). A conversation's turn is listed as one, with nothing of
 what was said. Both keep someone confined to a client to that client, and a
-client's viewer to what they may read of a run.
+client's people (a viewer, and a user who talks to its agents) to what they may
+read of a run: never a conversation, never the agency's words, and a cost only
+for a viewer whose agency shows it.
 
 ## Creating an agent is asynchronous
 
@@ -865,6 +867,8 @@ just token-role cy client_user agency-x acme        # one client's agents, talks
 
 A `client_user` talks through the web app, by chat ticket. The door refuses that
 role's token on its header and query path, which reach all of Hermes.
+It reads its own client's runs as a `client_viewer` does, without the agency's
+words and never a conversation, and never what one cost.
 
 Roles map to scopes when minted (`flotta.auth.ROLES`). Revocation is still
 rotating the one signing key, which revokes every token in every org — keep

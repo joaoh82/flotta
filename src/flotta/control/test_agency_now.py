@@ -3,7 +3,7 @@
 Two reads the Architect needs and no route gave a person: runs were listed per
 agent or per client, and what an agent is doing was the door's alone. Both keep
 to the caller's agency, to one client for someone confined to it, and to what
-a client's viewer may read of a run (D29).
+a client's people may read of a run (D29, FLOTTA-285).
 """
 
 from __future__ import annotations
@@ -114,13 +114,17 @@ def test_someone_confined_to_a_client_lists_that_clients_runs_only(api, fleet):
     assert _listed(api, GLOBEX_MEMBER) == [theirs]
 
 
-def test_a_clients_viewer_lists_its_own_without_the_agencys_words_or_any_conversation(api, fleet):
+@pytest.mark.parametrize("person", [ACME_VIEWER, ACME_USER], ids=["viewer", "user"])
+def test_a_clients_people_list_their_own_without_the_agencys_words_or_any_conversation(
+    api, fleet, person
+):
+    """A viewer (D29), and someone who talks to its agents (FLOTTA-285)."""
     run = _run(fleet, X)
     _run(fleet, G)
     with FleetStore(fleet) as store:
         store.open_chat_run(_ids(fleet)[X], "Hello.")
 
-    listed = api.get("/api/runs", headers=ACME_VIEWER)
+    listed = api.get("/api/runs", headers=person)
 
     assert listed.status_code == 200, listed.text
     assert [r["id"] for r in listed.json()["runs"]] == [run]
@@ -128,12 +132,14 @@ def test_a_clients_viewer_lists_its_own_without_the_agencys_words_or_any_convers
     assert "cost" not in listed.json()["runs"][0]
 
 
-def test_a_clients_user_and_nobody_at_all_list_no_runs(api, fleet):
+def test_a_client_token_that_only_reads_and_nobody_at_all_list_no_runs(api, fleet):
+    """`fleet:read` on one client and nothing else is neither of its people."""
     _run(fleet, X)
+    reader = _bearer(SCOPE_FLEET_READ, org="agency-x", client="acme")
 
-    assert api.get("/api/runs", headers=ACME_USER).status_code == 403
+    assert api.get("/api/runs", headers=reader).status_code == 403
     assert api.get("/api/runs").status_code == 401
-    assert api.get("/api/working", headers=ACME_USER).status_code == 403
+    assert api.get("/api/working", headers=reader).status_code == 403
     assert api.get("/api/working").status_code == 401
 
 
@@ -192,7 +198,8 @@ def test_a_conversation_is_said_to_be_one_with_nothing_of_what_was_said(api, fle
 
     (working,) = answer.json()["working"]
     assert (working["box"], working["trigger_kind"], working["about"]) == (X, "chat", "")
-    assert "4242" not in answer.text
+    # Not "4242": a `started_at` ends in six digits that are sometimes those.
+    assert "card number" not in answer.text
 
 
 def test_one_agent_is_asked_about_by_name_or_id(api, fleet):
@@ -214,11 +221,12 @@ def test_someone_confined_to_a_client_is_told_of_that_clients_agents_only(api, f
     assert api.get("/api/working", params={"box": X}, headers=GLOBEX_MEMBER).status_code == 404
 
 
-def test_a_clients_viewer_is_told_an_agent_is_working_and_not_on_what(api, fleet):
+@pytest.mark.parametrize("person", [ACME_VIEWER, ACME_USER], ids=["viewer", "user"])
+def test_a_clients_people_are_told_an_agent_is_working_and_not_on_what(api, fleet, person):
     run = _run(fleet, X, "Quietly chase Acme's late payment", running=True)
     _run(fleet, G, running=True)
 
-    answer = api.get("/api/working", headers=ACME_VIEWER)
+    answer = api.get("/api/working", headers=person)
 
     assert answer.status_code == 200, answer.text
     (working,) = answer.json()["working"]
@@ -226,8 +234,9 @@ def test_a_clients_viewer_is_told_an_agent_is_working_and_not_on_what(api, fleet
     assert "late payment" not in answer.text
 
 
-def test_a_clients_viewer_is_told_of_no_conversation(api, fleet):
+@pytest.mark.parametrize("person", [ACME_VIEWER, ACME_USER], ids=["viewer", "user"])
+def test_a_clients_people_are_told_of_no_conversation(api, fleet, person):
     with FleetStore(fleet) as store:
         store.open_chat_run(_ids(fleet)[X], "Hello.")
 
-    assert _working(api, ACME_VIEWER) == []
+    assert _working(api, person) == []

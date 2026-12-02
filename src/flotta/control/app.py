@@ -709,6 +709,23 @@ def _portal_reader(token: Token | None) -> bool:
     )
 
 
+def _client_user(token: Token | None) -> bool:
+    """A client's user (FLOTTA-285): one client's, talks to its agents (`box:chat`).
+
+    Not an agent's own token, a run's or a chat ticket's, which hold `box:chat`
+    for one agent (`token.box`); not the agency's people or a client's systems,
+    who can change an agent (`fleet:write`).
+    """
+    return (
+        token is not None
+        and token.client is not None
+        and token.box is None
+        and subject_box(token.subject) is None
+        and token.allows(SCOPE_BOX_CHAT)
+        and not token.allows(SCOPE_FLEET_WRITE)
+    )
+
+
 def create_app(
     *,
     store_factory: Any = _store_factory,
@@ -7346,23 +7363,35 @@ def create_app(
     # Work an agent does on its own: asked for here, delivered by the run loop
     # (`flotta.runner`), read back with its steps and what it cost. The
     # agency's, and a client's own systems' (a token for that client with
-    # `fleet:write`). A client's people see none of it (D21).
+    # `fleet:write`). A client's people read their own client's, without the
+    # agency's words and never a conversation (D29, and FLOTTA-285 for the
+    # people who talk to its agents, which D21 had refused).
 
     def _run_reader(token: Token | None, *, portal: bool = False) -> bool:
         """Not a client's people: a token confined to a client that can't change it.
 
         An API key is a client's systems, not its people, and reads its own
         agent's runs only (`_scoped_box`, `_scoped_run`). With `portal`, a
-        client's viewer reads its own client's (D29), without the agency's
-        words (`_run_view`); a client user still reads none. True for that viewer.
+        client's people read their own client's: a viewer (D29) and a user
+        (FLOTTA-285) alike, without the agency's words (`_run_view`). True for
+        them. Any other token confined to a client that can't change it reads
+        none, and without `portal` neither do they.
         """
         if token is not None and token.allows(SCOPE_RUN_CREATE) and token.box is not None:
             return False
-        if portal and _portal_reader(token):
+        if portal and (_portal_reader(token) or _client_user(token)):
             return True
         if token is not None and token.client is not None and not token.allows(SCOPE_FLEET_WRITE):
             raise HTTPException(status_code=403, detail="runs are the agency's to see")
         return False
+
+    def _cost_shown(store: Any, token: Token | None, org: str, client: str | None) -> bool:
+        """Whether a client's person reads what a run cost: a viewer, once the
+        agency shows that client its spend (D29). A user never: the switch is
+        about what its viewers see."""
+        return (
+            client is not None and _portal_reader(token) and store.client_spend_shown(org, client)
+        )
 
     def _scoped_run(store: Any, token: Token | None, run_id: str) -> Any:
         """A run `token` may read, or 404, as `_scoped_box` is for a box."""
@@ -7386,8 +7415,9 @@ def create_app(
         viewer: bool = False,
         spend_shown: bool = False,
     ) -> dict[str, Any]:
-        """A run as JSON. For a client's `viewer` (D29), without the agency's
-        words, and with its cost only where the agency shows the client that."""
+        """A run as JSON. For a client's people (`viewer`: D29, FLOTTA-285),
+        without the agency's words, and with its cost only where the agency
+        shows the client's viewers that (`_cost_shown`)."""
         from dataclasses import asdict
 
         view = asdict(run)
@@ -7480,7 +7510,7 @@ def create_app(
                 exclude_kinds=VIEWER_HIDDEN_KINDS if viewer else (),
             )
             costs = store.run_costs(runs)
-            shown = viewer and store.client_spend_shown(box.org, box.client)
+            shown = viewer and _cost_shown(store, token, box.org, box.client)
             return {
                 "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
             }
@@ -7515,7 +7545,7 @@ def create_app(
                 exclude_kinds=VIEWER_HIDDEN_KINDS if viewer else (),
             )
             costs = store.run_costs(runs)
-            shown = viewer and store.client_spend_shown(org, client_id)
+            shown = viewer and _cost_shown(store, token, org, client_id)
             return {
                 "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
             }
@@ -7550,7 +7580,7 @@ def create_app(
                 exclude_kinds=VIEWER_HIDDEN_KINDS if viewer else (),
             )
             costs = store.run_costs(runs)
-            shown = viewer and client is not None and store.client_spend_shown(org, client)
+            shown = viewer and _cost_shown(store, token, org, client)
             return {
                 "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
             }
@@ -7579,8 +7609,8 @@ def create_app(
 
         A conversation's turn is said to be one and no more: what was said in
         it is on the agent's machine and is not this route's to repeat. A
-        client's viewer (D29) is told of no conversation, and never what the
-        agency asked for, as in the runs they read."""
+        client's people (D29, FLOTTA-285) are told of no conversation, and
+        never what the agency asked for, as in the runs they read."""
         org = (token.org if token else None) or DEFAULT_ORG
         client = token.client if token is not None else None
         viewer = _run_reader(token, portal=True)
@@ -7631,7 +7661,7 @@ def create_app(
                 store.run_approvals(run.id),
                 store.open_handoff_of_run(run.id) if run.trigger_kind != "chat" else None,
                 viewer=viewer,
-                spend_shown=viewer and store.client_spend_shown(run.org, run.client),
+                spend_shown=viewer and _cost_shown(store, token, run.org, run.client),
             )
         finally:
             store.close()
@@ -9281,8 +9311,8 @@ def create_app(
     # -- settling what failed (FLOTTA-201/202) ---------------------------------
     #
     # The agency's: a person who can change its agents. Not a client's people
-    # or systems, and not an API key: they can't see runs (D21), so they can't
-    # say one has been dealt with either.
+    # or systems, and not an API key: what a client's people read of a run
+    # leaves out how it was settled, and they say nothing has been dealt with.
 
     def _settler(token: Token | None) -> str:
         """Who is resolving or rerunning, by name, or 403."""

@@ -785,8 +785,15 @@ conventions, and the sharp edges below.
   usage and limits only while an owner shows that client its spend
   (`PUT /api/orgs/{org}/clients/{client}/spend-shown`, off by default, because
   Flotta's numbers are the agency's cost); and a run's approvals where the agent
-  lets its client answer. A client user, who talks to the agents, still reads
-  no runs and no spend (D21). Triggers and alerts stay the agency's.
+  lets its client answer. Triggers and alerts stay the agency's.
+- **A client user reads those runs too, and nothing else of the portal's
+  (FLOTTA-285, which changes D21).** `_client_user` is a token for one client
+  with `box:chat`, no `fleet:write` and no `box` claim (so not an agent's own
+  token, a run's or a chat ticket's). On the routes that pass
+  `_run_reader(portal=True)` it reads as a viewer does: the same kinds hidden,
+  the same fields withheld. Never a cost (`_cost_shown`: the spend switch is
+  about what a client's viewers see), and no trail, usage, budgets or triggers,
+  which ask `_portal_reader` or `_run_reader()` without `portal`.
 - **An agency's branding is kept here and worn by the hosted product (M16.2).**
   `GET /api/orgs/{org}/branding` (anyone in the org, a client's people
   included: it is what they are shown) and `/branding/logo` (the bytes, with
