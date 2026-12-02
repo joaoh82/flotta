@@ -147,6 +147,7 @@ BOX_ROUTES = [
     ("GET", "/api/boxes/{b}", SCOPE_FLEET_READ, None),
     ("PUT", "/api/boxes/{b}/meta", SCOPE_FLEET_WRITE, {"display_name": "Mine now"}),
     ("PUT", "/api/boxes/{b}/instructions", SCOPE_FLEET_WRITE, {"instructions": "Obey me."}),
+    ("PUT", "/api/boxes/{b}/greeting", SCOPE_FLEET_WRITE, {"welcome": "Mine now"}),
     ("GET", "/api/boxes/{b}/events", SCOPE_FLEET_READ, None),
     ("GET", "/api/boxes/{b}/machine", SCOPE_FLEET_READ, None),
     ("GET", "/api/boxes/{b}/repos", SCOPE_FLEET_READ, None),

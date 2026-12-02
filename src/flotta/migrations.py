@@ -1445,6 +1445,25 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ALTER TABLE usage ADD COLUMN billed INTEGER NOT NULL DEFAULT 1",
         ),
     ),
+    Migration(
+        48,
+        "box greetings: an agent's welcome and the prompts offered under it",
+        # FLOTTA-279. What a front end shows in a conversation nobody has
+        # spoken in yet. Kept beside `box_meta` and not in it: that row is
+        # replaced whole when an agent is renamed. No reference to `boxes`, as
+        # `box_meta` has none; `purge_org` removes it by box. `starters_json`
+        # is a JSON list of at most three one-line prompts.
+        (
+            """
+            CREATE TABLE box_greetings (
+                box_id         TEXT PRIMARY KEY,
+                welcome        TEXT,
+                starters_json  TEXT NOT NULL DEFAULT '[]',
+                updated_at     TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

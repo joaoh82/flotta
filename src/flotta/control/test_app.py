@@ -2575,6 +2575,61 @@ def test_renaming_a_missing_agent_is_404(client):
     assert client.put("/api/boxes/nope/meta", json={"display_name": "x"}).status_code == 404
 
 
+# -- PUT /api/boxes/{id}/greeting ------------------------------------------
+
+
+def test_an_agent_has_no_greeting_until_one_is_set(client):
+    box = client.get("/api/boxes/eng-a").json()["box"]
+    assert (box["welcome"], box["starters"]) == (None, [])
+    listed = client.get("/api/boxes").json()["boxes"][0]
+    assert (listed["welcome"], listed["starters"]) == (None, [])
+
+
+def test_a_greeting_is_kept_and_read_back_on_the_agent_and_the_list(client):
+    body = client.put(
+        "/api/boxes/eng-a/greeting",
+        json={"welcome": " Hi, I am the front desk. ", "starters": ["Book a visit", "Hours"]},
+    )
+
+    assert body.status_code == 200
+    assert body.json()["box"]["welcome"] == "Hi, I am the front desk."
+    for box in (
+        client.get("/api/boxes/eng-a").json()["box"],
+        client.get("/api/boxes").json()["boxes"][0],
+    ):
+        assert box["welcome"] == "Hi, I am the front desk."
+        assert box["starters"] == ["Book a visit", "Hours"]
+
+
+def test_a_greeting_is_a_full_replace_and_leaves_the_agents_name_alone(client, fleet):
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name("eng-a")
+        store.set_box_meta(box.id, display_name="Front desk", instructions="Be warm.")
+    client.put("/api/boxes/eng-a/greeting", json={"welcome": "Hi", "starters": ["One"]})
+
+    body = client.put("/api/boxes/eng-a/greeting", json={"starters": ["Two"]}).json()["box"]
+
+    assert (body["welcome"], body["starters"]) == (None, ["Two"])
+    assert (body["display_name"], body["instructions"]) == ("Front desk", "Be warm.")
+    cleared = client.put("/api/boxes/eng-a/greeting", json={}).json()["box"]
+    assert (cleared["welcome"], cleared["starters"]) == (None, [])
+
+
+def test_a_rename_leaves_the_greeting_alone(client):
+    client.put("/api/boxes/eng-a/greeting", json={"welcome": "Hi", "starters": ["One"]})
+    body = client.put("/api/boxes/eng-a/meta", json={"display_name": "New"}).json()["box"]
+    assert (body["welcome"], body["starters"]) == ("Hi", ["One"])
+
+
+def test_a_greeting_that_cannot_be_kept_is_422_and_a_missing_agent_404(client):
+    long = client.put("/api/boxes/eng-a/greeting", json={"welcome": "x" * 601})
+    assert long.status_code == 422
+    assert "too long" in long.json()["detail"]
+    many = client.put("/api/boxes/eng-a/greeting", json={"starters": ["1", "2", "3", "4"]})
+    assert many.status_code == 422
+    assert client.put("/api/boxes/nope/greeting", json={"welcome": "x"}).status_code == 404
+
+
 # -- PUT /api/boxes/{id}/instructions --------------------------------------
 #
 # The verb that changes what an agent *is*. Separate from `/meta` because it
