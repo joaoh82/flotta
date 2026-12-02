@@ -500,6 +500,7 @@ def _box_dict(
     memory_mb: int | None = None,
     size_change: dict[str, Any] | None = None,
     screen_change: dict[str, Any] | None = None,
+    greeting: Any = None,
 ) -> dict[str, Any]:
     """The row, plus who the agent is when the caller has looked that up.
 
@@ -519,6 +520,11 @@ def _box_dict(
     out["display_name"] = meta.display_name if meta else None
     out["description"] = meta.description if meta else None
     out["instructions"] = meta.instructions if meta else None
+    # How it opens a conversation nobody has spoken in yet (FLOTTA-279): a
+    # welcome and up to three prompts to start from. A front end draws them;
+    # the agent is never sent them. Always present, as the three above are.
+    out["welcome"] = greeting.welcome if greeting else None
+    out["starters"] = list(greeting.starters) if greeting else []
     # What model the agent runs (FLOTTA-39), and whose choice that is: its
     # own, or the fleet's. `None` for both means the fleet has no model at
     # all, which the window should say rather than guess.
@@ -597,6 +603,7 @@ def _with_meta(store: Any, box: Any) -> dict[str, Any]:
         memory_mb=box_sizes(store, [box.id]).get(box.id),
         size_change=size_changes(store, [box.id]).get(box.id),
         screen_change=screen_changes(store, [box.id]).get(box.id),
+        greeting=store.greeting_for_box(box.id),
     )
 
 
@@ -4326,6 +4333,7 @@ def create_app(
 
         ids = [b.id for b in boxes]
         metas = store.meta_for_boxes(ids)
+        greetings = store.greetings_for_boxes(ids)
         models = store.models_for_boxes(ids)
         given = store.models_given(ids)
         changes = model_changes(store, ids)
@@ -4352,6 +4360,7 @@ def create_app(
                             memory_mb=sizes.get(b.id),
                             size_change=resizes.get(b.id),
                             screen_change=screens.get(b.id),
+                            greeting=greetings.get(b.id),
                         ),
                         **summaries[b.id],
                     },
@@ -4805,6 +4814,35 @@ def create_app(
                     display_name=body.get("display_name"),
                     description=body.get("description"),
                     instructions=current.instructions if current else None,
+                )
+            except InvalidBoxMetaError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return {"box": _with_meta(store, box)}
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/greeting")
+    def set_greeting(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
+        """How an agent opens a conversation nobody has spoken in yet
+        (FLOTTA-279): `welcome`, in the agent's voice, and `starters`, up to
+        three one-line prompts to begin from.
+
+        **Kept for a front end to draw, never sent to the agent.** So it shows
+        before the agent is awake, costs no model call, and is the same for an
+        agency's own image as for Flotta's agent. What the agent is told is
+        its instructions, which this does not touch.
+
+        **A full replace**, as `PUT …/meta` is: leaving `welcome` out clears
+        it, and so does leaving out `starters`.
+        """
+        from flotta.store import InvalidBoxMetaError
+
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            try:
+                store.set_box_greeting(
+                    box.id, welcome=body.get("welcome"), starters=body.get("starters")
                 )
             except InvalidBoxMetaError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -957,6 +957,74 @@ def test_the_meta_table_appears_on_a_store_that_predates_it(tmp_path):
         assert store.meta_for_box("b-old").display_name == "Survivor"
 
 
+# -- how an agent opens a conversation (FLOTTA-279) --------------------------
+
+
+def test_a_greeting_is_absent_until_set_then_tidied(store):
+    b = store.create_box("eng-f")
+    assert store.greeting_for_box(b.id) is None
+    kept = store.set_box_greeting(
+        b.id,
+        welcome="  Hi, I am the front desk. ",
+        starters=["Book a  visit", "  ", "Opening hours", "Book a visit"],
+    )
+    assert kept.welcome == "Hi, I am the front desk."
+    # One line each, blanks dropped, a repeat kept once.
+    assert kept.starters == ("Book a visit", "Opening hours")
+    assert store.greeting_for_box(b.id) == kept
+
+
+def test_a_greeting_is_replaced_whole_and_nothing_is_no_row(store):
+    b = store.create_box("eng-f")
+    store.set_box_greeting(b.id, welcome="Hello", starters=["One"])
+    only = store.set_box_greeting(b.id, starters=["Two"])
+    assert (only.welcome, only.starters) == (None, ("Two",))
+    assert store.set_box_greeting(b.id, welcome=" ", starters=[]) is None
+    assert store.greeting_for_box(b.id) is None
+
+
+def test_a_rename_leaves_the_greeting_alone(store):
+    """Why it is not two columns on `box_meta`: that row is replaced whole."""
+    b = store.create_box("eng-f")
+    store.set_box_greeting(b.id, welcome="Hello", starters=["One"])
+    store.set_box_meta(b.id, display_name="Renamed")
+    assert store.greeting_for_box(b.id).welcome == "Hello"
+
+
+def test_greetings_for_boxes_is_one_query_for_the_fleet(store):
+    a = store.create_box("eng-a")
+    b = store.create_box("eng-b")
+    store.set_box_greeting(a.id, welcome="A")
+    assert set(store.greetings_for_boxes([a.id, b.id, "b-nope"])) == {a.id}
+    assert store.greetings_for_boxes([]) == {}
+
+
+@pytest.mark.parametrize(
+    ("greeting", "says"),
+    [
+        ({"welcome": "x" * 601}, "welcome is too long"),
+        ({"welcome": 3}, "welcome is text"),
+        ({"welcome": "a\x00b"}, "NUL"),
+        ({"starters": "Book a visit"}, "starters is a list"),
+        ({"starters": [3]}, "a starter is text"),
+        ({"starters": ["x" * 141]}, "a starter is too long"),
+        ({"starters": ["1", "2", "3", "4"]}, "at most 3 starters"),
+    ],
+)
+def test_a_greeting_that_cannot_be_kept_is_refused(store, greeting, says):
+    from flotta.store import InvalidBoxMetaError
+
+    b = store.create_box("eng-f")
+    store.set_box_greeting(b.id, welcome="x" * 600, starters=["x" * 140] * 1)  # at the limit
+    with pytest.raises(InvalidBoxMetaError, match=says):
+        store.set_box_greeting(b.id, **greeting)
+
+
+def test_a_greeting_needs_a_real_box(store):
+    with pytest.raises(UnknownEntityError):
+        store.set_box_greeting("b-nope", welcome="ghost")
+
+
 # -- colleagues (M7: FLOTTA-54, default-allow since FLOTTA-65) ---------------
 
 

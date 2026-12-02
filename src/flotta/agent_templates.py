@@ -16,7 +16,8 @@ leaving it alone.
 **What a saved change promises:** it can make an agent. Each part is held to
 the limit the route that later applies it holds: instructions to what
 `POST /api/boxes` takes, rules to what an agent's rules take, a schedule to
-what a trigger takes, a tool to one the library has.
+what a trigger takes, a tool to one the library has, a welcome and its starters
+to what an agent's own may be.
 
 **What is never changed here:** a template's id, which agents record
 (`boxes.template`), and what it is called. A front end's name for a template is
@@ -36,6 +37,9 @@ from flotta.store import (
     DISPLAY_NAME_MAX,
     INSTRUCTIONS_MAX,
     MAX_TRIGGER_PROMPT,
+    WELCOME_MAX,
+    InvalidBoxMetaError,
+    validate_greeting,
 )
 
 #: The parts of a template the operator may change.
@@ -44,6 +48,8 @@ FIELDS = (
     "name",
     "description",
     "instructions",
+    "welcome",
+    "starters",
     "screen",
     "repositories",
     "pull_requests",
@@ -127,6 +133,15 @@ def _text(what: str, limit: int):
         return cleaned
 
     return parse
+
+
+def _starters(value: Any) -> list[str]:
+    """The prompts offered under a welcome, held to what an agent's own may be
+    (`store.validate_greeting`), since that is what they become."""
+    try:
+        return list(validate_greeting(None, value)[1])
+    except InvalidBoxMetaError as exc:
+        raise AgentTemplateError(str(exc)) from exc
 
 
 def _pull_requests(value: Any) -> dict[str, bool] | None:
@@ -234,6 +249,8 @@ _PARSERS = {
     "name": _text("the starting name", DISPLAY_NAME_MAX),
     "description": _text("the description", DESCRIPTION_MAX),
     "instructions": _text("the instructions", INSTRUCTIONS_MAX),
+    "welcome": _text("the welcome", WELCOME_MAX),
+    "starters": _starters,
     "screen": _flag("screen"),
     "repositories": _flag("repositories"),
     "pull_requests": _pull_requests,

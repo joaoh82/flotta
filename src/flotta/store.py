@@ -957,6 +957,7 @@ CLOSED_BY = ("operator", "owner")
 #: The tables whose rows belong to an org only through one of its boxes, which
 #: `purge_org` deletes by box (FLOTTA-224).
 PURGED_BY_BOX = (
+    "box_greetings",
     "box_mcp_config_pending",
     "box_mcp_grants",
     "box_meta",
@@ -1775,6 +1776,65 @@ class BoxMeta:
     display_name: str | None
     description: str | None
     instructions: str | None
+    updated_at: str
+
+
+#: What an agent's page shows before anyone has said anything (FLOTTA-279): a
+#: welcome in the agent's voice, and a few prompts to start from. A front end
+#: draws them; they are never sent to the agent. A starter is a button's
+#: label, so it is one line.
+WELCOME_MAX = 600
+STARTERS_MAX = 3
+STARTER_MAX = 140
+
+
+def validate_greeting(welcome: Any, starters: Any) -> tuple[str | None, tuple[str, ...]]:
+    """A welcome and its starters, tidied, or `InvalidBoxMetaError`.
+
+    Empty becomes nothing, as `validate_box_meta` has it: a blank welcome is
+    no welcome, and a blank starter is dropped, not kept as an empty button.
+    """
+    if welcome is not None and not isinstance(welcome, str):
+        raise InvalidBoxMetaError("welcome is text")
+    cleaned = (welcome or "").strip() or None
+    if cleaned is not None and len(cleaned) > WELCOME_MAX:
+        raise InvalidBoxMetaError(
+            f"welcome is too long ({len(cleaned)} > {WELCOME_MAX} characters)"
+        )
+    if cleaned is not None and "\x00" in cleaned:
+        raise InvalidBoxMetaError("welcome contains a NUL byte")
+    if starters is None:
+        starters = ()
+    if isinstance(starters, str) or not isinstance(starters, (list, tuple)):
+        raise InvalidBoxMetaError("starters is a list of short prompts")
+    kept: list[str] = []
+    for item in starters:
+        if not isinstance(item, str):
+            raise InvalidBoxMetaError("a starter is text")
+        # One line: a starter is a button's label and the message it sends.
+        line = " ".join(item.split())
+        if not line:
+            continue
+        if len(line) > STARTER_MAX:
+            raise InvalidBoxMetaError(
+                f"a starter is too long ({len(line)} > {STARTER_MAX} characters)"
+            )
+        if "\x00" in line:
+            raise InvalidBoxMetaError("a starter contains a NUL byte")
+        if line not in kept:
+            kept.append(line)
+    if len(kept) > STARTERS_MAX:
+        raise InvalidBoxMetaError(f"at most {STARTERS_MAX} starters, got {len(kept)}")
+    return cleaned, tuple(kept)
+
+
+@dataclass(frozen=True, slots=True)
+class BoxGreeting:
+    """How an agent opens a new conversation. See `validate_greeting`."""
+
+    box_id: str
+    welcome: str | None
+    starters: tuple[str, ...]
     updated_at: str
 
 
@@ -4103,6 +4163,58 @@ class FleetStore:
             tuple(box_ids),
         ).fetchall()
         return {str(r["box_id"]): _meta_from_row(r) for r in rows}
+
+    # -- how an agent opens a conversation (FLOTTA-279) ---------------------
+
+    def set_box_greeting(
+        self, box_id: str, *, welcome: Any = None, starters: Any = ()
+    ) -> BoxGreeting | None:
+        """Keep an agent's welcome and starters; both replaced, as its name and
+        description are. With neither, the row goes: "none" is no row, so a
+        reader never has to tell an empty greeting from a missing one.
+
+        Its own table and not two columns on `box_meta`: that row is replaced
+        whole by a rename, and on SQLite by `INSERT OR REPLACE`, which would
+        take a welcome with it.
+        """
+        if self.get_box(box_id) is None:
+            raise UnknownEntityError(f"no box {box_id!r}")
+        welcome, starters = validate_greeting(welcome, starters)
+        if welcome is None and not starters:
+            self._conn.execute("DELETE FROM box_greetings WHERE box_id = ?", (box_id,))
+            return None
+        now = _utcnow()
+        self._conn.execute(
+            "INSERT INTO box_greetings (box_id, welcome, starters_json, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (box_id) DO UPDATE SET welcome = EXCLUDED.welcome, "
+            "starters_json = EXCLUDED.starters_json, updated_at = EXCLUDED.updated_at",
+            (box_id, welcome, json.dumps(list(starters)), now),
+        )
+        return BoxGreeting(box_id, welcome, starters, now)
+
+    def greeting_for_box(self, box_id: str) -> BoxGreeting | None:
+        return self.greetings_for_boxes([box_id]).get(box_id)
+
+    def greetings_for_boxes(self, box_ids: list[str]) -> dict[str, BoxGreeting]:
+        """One query for the fleet list, as `meta_for_boxes` is."""
+        if not box_ids:
+            return {}
+        marks = ", ".join("?" for _ in box_ids)
+        rows = self._conn.execute(
+            "SELECT box_id, welcome, starters_json, updated_at "
+            f"FROM box_greetings WHERE box_id IN ({marks})",
+            tuple(box_ids),
+        ).fetchall()
+        return {
+            str(r["box_id"]): BoxGreeting(
+                box_id=str(r["box_id"]),
+                welcome=r["welcome"],
+                starters=tuple(json.loads(r["starters_json"] or "[]")),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        }
 
     # -- per-agent model ---------------------------------------------------
 

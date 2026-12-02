@@ -314,6 +314,7 @@ def test_portal_read_admits_no_writes(api, fleet):
     """A viewer's new scope reads; everything that changes an agent stays refused."""
     for method, path, body in (
         ("PUT", f"/api/boxes/{X}/meta", {"display_name": "Mine"}),
+        ("PUT", f"/api/boxes/{X}/greeting", {"welcome": "Mine"}),
         ("POST", f"/api/boxes/{X}/runs", {"prompt": "do things"}),
         ("PUT", f"/api/boxes/{X}/client-approvals", {"allowed": True}),
     ):
