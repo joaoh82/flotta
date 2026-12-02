@@ -1541,6 +1541,34 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ALTER TABLE architect_usage ADD COLUMN purpose TEXT NOT NULL DEFAULT 'architect'",
         ),
     ),
+    Migration(
+        51,
+        "box tools: the prepared tasks an agency gives an agent",
+        # FLOTTA-284. A tool is kept and never sent: a front end lists an
+        # agent's tools to whoever may talk to it and writes the message.
+        # `fields_json` is the form a person fills in first, as
+        # `agent_tools.checked` leaves it. `topic_id` is the topic it was made
+        # from, with no reference: turning "what people ask" off deletes the
+        # topic and leaves the tool. No reference to `boxes` either, as
+        # `box_meta` has none; `purge_org` removes it by box.
+        (
+            """
+            CREATE TABLE box_tools (
+                id           TEXT PRIMARY KEY,
+                box_id       TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                description  TEXT NOT NULL DEFAULT '',
+                icon         TEXT NOT NULL,
+                prompt       TEXT NOT NULL,
+                fields_json  TEXT NOT NULL DEFAULT '[]',
+                topic_id     TEXT,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX box_tools_box ON box_tools (box_id, created_at)",
+        ),
+    ),
 )
 
 

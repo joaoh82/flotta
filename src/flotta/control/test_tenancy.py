@@ -161,6 +161,15 @@ BOX_ROUTES = [
     ("PUT", "/api/boxes/{b}/client-screen-control", SCOPE_FLEET_WRITE, {"allowed": True}),
     ("PUT", "/api/boxes/{b}/next-steps", SCOPE_FLEET_WRITE, {"on": False}),
     ("POST", "/api/boxes/{b}/next-steps", SCOPE_BOX_CHAT, {"said": "What next?"}),
+    ("GET", "/api/boxes/{b}/tools", SCOPE_FLEET_READ, None),
+    ("POST", "/api/boxes/{b}/tools", SCOPE_FLEET_WRITE, {"name": "Mine", "prompt": "Do it."}),
+    (
+        "PUT",
+        "/api/boxes/{b}/tools/tl-000000000000",
+        SCOPE_FLEET_WRITE,
+        {"name": "Mine", "prompt": "Do it."},
+    ),
+    ("DELETE", "/api/boxes/{b}/tools/tl-000000000000", SCOPE_FLEET_WRITE, None),
     ("GET", "/api/boxes/{b}/rules", SCOPE_FLEET_WRITE, None),
     ("PUT", "/api/boxes/{b}/rules", SCOPE_FLEET_WRITE, {"never": ["x"]}),
     ("GET", "/api/boxes/{b}/mcp", SCOPE_FLEET_WRITE, None),
@@ -273,7 +282,8 @@ def test_every_box_route_is_here(api):
             path.replace("/acme/secrets", "/{owner}/{name}")
             .replace("/eng-a", "/{peer}")
             .replace("/t-000000000000", "/{run_id}")
-            .replace("/a-000000000000", "/{approval_id}"),
+            .replace("/a-000000000000", "/{approval_id}")
+            .replace("/tl-000000000000", "/{tool_id}"),
         )
         for method, path, _, _ in BOX_ROUTES
     }

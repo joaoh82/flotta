@@ -968,6 +968,7 @@ PURGED_BY_BOX = (
     "box_repos",
     "box_request_policy",
     "box_rules",
+    "box_tools",
     "client_approvers",
     "client_conversations",
     "client_screen_control",
@@ -1662,6 +1663,28 @@ def _architect_chat(row: Any) -> ArchitectChat:
 
 class ArchitectChatFullError(RuntimeError):
     """A person has as many chats, or a chat as many messages, as are kept."""
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTool:
+    """A prepared task an agency gave an agent (FLOTTA-284, `flotta.agent_tools`)."""
+
+    id: str
+    box_id: str
+    name: str
+    description: str
+    icon: str
+    #: What the agent is told, with `{Label}` for each field's answer.
+    prompt: str
+    fields: list[dict[str, Any]]
+    #: The topic it was made from, if any (`flotta.topics`).
+    topic_id: str | None
+    created_at: str
+    updated_at: str
+
+
+class ToolLimitError(RuntimeError):
+    """An agent has as many tools as are kept."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -5698,6 +5721,111 @@ class FleetStore:
             )
             for r in rows
         }
+
+    # -- an agent's tools (FLOTTA-284, `flotta.agent_tools`) ----------------------
+
+    @staticmethod
+    def _tool(row: Any) -> AgentTool:
+        try:
+            fields = json.loads(row["fields_json"] or "[]")
+        except ValueError:
+            fields = []
+        return AgentTool(
+            id=row["id"],
+            box_id=row["box_id"],
+            name=row["name"],
+            description=row["description"],
+            icon=row["icon"],
+            prompt=row["prompt"],
+            fields=fields if isinstance(fields, list) else [],
+            topic_id=row["topic_id"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def add_tool(self, box_id: str, spec: dict[str, Any], *, limit: int) -> AgentTool:
+        """Give `box_id` a tool, as `agent_tools.checked` left it. Refused with
+        `ToolLimitError` once it has `limit`: counted and added under one lock."""
+        box = self._get_box_or_raise(box_id)
+        if box.status in BOX_TERMINAL:
+            raise UnknownEntityError(f"box {box_id!r} has been destroyed")
+        tool_id = f"tl-{uuid.uuid4().hex[:12]}"
+        now = _utcnow()
+        with self._conn.transaction(guard="box_tools"):
+            held = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM box_tools WHERE box_id = ?", (box.id,)
+            ).fetchone()
+            if int(held["n"]) >= limit:
+                raise ToolLimitError(f"an agent has at most {limit} tools")
+            self._conn.execute(
+                "INSERT INTO box_tools (id, box_id, name, description, icon, prompt, fields_json, "
+                "topic_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tool_id,
+                    box.id,
+                    spec["name"],
+                    spec["description"],
+                    spec["icon"],
+                    spec["prompt"],
+                    json.dumps(spec["fields"]),
+                    spec.get("topic_id"),
+                    now,
+                    now,
+                ),
+            )
+        tool = self.get_tool(box.id, tool_id)
+        assert tool is not None
+        return tool
+
+    def get_tool(self, box_id: str, tool_id: str) -> AgentTool | None:
+        """One of `box_id`'s tools: a tool of another agent is none, whatever its id."""
+        row = self._conn.execute(
+            "SELECT * FROM box_tools WHERE id = ? AND box_id = ?", (tool_id, box_id)
+        ).fetchone()
+        return self._tool(row) if row else None
+
+    def update_tool(self, box_id: str, tool_id: str, spec: dict[str, Any]) -> AgentTool | None:
+        """Replace one of `box_id`'s tools whole. `None` if it has no such tool.
+        The topic it was made from stays unless `spec` names one."""
+        current = self.get_tool(box_id, tool_id)
+        if current is None:
+            return None
+        self._conn.execute(
+            "UPDATE box_tools SET name = ?, description = ?, icon = ?, prompt = ?, "
+            "fields_json = ?, topic_id = ?, updated_at = ? WHERE id = ? AND box_id = ?",
+            (
+                spec["name"],
+                spec["description"],
+                spec["icon"],
+                spec["prompt"],
+                json.dumps(spec["fields"]),
+                spec.get("topic_id") or current.topic_id,
+                _utcnow(),
+                tool_id,
+                box_id,
+            ),
+        )
+        return self.get_tool(box_id, tool_id)
+
+    def remove_tool(self, box_id: str, tool_id: str) -> bool:
+        if self.get_tool(box_id, tool_id) is None:
+            return False
+        self._conn.execute("DELETE FROM box_tools WHERE id = ? AND box_id = ?", (tool_id, box_id))
+        return True
+
+    def tools_of(self, box_ids: Sequence[str]) -> list[AgentTool]:
+        """The tools of these agents, each agent's in the order they were made."""
+        tools: list[AgentTool] = []
+        ids = list(box_ids)
+        for i in range(0, len(ids), _IN_CHUNK):
+            chunk = ids[i : i + _IN_CHUNK]
+            rows = self._conn.execute(
+                f"SELECT * FROM box_tools WHERE box_id IN ({','.join('?' * len(chunk))}) "
+                "ORDER BY box_id, created_at, id",
+                chunk,
+            ).fetchall()
+            tools.extend(self._tool(r) for r in rows)
+        return tools
 
     # -- what people ask (FLOTTA-283, `flotta.topics`) ---------------------------
 
