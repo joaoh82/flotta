@@ -159,6 +159,8 @@ BOX_ROUTES = [
     ("PUT", "/api/boxes/{b}/screen", SCOPE_FLEET_WRITE, {"screen": True}),
     ("PUT", "/api/boxes/{b}/client-approvals", SCOPE_FLEET_WRITE, {"allowed": True}),
     ("PUT", "/api/boxes/{b}/client-screen-control", SCOPE_FLEET_WRITE, {"allowed": True}),
+    ("PUT", "/api/boxes/{b}/next-steps", SCOPE_FLEET_WRITE, {"on": False}),
+    ("POST", "/api/boxes/{b}/next-steps", SCOPE_BOX_CHAT, {"said": "What next?"}),
     ("GET", "/api/boxes/{b}/rules", SCOPE_FLEET_WRITE, None),
     ("PUT", "/api/boxes/{b}/rules", SCOPE_FLEET_WRITE, {"never": ["x"]}),
     ("GET", "/api/boxes/{b}/mcp", SCOPE_FLEET_WRITE, None),

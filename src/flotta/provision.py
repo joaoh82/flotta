@@ -450,22 +450,43 @@ def gateway_secrets(
     The same three names as ever, so an image from before this works too: only the
     `providers:` entry in `flotta.box.inference` needs a newer one.
     """
-    from flotta.auth import SCOPE_MODEL_CALL, box_subject, mint
     from flotta.inference import is_openrouter, provider_secrets
 
     url = gateway_url(env)
     assert url is not None
-    token = mint(
-        subject=box_subject(box_id),
-        scopes={SCOPE_MODEL_CALL},
-        ttl_s=MODEL_TOKEN_TTL_S,
-        env=dict(env),
-        **_tenant_claims(org, client),
-    )
+    token = gateway_token(box_id, org=org, client=client, env=env)
     secrets = provider_secrets(model, url, token)
     if is_openrouter((env.get("FLOTTA_MODEL_BASE_URL") or "").strip()):
         secrets["FLOTTA_GATEWAY_UPSTREAM"] = "openrouter"
     return secrets
+
+
+def gateway_token(
+    box_id: str,
+    *,
+    org: str | None = None,
+    client: str | None = None,
+    ttl_s: int = MODEL_TOKEN_TTL_S,
+    key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """A `model:call` token that names this agent: what the gateway meters a
+    call against. Raises `AuthError`.
+
+    The one a box is given lives as long as the box. The control plane mints a
+    short one for a call it makes on an agent's behalf (FLOTTA-282), which the
+    gateway takes for the agent's own, so it lands on the agent's usage.
+    """
+    from flotta.auth import SCOPE_MODEL_CALL, box_subject, mint
+
+    return mint(
+        subject=box_subject(box_id),
+        scopes={SCOPE_MODEL_CALL},
+        ttl_s=ttl_s,
+        key=key,
+        env=dict(env) if env is not None else None,
+        **_tenant_claims(org, client),
+    )
 
 
 def _tenant_claims(org: str | None, client: str | None) -> dict[str, str]:

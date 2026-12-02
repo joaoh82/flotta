@@ -497,6 +497,7 @@ def _box_dict(
     model_change: dict[str, Any] | None = None,
     clients_answer_approvals: bool = False,
     client_screen_control: bool = False,
+    suggests_next_steps: bool = True,
     memory_mb: int | None = None,
     size_change: dict[str, Any] | None = None,
     screen_change: dict[str, Any] | None = None,
@@ -543,6 +544,9 @@ def _box_dict(
     # Whether a client's people may drive the agent's screen, not only watch
     # it (FLOTTA-209). `screen`, from the row, says whether there is one.
     out["client_screen_control"] = client_screen_control
+    # Whether follow-ups are proposed after its answers (FLOTTA-282): on unless
+    # the agency turned them off, since each is a small call on its usage.
+    out["suggests_next_steps"] = suggests_next_steps
     # The machine's memory in MB (FLOTTA-157), from the store rather than the
     # substrate (`provision.box_sizes`); None when nothing has said. And a
     # resize under way, which restarts the agent the way a model change does.
@@ -600,6 +604,7 @@ def _with_meta(store: Any, box: Any) -> dict[str, Any]:
         model_change=model_changes(store, [box.id]).get(box.id),
         clients_answer_approvals=store.clients_answer_approvals(box.id),
         client_screen_control=store.clients_control_screen(box.id),
+        suggests_next_steps=store.suggests_next_steps(box.id),
         memory_mb=box_sizes(store, [box.id]).get(box.id),
         size_change=size_changes(store, [box.id]).get(box.id),
         screen_change=screen_changes(store, [box.id]).get(box.id),
@@ -771,6 +776,10 @@ def create_app(
     #: Injected for the reason `reachable` is: an `httpx.AsyncBaseTransport`;
     #: `None` is the network. Nothing is sent without `$FLOTTA_ARCHITECT_API_KEY`.
     architect_transport: Any = None,
+    #: Reaches the model gateway for an agent's follow-ups (FLOTTA-282).
+    #: Injected for the reason `reachable` is: an `httpx.AsyncBaseTransport`;
+    #: `None` is the network. Nothing is sent without `$FLOTTA_GATEWAY_URL`.
+    next_steps_transport: Any = None,
 ) -> Any:
     """Build the control-plane app.
 
@@ -1378,6 +1387,8 @@ def create_app(
         try:
             yield
         finally:
+            if "client" in next_steps_state:
+                await next_steps_state["client"].aclose()
             if "client" in architect_state:
                 # The Architect's calls (FLOTTA-250): what is still being written, then the client.
                 await architect_state["client"].aclose()
@@ -4344,6 +4355,7 @@ def create_app(
         default_given = model_given_by_default()
         approvers = store.client_approvers(ids)
         screen_drivers = store.client_screen_controllers(ids)
+        quiet = store.next_steps_off(ids)
         return {
             "boxes": [
                 _for_reader(
@@ -4356,6 +4368,7 @@ def create_app(
                             given=given.get(b.id) or default_given,
                             clients_answer_approvals=b.id in approvers,
                             client_screen_control=b.id in screen_drivers,
+                            suggests_next_steps=b.id not in quiet,
                             model_change=changes.get(b.id),
                             memory_mb=sizes.get(b.id),
                             size_change=resizes.get(b.id),
@@ -6525,6 +6538,31 @@ def create_app(
                 box.id,
                 "client_screen_control_set",
                 {"allowed": allowed, "by": token.subject if token is not None else "operator"},
+            )
+            return {"box": _with_meta(store, box)}
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/next-steps")
+    def set_next_steps(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
+        """Whether follow-ups are proposed after this agent's answers (FLOTTA-282).
+
+        On unless the agency turns it off. Each proposal is one small model
+        call on the agent's own usage, so off stops the cost as well as the
+        suggestions: `POST /api/boxes/{box}/next-steps` then calls nothing.
+        """
+        on = body.get("on")
+        if not isinstance(on, bool):
+            raise HTTPException(status_code=422, detail='send {"on": true} or false')
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            store.set_suggests_next_steps(box.id, on)
+            store.add_event(
+                "box",
+                box.id,
+                "next_steps_set",
+                {"on": on, "by": token.subject if token is not None else "operator"},
             )
             return {"box": _with_meta(store, box)}
         finally:
@@ -10518,6 +10556,151 @@ def create_app(
             # What the ticket says, for the page to offer: the door decides.
             "screen": screen,
         }
+
+    # -- what a person might say next (FLOTTA-282) --------------------------
+    #
+    # Proposed by the control plane from the turn the door recorded, with one
+    # model call through the gateway as the agent: see `flotta.next_steps`.
+
+    next_steps_state: dict[str, Any] = {}
+    #: What was proposed for a turn, by its run: asking again costs nothing.
+    next_steps_made: dict[str, list[str]] = {}
+
+    def _turns_by(box: str, by: str) -> list[Any]:
+        from flotta import next_steps
+
+        store = store_factory()
+        try:
+            return store.chat_turns_by(box, by, limit=next_steps.TURNS)
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/next-steps")
+    async def propose_next_steps(
+        box_id: str, body: dict[str, Any], token: Token | None = needs_chat
+    ) -> Any:
+        """Up to three things the caller might say next to this agent, after
+        the answer to `{"said": "<the message they just sent>"}`: `{"steps": [...]}`.
+
+        For whoever had the turn, and nobody else: it is read from the `chat`
+        runs the door recorded with the caller's own ticket, so nobody is
+        proposed anything from a conversation that was not theirs. `said` only
+        picks which turn, so that a page asking before the door has recorded
+        its turn waits for it (`next_steps.WAIT_S`) and is never answered from
+        the one before.
+
+        **One model call through the gateway, as the agent**, on its model: on
+        its usage, under its budgets. None for an agent whose agency turned
+        them off, one that is paused, or a fleet with no gateway.
+
+        **No suggestions is an answer, not an error**: `steps` is empty and
+        `why` says which of those it was, for whoever is looking. A front end
+        shows nothing.
+        """
+        import httpx
+
+        from flotta import next_steps
+        from flotta.provision import gateway_token, gateway_url
+
+        said = body.get("said")
+        if not isinstance(said, str) or not said.strip():
+            raise HTTPException(
+                status_code=422, detail='send {"said": "<the message that was just answered>"}'
+            )
+        by = token.subject if token is not None else "operator"
+
+        def none(why: str) -> dict[str, Any]:
+            return {"steps": [], "why": why}
+
+        def read() -> tuple[Any, bool, str | None, Any]:
+            store = store_factory()
+            try:
+                box = _scoped_box(store, token, box_id)
+                if token is not None and admits(
+                    token, box_id=box.id, box_name=box.name, org=box.org, client=box.client
+                ):
+                    raise HTTPException(status_code=404, detail=f"no box {box_id!r}")
+                return (
+                    box,
+                    store.suggests_next_steps(box.id),
+                    _model_of(store, box.id),
+                    store.meta_for_box(box.id),
+                )
+            finally:
+                store.close()
+
+        box, on, model, meta = await asyncio.to_thread(read)
+        if not on:
+            return none("off")
+        if box.status == "paused" or is_terminal("box", box.status):
+            return none("paused")
+        url = gateway_url()
+        if url is None or key is None or model is None:
+            return none("no_gateway")
+
+        # The door records a turn off the conversation, so its end lands after
+        # the page saw the answer. Wait for the turn that was asked about.
+        deadline = time.monotonic() + next_steps.WAIT_S
+        while True:
+            turns = await asyncio.to_thread(_turns_by, box.id, by)
+            latest = turns[0] if turns else None
+            heard = latest is not None and next_steps.same_message(said, latest.prompt)
+            if heard and latest.status != "running":
+                break
+            if time.monotonic() >= deadline:
+                return none("no_turn")
+            await asyncio.sleep(0.25)
+        if latest.status != "done" or not (latest.output or "").strip():
+            return none("no_answer")
+        if latest.id in next_steps_made:
+            return {"steps": next_steps_made[latest.id]}
+
+        exchanges = [
+            next_steps.Turn(said=run.prompt, answered=run.output)
+            for run in reversed(turns)
+            if run.status == "done" and (run.output or "").strip()
+        ]
+        name = (meta.display_name if meta is not None else None) or box.name.split("--")[0]
+        sent = next_steps.payload(
+            model, name, meta.description if meta is not None else None, exchanges
+        )
+        try:
+            bearer = gateway_token(
+                box.id,
+                org=box.org,
+                client=box.client,
+                ttl_s=next_steps.TOKEN_TTL_S,
+                key=key,
+            )
+        except AuthError:
+            return none("no_gateway")
+        if "client" not in next_steps_state:
+            next_steps_state["client"] = httpx.AsyncClient(
+                transport=next_steps_transport, timeout=next_steps.TIMEOUT_S, trust_env=False
+            )
+        try:
+            reply = await next_steps_state["client"].post(
+                f"{url}/chat/completions",
+                headers={"authorization": f"Bearer {bearer}"},
+                json=sent,
+            )
+        except httpx.HTTPError as exc:
+            _log.warning("no next steps for %s: the gateway was not reached (%s)", box.name, exc)
+            return none("unreachable")
+        if reply.status_code == 402:
+            # Over a budget, or the check could not be made: the gateway said no.
+            return none("budget")
+        if reply.status_code != 200:
+            _log.warning("no next steps for %s: the gateway said %s", box.name, reply.status_code)
+            return none("refused")
+        try:
+            steps = next_steps.parse(next_steps.reply_text(reply.json()), asked=latest.prompt)
+        except ValueError:
+            return none("unreadable")
+        if len(next_steps_made) >= 2_000:
+            next_steps_made.clear()
+        next_steps_made[latest.id] = steps
+        return {"steps": steps} if steps else none("nothing")
 
     @app.delete("/api/boxes/{box_id}")
     def destroy_box(box_id: str, token: Token | None = needs_destroy) -> Any:

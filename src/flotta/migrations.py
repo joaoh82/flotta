@@ -1464,6 +1464,22 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        49,
+        "next steps off: the agents that propose no follow-ups after an answer",
+        # FLOTTA-282. A row means off, unlike `client_approvers`, where a row
+        # means yes: follow-ups are offered unless an agency turns them off, so
+        # every agent that exists has them and none needs a row. No reference
+        # to `boxes`, as `box_meta` has none; `purge_org` removes it by box.
+        (
+            """
+            CREATE TABLE box_next_steps_off (
+                box_id      TEXT PRIMARY KEY,
+                updated_at  TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 
