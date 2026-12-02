@@ -150,10 +150,9 @@ def test_asks_are_grouped_into_topics_most_asked_first(api, fleet, upstream):
         [(b["box_id"], b["box_name"], b["client"], b["asked"]) for b in t["boxes"]]
         for t in body["topics"]
     ]
-    assert boxes == [
-        [(ids[X], X, "acme", 3)],
-        [(ids[DESK], DESK, "globex", 1), (ids[X], X, "acme", 1)],
-    ]
+    assert boxes[0] == [(ids[X], X, "acme", 3)]
+    # Asked once each: which comes first is not promised, only that both are there.
+    assert sorted(boxes[1]) == sorted([(ids[DESK], DESK, "globex", 1), (ids[X], X, "acme", 1)])
     assert body["read_at"]
 
 
