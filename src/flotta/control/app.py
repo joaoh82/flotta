@@ -20,6 +20,11 @@ its memory*, and a dashboard that shows a fleet should not carry that.
 sweeping and nothing about the fleet's contents, and a liveness probe cannot
 hold a credential.
 
+`/public/founding` is open too. It reports how many Founding Studio places
+are taken, how many remain, and the total of five. It names no org and no
+person. The marketing site reads it with GET. When the database does not
+answer within a couple of seconds, the response is 503 and names nothing.
+
 The bind guard survives, with a smaller job. It used to mean "there is no way
 to authenticate this, so do not expose it"; it now means "auth is not
 configured, so do not expose it". Copying Hermes's own gate was deliberate: M3
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import ipaddress
 import logging
@@ -399,6 +405,13 @@ def check_bind(host: str, *, env: dict[str, str] | None = None) -> None:
 #: applied), by URL. `_store_factory` prepares each once.
 _prepared: set[str] = set()
 
+#: Set only while `GET /public/founding` opens its store. That read passes a
+#: short connect timeout and stays off the idle pool, so the limit cannot
+#: reach another route. Unset, `_store_factory` is unchanged.
+_public_read_timeout: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "flotta_public_read_timeout", default=None
+)
+
 
 def _store_factory() -> FleetStore:
     """A fresh store per request, **prepared once per process**, on a reused
@@ -430,18 +443,39 @@ def _store_factory() -> FleetStore:
 
     Two first requests at once may both prepare, which is what every request
     did before and is safe for the same reason (the lock).
+
+    A public founding read sets `_public_read_timeout` first. That open uses
+    its own connection, with a connect timeout, and does not take one from
+    the idle pool. Every other call leaves the variable unset and reaches
+    the pool as before.
     """
     # No argument on purpose: FleetStore owns the $FLOTTA_DATABASE_URL /
     # $FLOTTA_STORE / ./fleet.db chain. This function used to re-implement it
     # and got it wrong — the service honoured the database URL but not
     # $FLOTTA_STORE, and served an empty fleet from a file nobody meant while
     # `flotta ps` in the same shell listed the real one.
+    timeout = _public_read_timeout.get()
     url = postgres_target()
     if url is None:
-        return FleetStore()
-    store = FleetStore(prepare=url not in _prepared, reuse=True)
+        if timeout is None:
+            return FleetStore()
+        return FleetStore(connect_timeout=timeout, statement_timeout_ms=_timeout_ms(timeout))
+    if timeout is None:
+        store = FleetStore(prepare=url not in _prepared, reuse=True)
+    else:
+        store = FleetStore(
+            prepare=url not in _prepared,
+            reuse=False,
+            connect_timeout=timeout,
+            statement_timeout_ms=_timeout_ms(timeout),
+        )
     _prepared.add(url)
     return store
+
+
+def _timeout_ms(timeout_s: float) -> int:
+    """`timeout_s` as whole milliseconds, for `statement_timeout`."""
+    return int(timeout_s * 1000)
 
 
 #: Do not write an `addressed` event more often than this. Without a floor,
@@ -814,6 +848,7 @@ def create_app(
     """
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
+    from flotta.founding import FoundingCors, SpotsCache
     from flotta.mail import (
         DECLINE_REASON_MAX,
         Message,
@@ -1450,6 +1485,8 @@ def create_app(
 
     app = FastAPI(title="Flotta control plane", lifespan=lifespan)
     app.state.loop_state = state
+    app.state.founding_spots = SpotsCache()
+    app.add_middleware(FoundingCors)
 
     @app.exception_handler(LimitReachedError)
     def _limit_reached(_request: Request, exc: LimitReachedError) -> Any:
@@ -1538,6 +1575,53 @@ def create_app(
             },
             status_code=200 if healthy else 503,
         )
+
+    def _read_founding_spots() -> dict[str, int]:
+        """The public count, from the same query the cap uses.
+
+        The open and the count each wait at most a couple of seconds. On the
+        control plane's factory that open stays off the idle pool, so the
+        limit does not follow the connection to another route.
+        """
+        from flotta.founding import FOUNDING_SPOTS_DB_TIMEOUT_S, spots
+
+        token = _public_read_timeout.set(FOUNDING_SPOTS_DB_TIMEOUT_S)
+        store = None
+        try:
+            store = store_factory()
+            store.bound_public_read(FOUNDING_SPOTS_DB_TIMEOUT_S)
+            return spots(store.founding_taken())
+        finally:
+            _public_read_timeout.reset(token)
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    _log.warning("could not close the public founding read", exc_info=True)
+
+    @app.get("/public/founding")
+    def public_founding(request: Request) -> Any:
+        """How many Founding Studio places are left.
+
+        No credential. The body is taken, remaining and total, and nothing
+        else. taken is how many founding orgs are approved, the same count
+        the cap enforces. remaining is never negative. A browser on the
+        marketing site may read this with GET. The answer is reused for a
+        few seconds, and the sign-up still counts under its own lock. When
+        the database does not answer, the body is `{"detail": "unavailable"}`
+        and the status is 503. A failure is not kept in place of the count.
+        """
+        from fastapi.responses import JSONResponse
+
+        from flotta.founding import FOUNDING_SPOTS_CACHE_S
+
+        headers = {"Cache-Control": f"public, max-age={FOUNDING_SPOTS_CACHE_S}"}
+        try:
+            body = request.app.state.founding_spots.get(_read_founding_spots)
+        except Exception:
+            _log.warning("public founding count could not be read", exc_info=True)
+            return JSONResponse({"detail": "unavailable"}, status_code=503, headers=headers)
+        return JSONResponse(body, headers=headers)
 
     # -- orgs and clients (M11.7) ------------------------------------------
     #

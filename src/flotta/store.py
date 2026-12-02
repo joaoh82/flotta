@@ -2045,6 +2045,8 @@ class FleetStore:
         *,
         prepare: bool = True,
         reuse: bool = False,
+        connect_timeout: float | None = None,
+        statement_timeout_ms: int | None = None,
     ) -> None:
         """Open the fleet store.
 
@@ -2066,6 +2068,10 @@ class FleetStore:
         `close()` keeps this one for the next store (`db.connect`). Also the
         control plane's: connecting was most of a request's CPU (FLOTTA-178).
         SQLite ignores it.
+
+        `connect_timeout` and `statement_timeout_ms` bound this connection
+        alone. The public founding count passes them and does not reuse the
+        pool. Left unset, a connection waits as it always has.
         """
         db_path, url = _resolve_target(db_path)
         self.is_postgres = db.is_postgres_url(url)
@@ -2073,15 +2079,24 @@ class FleetStore:
         #: connection to the same place — which is the only way to test that
         #: the concurrency guard actually serialises anything.
         self._url = url or str(db_path or DEFAULT_DB_PATH)
-        self._conn = db.connect(url or db_path or DEFAULT_DB_PATH, reuse=reuse)
+        self._release_statement_timeout = False
+        self._statement_timeout_s = (
+            None if statement_timeout_ms is None else statement_timeout_ms / 1000
+        )
+        self._conn = db.connect(
+            url or db_path or DEFAULT_DB_PATH, reuse=reuse, connect_timeout=connect_timeout
+        )
         if not prepare:
             self.migrations_applied: list[int] = []
+            self._arm_statement_timeout()
             return
         if not self.is_postgres:
             # A pre-M0 file is refused rather than rendered as an empty fleet.
             # Postgres cannot be in that state: there is no legacy deployment.
             self._check_not_legacy(db_path if db_path is not None else DEFAULT_DB_PATH)
         dialect = "postgres" if self.is_postgres else "sqlite"
+        # The statement limit is applied after the schema, so a migration is
+        # not cut off by the public count's couple of seconds.
         # The baseline, then the numbered steps on top of it. The baseline is
         # frozen for the tables it has: a column change to one of them is a
         # migration, or a fresh store and an upgraded one would disagree.
@@ -2092,6 +2107,16 @@ class FleetStore:
             self.migrations_applied = migrations.apply(self._conn, dialect=dialect)
             if MCP_BIND_MIGRATION in self.migrations_applied:
                 self._bind_mcp_connections()
+        except BaseException:
+            self._conn.close()
+            raise
+        self._arm_statement_timeout()
+
+    def _arm_statement_timeout(self) -> None:
+        if self._statement_timeout_s is None:
+            return
+        try:
+            self.bound_public_read(self._statement_timeout_s)
         except BaseException:
             self._conn.close()
             raise
@@ -2145,7 +2170,34 @@ class FleetStore:
             f"  rm -f {db_path} {db_path}-wal {db_path}-shm"
         )
 
+    def bound_public_read(self, timeout_s: float) -> None:
+        """Bound later statements on this connection to `timeout_s` seconds.
+
+        `GET /public/founding` is the caller. Postgres sets `statement_timeout`
+        and `close` clears it, so a connection handed back to the pool does
+        not keep the limit. SQLite sets this connection's busy timeout, which
+        ends with the connection.
+        """
+        ms = int(timeout_s * 1000)
+        if self.is_postgres:
+            self._conn.execute(
+                "SELECT set_config('statement_timeout', ?, false)",
+                (str(ms),),
+            )
+            self._release_statement_timeout = True
+            return
+        self._conn.execute(f"PRAGMA busy_timeout = {ms}")
+
     def close(self) -> None:
+        if self._release_statement_timeout:
+            self._release_statement_timeout = False
+            try:
+                self._conn.execute("SELECT set_config('statement_timeout', '0', false)")
+            except Exception:
+                # The count timed out, or the server stopped answering. Drop
+                # the connection rather than return it to the pool still limited.
+                if getattr(self._conn, "_reuse", False):
+                    self._conn._reuse = False
         self._conn.close()
 
     def __enter__(self) -> FleetStore:
@@ -3460,6 +3512,15 @@ class FleetStore:
         from flotta.founding import FOUNDING_CAP
 
         return self._founding_count() < FOUNDING_CAP
+
+    def founding_taken(self) -> int:
+        """How many founding places are taken.
+
+        The same count the cap enforces (`_founding_count`): approved founding
+        orgs, including ones later suspended or closed. Pending and declined
+        orgs are not in it. `GET /public/founding` reports this number.
+        """
+        return self._founding_count()
 
     def _emit_signup(self, created: tuple[User, Org, Membership]) -> None:
         """`signup_completed`, after the org is committed. Never fails the sign-up."""

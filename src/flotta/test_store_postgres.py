@@ -541,3 +541,108 @@ def test_two_founding_approvals_cannot_both_take_the_last_place(pg_store):
         if pg_store.get_org(f"last-{index}").status == "pending"
     )
     assert pending.trial_from is None
+
+
+def test_the_public_founding_count_matches_the_cap_on_postgres(pg_store):
+    """`GET /public/founding` is `_founding_count` on Postgres, with no credential.
+
+    Pending, declined and a studio org are not places. An approved founding
+    org counts during its trial (`price_until` is empty) and still counts
+    after it is suspended. The body is the three numbers and nothing else.
+    """
+    from fastapi.testclient import TestClient
+
+    from flotta.control.test_sign_in import _app
+    from flotta.founding import FOUNDING_CAP, Attribution, spots
+
+    pg_store.sign_up(
+        "pending@example.com",
+        "pending-pg",
+        "Pending Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    pg_store.sign_up(
+        "declined@example.com",
+        "declined-pg",
+        "Declined Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    assert pg_store.decide_org("declined-pg", approve=False).status == "declined"
+    pg_store.sign_up(
+        "studio@example.com",
+        "studio-pg",
+        "Studio Agency",
+        attribution=Attribution(plan="studio", interval="month"),
+    )
+    pg_store.decide_org("studio-pg", approve=True)
+    pg_store.sign_up(
+        "founding@example.com",
+        "founding-pg",
+        "Founding Agency",
+        attribution=Attribution(plan="founding", interval="month"),
+    )
+    approved = pg_store.decide_org("founding-pg", approve=True)
+    assert approved.price_until is None
+    pg_store.suspend_org("founding-pg")
+    assert pg_store.founding_taken() == pg_store._founding_count() == 1
+
+    with TestClient(_app(pg_store._url)) as client:
+        answer = client.get("/public/founding")
+    assert answer.status_code == 200
+    assert (
+        answer.json()
+        == spots(1)
+        == {
+            "taken": 1,
+            "remaining": FOUNDING_CAP - 1,
+            "total": FOUNDING_CAP,
+        }
+    )
+    assert set(answer.json()) == {"taken", "remaining", "total"}
+    for secret in (
+        "pending@example.com",
+        "declined@example.com",
+        "founding@example.com",
+        "pending-pg",
+        "founding-pg",
+        "Pending Agency",
+        "Founding Agency",
+    ):
+        assert secret not in answer.text
+
+
+def test_the_public_read_stops_a_slow_query_and_leaves_the_pool(pg_store):
+    """A 2s statement timeout cancels the count's connection and no other.
+
+    The connection is not reused, so the limit ends with it. A later open of
+    the same database waits as long as it always has.
+    """
+    import time
+
+    from flotta import db
+    from flotta.founding import FOUNDING_SPOTS_DB_TIMEOUT_S
+    from flotta.store import FleetStore
+
+    started = time.monotonic()
+    store = FleetStore(
+        pg_store._url,
+        prepare=False,
+        reuse=False,
+        connect_timeout=FOUNDING_SPOTS_DB_TIMEOUT_S,
+        statement_timeout_ms=int(FOUNDING_SPOTS_DB_TIMEOUT_S * 1000),
+    )
+    try:
+        with pytest.raises(Exception) as caught:
+            store._conn.execute("SELECT pg_sleep(5)")
+    finally:
+        store.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.5, elapsed
+    assert "timeout" in str(caught.value).lower()
+
+    plain = db.connect(pg_store._url, reuse=True)
+    try:
+        show = plain.execute("SHOW statement_timeout").fetchone()["statement_timeout"]
+    finally:
+        plain.close()
+    assert show in {"0", "0ms"}, show

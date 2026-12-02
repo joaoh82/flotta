@@ -217,6 +217,7 @@ def connect(
     *,
     env: dict[str, str] | None = None,
     reuse: bool = False,
+    connect_timeout: float | None = None,
 ) -> Connection:
     """Open the fleet store, choosing an engine from what it was given.
 
@@ -227,11 +228,17 @@ def connect(
     `reuse` takes an idle Postgres connection when this process has one and
     keeps this one when it is closed ("Reusing Postgres connections" above).
     SQLite ignores it: opening a file costs nothing.
+
+    `connect_timeout` is seconds, and only for the caller that passes it. The
+    public founding count does. Every other open keeps the driver's own wait,
+    and the idle pool is untouched.
     """
     url = resolve_url(str(target) if target is not None else None, env)
     if is_postgres_url(url):
-        return PostgresConnection(url, reuse=reuse)  # type: ignore[arg-type]
-    return SqliteConnection(target if target is not None else "fleet.db")
+        return PostgresConnection(  # type: ignore[arg-type]
+            url, reuse=reuse, connect_timeout=connect_timeout
+        )
+    return SqliteConnection(target if target is not None else "fleet.db", timeout_s=connect_timeout)
 
 
 # --- SQLite ---------------------------------------------------------------
@@ -242,8 +249,13 @@ class SqliteConnection:
 
     placeholder = "?"
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._conn = sqlite3.connect(str(db_path), isolation_level=None)
+    def __init__(self, db_path: str | Path, *, timeout_s: float | None = None) -> None:
+        # `timeout` is this connection's busy wait. Omitting it leaves SQLite's
+        # own default, which is what every store but the public count uses.
+        kwargs: dict[str, Any] = {}
+        if timeout_s is not None:
+            kwargs["timeout"] = timeout_s
+        self._conn = sqlite3.connect(str(db_path), isolation_level=None, **kwargs)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._enable_wal()
@@ -413,7 +425,9 @@ class PostgresConnection:
 
     placeholder = "%s"
 
-    def __init__(self, url: str, *, reuse: bool = False) -> None:
+    def __init__(
+        self, url: str, *, reuse: bool = False, connect_timeout: float | None = None
+    ) -> None:
         """Connect to `url`, or with `reuse` take an idle connection to it.
 
         A reused connection never prepares statements on the server
@@ -449,12 +463,15 @@ class PostgresConnection:
                     self._conn = raw
                     return
         try:
-            self._conn = psycopg.connect(
-                url,
-                autocommit=True,
-                row_factory=psycopg.rows.dict_row,
-                **({"prepare_threshold": None} if reuse else {}),
-            )
+            kwargs: dict[str, Any] = {
+                "autocommit": True,
+                "row_factory": psycopg.rows.dict_row,
+            }
+            if reuse:
+                kwargs["prepare_threshold"] = None
+            if connect_timeout is not None:
+                kwargs["connect_timeout"] = connect_timeout
+            self._conn = psycopg.connect(url, **kwargs)
         except Exception as exc:
             # The URL carries a password and this message reaches stderr.
             # psycopg's own errors do not echo conninfo today, but "today" is
