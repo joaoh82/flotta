@@ -962,6 +962,7 @@ PURGED_BY_BOX = (
     "box_mcp_grants",
     "box_meta",
     "box_models",
+    "box_next_steps_off",
     "box_peer_blocks",
     "box_pr_policy",
     "box_repos",
@@ -4565,6 +4566,69 @@ class FleetStore:
             "SELECT box_id FROM client_approvers WHERE box_id = ?", (box_id,)
         ).fetchone()
         return row is not None
+
+    def set_suggests_next_steps(self, box_id: str, on: bool) -> None:
+        """Whether follow-ups are proposed after this agent's answers (FLOTTA-282).
+
+        A row means off, so an agent nobody has decided about proposes them.
+        """
+        self._get_box_or_raise(box_id)
+        if on:
+            self._conn.execute("DELETE FROM box_next_steps_off WHERE box_id = ?", (box_id,))
+            return
+        self._conn.execute(
+            "INSERT INTO box_next_steps_off (box_id, updated_at) VALUES (?, ?) "
+            "ON CONFLICT (box_id) DO NOTHING",
+            (box_id, _utcnow()),
+        )
+
+    def suggests_next_steps(self, box_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT box_id FROM box_next_steps_off WHERE box_id = ?", (box_id,)
+        ).fetchone()
+        return row is None
+
+    def next_steps_off(self, box_ids: list[str]) -> set[str]:
+        """Which of these propose none. One query for the fleet list, not one per row."""
+        if not box_ids:
+            return set()
+        marks = ", ".join("?" for _ in box_ids)
+        rows = self._conn.execute(
+            f"SELECT box_id FROM box_next_steps_off WHERE box_id IN ({marks})",
+            tuple(box_ids),
+        ).fetchall()
+        return {str(r["box_id"]) for r in rows}
+
+    def chat_turns_by(self, box_id: str, by: str, *, limit: int = 3, scan: int = 200) -> list[Run]:
+        """`by`'s latest turns with this agent, newest first, in the conversation
+        of the newest (FLOTTA-282): the `chat` runs the door recorded with that
+        person's ticket. At most `limit`, out of the agent's newest `scan` turns,
+        so a busy agent's other people cost a bounded read.
+
+        Whatever their status: the newest may still be `running`, which a
+        caller waiting for its answer wants to know.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE box_id = ? AND trigger_kind = 'chat' "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (box_id, scan),
+        ).fetchall()
+        turns: list[Run] = []
+        conversation: str | None = None
+        for row in rows:
+            run = _run_from_row(row)
+            given = run.input if isinstance(run.input, dict) else {}
+            if given.get("by") != by:
+                continue
+            session = chat_conversation(given)
+            if not turns:
+                conversation = session
+            elif session != conversation:
+                continue
+            turns.append(run)
+            if len(turns) == limit:
+                break
+        return turns
 
     def set_client_spend_shown(self, org_id: str, client_id: str, shown: bool) -> None:
         """Whether this client's viewers see what its agents cost (M16.1, D29).

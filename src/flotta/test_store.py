@@ -1344,3 +1344,66 @@ def test_an_api_key_notes_its_use_to_the_minute(store):
     )
     later = first + timedelta(minutes=2)
     assert store.api_key(secret, now=later).last_used_at == later.isoformat()
+
+
+# -- follow-ups after an answer (FLOTTA-282) -----------------------------------
+
+
+def test_an_agent_proposes_next_steps_until_they_are_turned_off(store, box):
+    other = store.create_box("eng-c")
+
+    assert store.suggests_next_steps(box.id)
+    store.set_suggests_next_steps(box.id, False)
+    store.set_suggests_next_steps(box.id, False)
+
+    assert not store.suggests_next_steps(box.id)
+    assert store.suggests_next_steps(other.id)
+    assert store.next_steps_off([box.id, other.id]) == {box.id}
+    assert store.next_steps_off([]) == set()
+
+    store.set_suggests_next_steps(box.id, True)
+
+    assert store.suggests_next_steps(box.id)
+    assert store.next_steps_off([box.id, other.id]) == set()
+    with pytest.raises(UnknownEntityError):
+        store.set_suggests_next_steps("b-000000000000", False)
+
+
+def _said(store, box, prompt, by, session, *, answer="Yes.", at):
+    run = store.open_chat_run(
+        box.id,
+        prompt,
+        input={"session_id": session, "stored_session_id": session, "by": by, "client": True},
+        started_at=at,
+    )
+    if answer is not None:
+        store.finish_chat_run(run.id, box.id, "done", output=answer, now=at + timedelta(seconds=5))
+    return run
+
+
+def test_a_persons_latest_turns_are_theirs_and_one_conversations(store, box):
+    start = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    minute = timedelta(minutes=1)
+    first = _said(store, box, "Opening hours?", "ana", "c-1", at=start)
+    _said(store, box, "Deliver to Lund?", "ana", "c-2", at=start + minute)
+    _said(store, box, "And Saturdays?", "ben", "c-1", at=start + 2 * minute)
+    second = _said(store, box, "On holidays too?", "ana", "c-1", at=start + 3 * minute)
+    latest = _said(store, box, "Thanks. Parking?", "ana", "c-1", answer=None, at=start + 4 * minute)
+
+    turns = store.chat_turns_by(box.id, "ana")
+
+    assert [t.id for t in turns] == [latest.id, second.id, first.id]
+    assert turns[0].status == "running", "a turn still going is told, not skipped"
+    assert [t.id for t in store.chat_turns_by(box.id, "ana", limit=2)] == [latest.id, second.id]
+    assert [t.prompt for t in store.chat_turns_by(box.id, "ben")] == ["And Saturdays?"]
+    assert store.chat_turns_by(box.id, "nobody") == []
+
+
+def test_a_persons_turns_are_read_out_of_the_agents_newest_only(store, box):
+    start = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    _said(store, box, "Mine, long ago", "ana", "c-1", at=start)
+    for n in range(3):
+        _said(store, box, f"Theirs {n}", "ben", "c-9", at=start + timedelta(minutes=n + 1))
+
+    assert store.chat_turns_by(box.id, "ana", scan=3) == []
+    assert len(store.chat_turns_by(box.id, "ana", scan=4)) == 1

@@ -150,15 +150,23 @@ def test_a_client_user_lists_only_their_clients_agents(api, fleet):
 def test_a_client_user_changes_nothing_about_an_agent(api, fleet):
     """Every route that changes an agent, or makes one, and not just the ones
     written down: a new one is held to this without anyone listing it. Asking
-    for a ticket and waking are what talking is."""
+    for a ticket, waking, and asking what might be said next (FLOTTA-282) are
+    what talking is. By method as well as path: turning those follow-ups off
+    is the same path with `PUT`, and is the agency's."""
     cu = _as(fleet, "cu@example.com")
-    talking = {"/api/boxes/{box_id}/ticket", "/api/boxes/{box_id}/wake"}
+    talking = {
+        ("POST", "/api/boxes/{box_id}/ticket"),
+        ("POST", "/api/boxes/{box_id}/wake"),
+        ("POST", "/api/boxes/{box_id}/next-steps"),
+    }
     tried = 0
     for route in api.app.routes:
         path = getattr(route, "path", "")
-        if not path.startswith("/api/boxes") or path in talking:
+        if not path.startswith("/api/boxes"):
             continue
         for method in getattr(route, "methods", set()) - {"GET", "HEAD", "OPTIONS"}:
+            if (method, path) in talking:
+                continue
             url = re.sub(r"\{box_id\}", "b-support", path)
             url = re.sub(r"\{[^}]+\}", "x", url)
             response = api.request(method, url, headers=cu, json={"name": "another"})

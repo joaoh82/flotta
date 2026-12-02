@@ -27,6 +27,11 @@ FAKE_PRICE = Price(
     source="fake",
 )
 _WORDS = ("Hello", " from", " the", " fake", " upstream")
+#: `flotta.next_steps.MARK`, which opens the system message of a call for
+#: follow-ups; a test holds the two together. Written out so this module, which
+#: the gateway's own suite imports, needs nothing of the control plane's.
+_NEXT_STEPS = "flotta:next-steps"
+_FOLLOW_UPS = ("Tell me more about that", "\nWhat should I do first?", "\nCan you give an example?")
 
 
 def _event(payload: dict[str, Any]) -> bytes:
@@ -167,6 +172,10 @@ def _decide(body: dict[str, Any]) -> tuple[tuple[str, ...], list[dict[str, Any]]
     """
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    first = messages[0] if messages and isinstance(messages[0], dict) else {}
+    if first.get("role") == "system" and _text_of(first.get("content")).startswith(_NEXT_STEPS):
+        # A call for follow-ups (FLOTTA-282): three lines, as a model is asked for.
+        return _FOLLOW_UPS, []
     tools = [
         t["function"]
         for t in body.get("tools") or []
