@@ -58,7 +58,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -738,6 +738,13 @@ class Org:
     max_clients: int | None = None
     max_seats: int | None = None
     max_agents: int | None = None
+    #: How many of its agents may have an embed turned on (FLOTTA-288). Unlike
+    #: the other limits, `None` is "not set", and an org with none set may
+    #: turn on no embed, unless it is the default org (see `_check_room`).
+    max_embeds: int | None = None
+    #: What its plan caps for its embeds, as set: JSON, `None` for nothing set.
+    #: Read through `flotta.embed.config.effective_caps`.
+    embed_caps: str | None = None
     #: When it was suspended and why (FLOTTA-184), while `status` is
     #: `suspended`; `None` otherwise. See `FleetStore.suspend_org`.
     suspended_at: str | None = None
@@ -793,7 +800,7 @@ class Org:
 
 
 #: What an org's plan limits (FLOTTA-183), in the order they are shown.
-LIMIT_KINDS: tuple[str, ...] = ("clients", "seats", "agents")
+LIMIT_KINDS: tuple[str, ...] = ("clients", "seats", "agents", "embeds")
 
 #: The roles that take a seat: the agency's own people. A client's people
 #: (`client_viewer`, `client_user`) are free, so an agency never has to choose
@@ -969,6 +976,11 @@ PURGED_BY_BOX = (
     "box_request_policy",
     "box_rules",
     "box_tools",
+    "box_embeds",
+    "embed_keys",
+    "embed_origins",
+    "embed_conversations",
+    "embed_messages",
     "client_approvers",
     "client_conversations",
     "client_screen_control",
@@ -1031,6 +1043,9 @@ PURGED_BY: dict[str, str] = {
             "agent_templates",
             "builds",
             "eur_rates",
+            # Counters keyed on a hash, not on an org: each row lasts a minute or
+            # an hour, and `sweep_embed_retention` clears the old ones.
+            "embed_rate",
             "mcp_server_secrets",
             "model_prices",
             "schema_migrations",
@@ -1685,6 +1700,79 @@ class AgentTool:
 
 class ToolLimitError(RuntimeError):
     """An agent has as many tools as are kept."""
+
+
+@dataclass(frozen=True, slots=True)
+class Embed:
+    """An agent's embed on a client's website (FLOTTA-288, `flotta.embed`).
+
+    `badge` is the agency's choice; whether a visitor sees the badge is
+    `badge or caps["badge_locked"]`, decided where the caps are known.
+    """
+
+    box_id: str
+    enabled: bool
+    #: When it was last turned on: the order of "the oldest keep serving".
+    enabled_at: str | None
+    public_prompt: str
+    greeting: str
+    starters: tuple[str, ...]
+    title: str
+    accent: str
+    position: str
+    badge: bool
+    model_override: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedKey:
+    """A public key a snippet names. Not a secret: an identifier."""
+
+    id: str
+    box_id: str
+    public_key: str
+    created_at: str
+    revoked_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedConversation:
+    """One visitor's conversation with an embedded agent.
+
+    `address_hash` is the store's own, for rate limits: never shown, and never
+    the address it was made from (`flotta.embed.config.address_hash`).
+    """
+
+    id: str
+    box_id: str
+    visitor_id: str
+    origin: str
+    page_url: str
+    started_at: str
+    last_at: str
+    turn_count: int
+    address_hash: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedMessage:
+    """What a visitor said, or what they were told."""
+
+    id: str
+    box_id: str
+    conversation_id: str
+    role: str
+    text: str
+    citations: list[dict[str, Any]]
+    created_at: str
+    #: The turn that answered, once the embed service records turns (FLOTTA-289).
+    turn_id: str | None = None
+
+
+#: Who speaks in an embed conversation.
+EMBED_ROLES = ("visitor", "assistant")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2369,6 +2457,11 @@ class FleetStore:
                 """,
                 (status, endpoint, destroyed_at, box_id),
             )
+            if status == "torn_down":
+                # A destroyed agent's embed goes with it (FLOTTA-288): its key
+                # stops naming anything, and what its visitors said is deleted
+                # now, not at the org's purge, since nobody can reach it again.
+                self._forget_embed(box_id)
         return self._get_box_or_raise(box_id)
 
     def get_box(self, box_id: str) -> Box | None:
@@ -2486,7 +2579,8 @@ class FleetStore:
         """What `org_id` holds of each of `LIMIT_KINDS`, as its limits count it.
 
         Clients are every client it has (deleted only with the org), seats its
-        owners and members, agents its boxes that are not torn down.
+        owners and members, agents its boxes that are not torn down, embeds
+        those agents with an embed turned on.
         """
         clients = self._conn.execute(
             "SELECT COUNT(*) AS n FROM clients WHERE org_id = ?", (org_id,)
@@ -2503,10 +2597,22 @@ class FleetStore:
             + ")",
             (org_id, *sorted(BOX_TERMINAL)),
         ).fetchone()["n"]
-        return {"clients": int(clients), "seats": int(seats), "agents": int(agents)}
+        embeds = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM box_embeds e JOIN boxes b ON b.id = e.box_id "
+            "WHERE b.org_id = ? AND e.enabled = 1 AND b.status NOT IN ("
+            + ", ".join("?" for _ in BOX_TERMINAL)
+            + ")",
+            (org_id, *sorted(BOX_TERMINAL)),
+        ).fetchone()["n"]
+        return {
+            "clients": int(clients),
+            "seats": int(seats),
+            "agents": int(agents),
+            "embeds": int(embeds),
+        }
 
     def set_org_limits(self, org_id: str, limits: dict[str, int | None]) -> Org:
-        """Set the limits named in `limits` (`clients`, `seats`, `agents`).
+        """Set the limits named in `limits` (`clients`, `seats`, `agents`, `embeds`).
 
         A kind left out keeps its limit; `None` makes it unlimited. A limit
         below what the org holds is allowed: it refuses the next one and takes
@@ -2635,6 +2741,10 @@ class FleetStore:
         if org is None:
             raise UnknownEntityError(f"no org with id {org_id!r}")
         limit = org.limit(kind)
+        if limit is None and kind == "embeds" and org.id != DEFAULT_ORG:
+            # Embeds are on a plan or not at all (FLOTTA-288): an org nobody set
+            # a number for has none, where for the other kinds none is no limit.
+            raise LimitReachedError(org_id, kind, 0, self.org_counts(org_id)[kind])
         if limit is None:
             return
         count = self.org_counts(org_id)[kind]
@@ -5887,6 +5997,421 @@ class FleetStore:
             ).fetchall()
             tools.extend(self._tool(r) for r in rows)
         return tools
+
+    # -- embeds (FLOTTA-288, `flotta.embed`) ----------------------------------
+
+    @staticmethod
+    def _embed(row: Any) -> Embed:
+        try:
+            starters = json.loads(row["starters_json"] or "[]")
+        except ValueError:
+            starters = []
+        return Embed(
+            box_id=row["box_id"],
+            enabled=bool(row["enabled"]),
+            enabled_at=row["enabled_at"],
+            public_prompt=row["public_prompt"],
+            greeting=row["greeting"],
+            starters=tuple(s for s in starters if isinstance(s, str)),
+            title=row["title"],
+            accent=row["accent"],
+            position=row["position"],
+            badge=bool(row["badge"]),
+            model_override=row["model_override"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def embed_for_box(self, box_id: str) -> Embed | None:
+        row = self._conn.execute("SELECT * FROM box_embeds WHERE box_id = ?", (box_id,)).fetchone()
+        return self._embed(row) if row else None
+
+    def put_embed(self, box_id: str, changes: dict[str, Any], *, default_prompt: str = "") -> Embed:
+        """Change an agent's embed, made with `default_prompt` the first time.
+
+        `changes` is `flotta.embed.config.checked_changes`'s. Turning it on is
+        counted against the org's `embeds` limit under `box_embeds`' guard, so
+        two agents cannot both take the last place, and gives it a key if it
+        has none. Turning it off keeps its key, sites and conversations.
+        """
+        box = self._get_box_or_raise(box_id)
+        if box.status in BOX_TERMINAL:
+            raise UnknownEntityError(f"box {box_id!r} has been destroyed")
+        now = _utcnow()
+        with self._conn.transaction(guard="box_embeds"):
+            current = self.embed_for_box(box.id)
+            if current is None:
+                self._conn.execute(
+                    "INSERT INTO box_embeds (box_id, enabled, public_prompt, created_at, "
+                    "updated_at) VALUES (?, 0, ?, ?, ?)",
+                    (box.id, default_prompt, now, now),
+                )
+                current = self.embed_for_box(box.id)
+                assert current is not None
+            turning_on = changes.get("enabled") is True and not current.enabled
+            if turning_on:
+                self._check_room(box.org, "embeds")
+            sets: list[str] = []
+            args: list[Any] = []
+            for name in ("public_prompt", "greeting", "title", "accent", "position"):
+                if name in changes:
+                    sets.append(f"{name} = ?")
+                    args.append(changes[name])
+            if "starters" in changes:
+                sets.append("starters_json = ?")
+                args.append(json.dumps(list(changes["starters"])))
+            if "badge" in changes:
+                sets.append("badge = ?")
+                args.append(1 if changes["badge"] else 0)
+            if "enabled" in changes:
+                sets.append("enabled = ?")
+                args.append(1 if changes["enabled"] else 0)
+            if turning_on:
+                sets.append("enabled_at = ?")
+                args.append(now)
+            sets.append("updated_at = ?")
+            args.append(now)
+            # Every column named here is one of the literals above: never caller text.
+            self._conn.execute(
+                f"UPDATE box_embeds SET {', '.join(sets)} WHERE box_id = ?", (*args, box.id)
+            )
+            if turning_on and self._active_embed_key(box.id) is None:
+                self._insert_embed_key(box.id, now)
+        embed = self.embed_for_box(box.id)
+        assert embed is not None
+        return embed
+
+    def _active_embed_key(self, box_id: str) -> EmbedKey | None:
+        row = self._conn.execute(
+            "SELECT * FROM embed_keys WHERE box_id = ? AND revoked_at IS NULL "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (box_id,),
+        ).fetchone()
+        return _embed_key_from_row(row) if row else None
+
+    def _insert_embed_key(self, box_id: str, now: str) -> None:
+        from flotta.embed.config import new_public_key
+
+        self._conn.execute(
+            "INSERT INTO embed_keys (id, box_id, public_key, created_at) VALUES (?, ?, ?, ?)",
+            (f"ek-{uuid.uuid4().hex[:12]}", box_id, new_public_key(), now),
+        )
+
+    def embed_key(self, box_id: str) -> EmbedKey | None:
+        """The key an agent's snippet names now, or `None` before it has one."""
+        return self._active_embed_key(box_id)
+
+    def rotate_embed_key(self, box_id: str) -> EmbedKey:
+        """A new key for an agent's embed; the old one names nothing from now.
+
+        `UnknownEntityError` if the agent has never had an embed: there is no
+        snippet to break, and turning it on makes the first key.
+        """
+        now = _utcnow()
+        with self._conn.transaction(guard="box_embeds"):
+            if self.embed_for_box(box_id) is None:
+                raise UnknownEntityError(f"box {box_id!r} has no embed")
+            self._conn.execute(
+                "UPDATE embed_keys SET revoked_at = ? WHERE box_id = ? AND revoked_at IS NULL",
+                (now, box_id),
+            )
+            self._insert_embed_key(box_id, now)
+        key = self._active_embed_key(box_id)
+        assert key is not None
+        return key
+
+    def embed_key_by_public(self, public_key: str) -> EmbedKey | None:
+        """The key a snippet names, revoked or not, whichever agent it is."""
+        row = self._conn.execute(
+            "SELECT * FROM embed_keys WHERE public_key = ?", (public_key,)
+        ).fetchone()
+        return _embed_key_from_row(row) if row else None
+
+    def set_embed_origins(self, box_id: str, origins: Sequence[str]) -> list[str]:
+        """Replace the sites an agent's embed may be shown on, as
+        `flotta.embed.config.checked_origins` left them."""
+        now = _utcnow()
+        with self._conn.transaction(guard="embed_origins"):
+            if self.embed_for_box(box_id) is None:
+                raise UnknownEntityError(f"box {box_id!r} has no embed")
+            self._conn.execute("DELETE FROM embed_origins WHERE box_id = ?", (box_id,))
+            for origin in origins:
+                self._conn.execute(
+                    "INSERT INTO embed_origins (box_id, origin, created_at) VALUES (?, ?, ?)",
+                    (box_id, origin, now),
+                )
+        return self.embed_origins(box_id)
+
+    def embed_origins(self, box_id: str) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT origin FROM embed_origins WHERE box_id = ? ORDER BY origin",
+            (box_id,),
+        ).fetchall()
+        return [str(r["origin"]) for r in rows]
+
+    def embed_serving(self, box: Box) -> bool:
+        """Whether `box`'s embed is within its org's plan (FLOTTA-288).
+
+        Its embed must be on. Then, when the org holds more embeds than its
+        limit (a plan changed downwards), the oldest `max_embeds` by when they
+        were turned on keep serving and the rest are refused; none is deleted
+        or turned off. An org with no limit set serves none, except the
+        default org, which serves all.
+        """
+        org = self.get_org(box.org)
+        if org is None:
+            return False
+        limit = org.max_embeds
+        if limit is None:
+            return org.id == DEFAULT_ORG
+        rows = self._conn.execute(
+            "SELECT e.box_id FROM box_embeds e JOIN boxes b ON b.id = e.box_id "
+            "WHERE b.org_id = ? AND e.enabled = 1 AND b.status NOT IN ("
+            + ", ".join("?" for _ in BOX_TERMINAL)
+            + ") ORDER BY e.enabled_at, e.box_id LIMIT ?",
+            (org.id, *sorted(BOX_TERMINAL), limit),
+        ).fetchall()
+        return box.id in {str(r["box_id"]) for r in rows}
+
+    def set_org_embed_caps(self, org_id: str, caps: dict[str, Any]) -> Org:
+        """Set the caps named in `caps` (`flotta.embed.config.checked_caps`'s);
+        a cap left out is kept, `None` takes the default."""
+        with self._conn.transaction(guard="orgs"):
+            org = self.get_org(org_id)
+            if org is None:
+                raise UnknownEntityError(f"no org with id {org_id!r}")
+            from flotta.embed.config import stored_caps
+
+            merged = stored_caps(org.embed_caps)
+            for kind, value in caps.items():
+                if value is None:
+                    merged.pop(kind, None)
+                else:
+                    merged[kind] = value
+            self._conn.execute(
+                "UPDATE orgs SET embed_caps = ? WHERE id = ?",
+                (json.dumps(merged, sort_keys=True) if merged else None, org_id),
+            )
+        org = self.get_org(org_id)
+        assert org is not None
+        return org
+
+    def open_embed_conversation(
+        self,
+        box_id: str,
+        *,
+        visitor_id: str,
+        origin: str,
+        conversation_id: str | None = None,
+        page_url: str = "",
+        address_hash: str = "",
+    ) -> EmbedConversation:
+        """The visitor's conversation `conversation_id`, or a new one.
+
+        A conversation is resumed only by the visitor who began it, on the site
+        it began on, with the same agent: anything else, and an id the
+        retention sweep has deleted, starts a new one rather than failing, so a
+        stale id in a browser costs the visitor nothing.
+        """
+        if conversation_id is not None:
+            found = self.embed_conversation(box_id, conversation_id)
+            if found is not None and found.visitor_id == visitor_id and found.origin == origin:
+                return found
+        from flotta.embed.config import new_conversation_id
+
+        cid = new_conversation_id()
+        now = _utcnow()
+        self._conn.execute(
+            "INSERT INTO embed_conversations (id, box_id, visitor_id, origin, page_url, "
+            "started_at, last_at, turn_count, address_hash) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            (cid, box_id, visitor_id, origin, page_url, now, now, address_hash),
+        )
+        found = self.embed_conversation(box_id, cid)
+        assert found is not None
+        return found
+
+    def embed_conversation(self, box_id: str, conversation_id: str) -> EmbedConversation | None:
+        """One of `box_id`'s conversations: another agent's is none, whatever its id."""
+        row = self._conn.execute(
+            "SELECT * FROM embed_conversations WHERE id = ? AND box_id = ?",
+            (conversation_id, box_id),
+        ).fetchone()
+        return _embed_conversation_from_row(row) if row else None
+
+    def embed_conversations(
+        self, box_id: str, *, limit: int = 50, before: str | None = None
+    ) -> list[EmbedConversation]:
+        """`box_id`'s conversations, most recently active first. `before` is the
+        id of the last one a page showed: the next page starts after it."""
+        args: list[Any] = [box_id]
+        where = "box_id = ?"
+        if before is not None:
+            anchor = self.embed_conversation(box_id, before)
+            if anchor is None:
+                return []
+            where += " AND (last_at < ? OR (last_at = ? AND id < ?))"
+            args += [anchor.last_at, anchor.last_at, anchor.id]
+        rows = self._conn.execute(
+            f"SELECT * FROM embed_conversations WHERE {where} "
+            "ORDER BY last_at DESC, id DESC LIMIT ?",
+            (*args, limit),
+        ).fetchall()
+        return [_embed_conversation_from_row(r) for r in rows]
+
+    def add_embed_message(
+        self,
+        conversation: EmbedConversation,
+        role: str,
+        text: str,
+        *,
+        citations: Sequence[dict[str, Any]] = (),
+        turn_id: str | None = None,
+        now: datetime | None = None,
+    ) -> EmbedMessage:
+        """Record one message of `conversation`. A visitor's counts as a turn.
+
+        No transaction, so no table lock: two statements, each atomic, and the
+        message first. Messages are written on every turn by every instance of
+        the embed service, and the conversation's `last_at` and `turn_count`
+        are a summary a crash between the two would leave one turn behind.
+        """
+        if role not in EMBED_ROLES:
+            raise ValueError(f"role is one of {', '.join(EMBED_ROLES)}")
+        at = _instant(now) if now is not None else _utcnow()
+        mid = f"em-{uuid.uuid4().hex[:16]}"
+        self._conn.execute(
+            "INSERT INTO embed_messages (id, box_id, conversation_id, visitor_id, role, "
+            "text, citations_json, created_at, turn_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                mid,
+                conversation.box_id,
+                conversation.id,
+                conversation.visitor_id,
+                role,
+                text,
+                json.dumps(list(citations)),
+                at,
+                turn_id,
+            ),
+        )
+        self._conn.execute(
+            "UPDATE embed_conversations SET last_at = ?, turn_count = turn_count + ? "
+            "WHERE id = ? AND box_id = ?",
+            (at, 1 if role == "visitor" else 0, conversation.id, conversation.box_id),
+        )
+        return EmbedMessage(
+            mid, conversation.box_id, conversation.id, role, text, list(citations), at, turn_id
+        )
+
+    def embed_messages(self, box_id: str, conversation_id: str) -> list[EmbedMessage]:
+        """A conversation's messages, oldest first. Another agent's are none."""
+        rows = self._conn.execute(
+            "SELECT * FROM embed_messages WHERE box_id = ? AND conversation_id = ? "
+            "ORDER BY created_at, id",
+            (box_id, conversation_id),
+        ).fetchall()
+        return [_embed_message_from_row(r) for r in rows]
+
+    def delete_embed_conversation(self, box_id: str, conversation_id: str) -> bool:
+        if self.embed_conversation(box_id, conversation_id) is None:
+            return False
+        with self._conn.transaction(guard="embed_conversations"):
+            self._conn.execute(
+                "DELETE FROM embed_messages WHERE box_id = ? AND conversation_id = ?",
+                (box_id, conversation_id),
+            )
+            self._conn.execute(
+                "DELETE FROM embed_conversations WHERE box_id = ? AND id = ?",
+                (box_id, conversation_id),
+            )
+        return True
+
+    def embed_visitor_turns(
+        self, box_id: str, since: datetime, *, visitor_id: str | None = None
+    ) -> tuple[int, str | None]:
+        """How many turns visitors began on `box_id`'s embed since `since`, one
+        visitor's if named, and when the oldest of them was."""
+        where = "box_id = ? AND role = 'visitor' AND created_at >= ?"
+        args: list[Any] = [box_id, _instant(since)]
+        if visitor_id is not None:
+            where += " AND visitor_id = ?"
+            args.append(visitor_id)
+        row = self._conn.execute(
+            f"SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM embed_messages WHERE {where}",
+            tuple(args),
+        ).fetchone()
+        return int(row["n"]), (str(row["oldest"]) if row["oldest"] else None)
+
+    def embed_rate_hit(
+        self, buckets: Sequence[tuple[str, int]], *, window_s: int, now: datetime | None = None
+    ) -> int:
+        """One hit in each `(bucket, limit)` for this window, or in none of them.
+
+        Seconds until the window ends when a bucket is full, else 0. A fixed
+        window counted in the store, under its guard, so every embed-service
+        instance shares one count: a second instance is no way round a limit.
+        Every bucket is checked before any is counted, as `hit_all` does, so a
+        caller over one limit cannot spend another's.
+        """
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        epoch = int(moment.timestamp())
+        start = epoch - epoch % window_s
+        window_start = _instant(datetime.fromtimestamp(start, UTC))
+        retry = start + window_s - epoch
+        with self._conn.transaction(guard="embed_rate"):
+            for bucket, limit in buckets:
+                row = self._conn.execute(
+                    "SELECT hits FROM embed_rate WHERE bucket = ? AND window_start = ?",
+                    (bucket, window_start),
+                ).fetchone()
+                if (int(row["hits"]) if row else 0) >= limit:
+                    return max(retry, 1)
+            for bucket, _limit in buckets:
+                self._conn.execute(
+                    "INSERT INTO embed_rate (bucket, window_start, hits) VALUES (?, ?, 1) "
+                    "ON CONFLICT (bucket, window_start) DO UPDATE SET hits = embed_rate.hits + 1",
+                    (bucket, window_start),
+                )
+        return 0
+
+    def sweep_embed_retention(self, *, days: float, now: datetime | None = None) -> dict[str, int]:
+        """Delete conversations nobody has spoken in for `days`, with their
+        messages, and rate counters older than a day. Returns counts."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = _instant(moment - timedelta(days=days))
+        old_rates = _instant(moment - timedelta(days=1))
+        counts: dict[str, int] = {}
+        stale = "SELECT id FROM embed_conversations WHERE last_at < ?"
+        with self._conn.transaction(guard="embed_conversations"):
+            for table, where, args in (
+                # Older than the cutoff by themselves too: a message written to
+                # a conversation as it was deleted is swept with the rest.
+                (
+                    "embed_messages",
+                    f"conversation_id IN ({stale}) OR created_at < ?",
+                    (cutoff, cutoff),
+                ),
+                ("embed_conversations", "last_at < ?", (cutoff,)),
+                ("embed_rate", "window_start < ?", (old_rates,)),
+            ):
+                n = self._conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table} WHERE {where}", args
+                ).fetchone()["n"]
+                if n:
+                    self._conn.execute(f"DELETE FROM {table} WHERE {where}", args)
+                    counts[table] = int(n)
+        return counts
+
+    def _forget_embed(self, box_id: str) -> None:
+        """Every row of an agent's embed. The caller holds the transaction."""
+        for table in (
+            "embed_messages",
+            "embed_conversations",
+            "embed_origins",
+            "embed_keys",
+            "box_embeds",
+        ):
+            self._conn.execute(f"DELETE FROM {table} WHERE box_id = ?", (box_id,))
 
     # -- what people ask (FLOTTA-283, `flotta.topics`) ---------------------------
 
@@ -9743,6 +10268,9 @@ def _org_from_row(row: db.Row) -> Org:
         max_clients=row.get("max_clients"),
         max_seats=row.get("max_seats"),
         max_agents=row.get("max_agents"),
+        # Before 52, no embeds and no caps.
+        max_embeds=row.get("max_embeds"),
+        embed_caps=row.get("embed_caps"),
         suspended_at=row.get("suspended_at"),
         suspend_reason=row.get("suspend_reason"),
         suspended_by=row.get("suspended_by"),
@@ -9765,6 +10293,49 @@ def _org_from_row(row: db.Row) -> Org:
         trial_until=row.get("trial_until"),
         price_until=row.get("price_until"),
         price_notice_at=row.get("price_notice_at"),
+    )
+
+
+def _embed_key_from_row(row: db.Row) -> EmbedKey:
+    return EmbedKey(
+        id=row["id"],
+        box_id=row["box_id"],
+        public_key=row["public_key"],
+        created_at=row["created_at"],
+        revoked_at=row["revoked_at"],
+    )
+
+
+def _embed_conversation_from_row(row: db.Row) -> EmbedConversation:
+    return EmbedConversation(
+        id=row["id"],
+        box_id=row["box_id"],
+        visitor_id=row["visitor_id"],
+        origin=row["origin"],
+        page_url=row["page_url"],
+        started_at=row["started_at"],
+        last_at=row["last_at"],
+        turn_count=int(row["turn_count"]),
+        address_hash=row["address_hash"],
+    )
+
+
+def _embed_message_from_row(row: db.Row) -> EmbedMessage:
+    try:
+        citations = json.loads(row["citations_json"] or "[]")
+    except ValueError:
+        citations = []
+    if not isinstance(citations, list):
+        citations = []
+    return EmbedMessage(
+        id=row["id"],
+        box_id=row["box_id"],
+        conversation_id=row["conversation_id"],
+        role=row["role"],
+        text=row["text"],
+        citations=[c for c in citations if isinstance(c, dict)],
+        created_at=row["created_at"],
+        turn_id=row["turn_id"],
     )
 
 

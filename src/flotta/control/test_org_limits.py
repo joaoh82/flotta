@@ -316,8 +316,8 @@ def test_a_limit_below_what_an_org_holds_takes_nothing_away(api, fleet):
     )
     assert answer.status_code == 200, answer.text
     body = answer.json()
-    assert body["over"] == {"clients": True, "seats": False, "agents": True}
-    assert _counts(fleet) == {"clients": 1, "seats": 1, "agents": 1}
+    assert body["over"] == {"clients": True, "seats": False, "agents": True, "embeds": False}
+    assert _counts(fleet) == {"clients": 1, "seats": 1, "agents": 1, "embeds": 0}
 
 
 def test_raising_a_limit_lets_the_same_call_through(api, fleet):
@@ -331,7 +331,7 @@ def test_raising_a_limit_lets_the_same_call_through(api, fleet):
 def test_null_is_no_limit_and_a_kind_left_out_is_kept(api, fleet):
     api.put("/api/orgs/agency-x/limits", json={"clients": 3, "seats": 2}, headers=OPERATOR)
     answer = api.put("/api/orgs/agency-x/limits", json={"clients": None}, headers=OPERATOR)
-    assert answer.json()["limits"] == {"clients": None, "seats": 2, "agents": None}
+    assert answer.json()["limits"] == {"clients": None, "seats": 2, "agents": None, "embeds": None}
 
 
 def test_every_org_starts_unlimited(fleet):

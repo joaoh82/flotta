@@ -646,3 +646,32 @@ def test_the_public_read_stops_a_slow_query_and_leaves_the_pool(pg_store):
     finally:
         plain.close()
     assert show in {"0", "0ms"}, show
+
+
+def test_an_orgs_last_embed_goes_to_one_of_two_in_a_real_race(pg_store):
+    """FLOTTA-288: `put_embed` counts and turns on under `box_embeds`' lock."""
+    pg_store.create_org("agency-x", "Agency X")
+    pg_store.create_client("agency-x", "acme", "Acme")
+    pg_store.set_org_limits("agency-x", {"embeds": 1})
+    boxes = [pg_store.create_box(f"bot-{i}", org="agency-x", client="acme") for i in range(2)]
+    outcomes = _race(pg_store, lambda fleet, i: fleet.put_embed(boxes[i].id, {"enabled": True}))
+
+    assert sorted(outcomes) == ["LimitReachedError", "created"], (
+        f"expected exactly one winner, got {outcomes}: the embeds limit is racy"
+    )
+    assert pg_store.org_counts("agency-x")["embeds"] == 1
+
+
+def test_a_per_key_rate_limit_holds_across_connections_in_a_real_race(pg_store):
+    """FLOTTA-288: every embed-service instance counts in one place. Eight
+    connections at once against a limit of three let exactly three through."""
+    from datetime import UTC, datetime
+
+    at = datetime(2026, 12, 5, 12, 0, 0, tzinfo=UTC)
+
+    def hit(fleet, _i):
+        if fleet.embed_rate_hit([("key:fle_race", 3)], window_s=60, now=at):
+            raise RuntimeError("limited")
+
+    outcomes = _race(pg_store, hit, count=8)
+    assert sorted(outcomes) == ["RuntimeError"] * 5 + ["created"] * 3, outcomes

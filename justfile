@@ -342,6 +342,22 @@ govern-token:
 report-token:
     uv run flotta token mint reports --scope report:send --days 365
 
+# The hosted product's embed host: `embed:ticket`, alone, for a year. It opens
+# visitor sessions on the embed service's public routes, and the control plane
+# refuses it everywhere. Mint it with the signing key of the environment it is
+# for, and put the output straight into that web app's FLOTTA_EMBED_TOKEN;
+# never paste it anywhere else.
+# FLOTTA-288: the embed host's token for the embed service
+embed-token:
+    uv run flotta token mint embed-host --scope embed:ticket --days 365
+
+# The public embed routes and /health, never a console route. It needs the
+# control plane's signing key and store (FLOTTA_SIGNING_KEY, and
+# FLOTTA_DATABASE_URL or FLOTTA_STORE).
+# FLOTTA-288: the embed service on its own port
+embed port="8190":
+    uv run --extra control python -c 'from flotta.embed.app import serve; serve(port={{port}})'
+
 # The operator's; through the control plane when $FLOTTA_CONTROL_URL is set,
 # else the local store — as every org and client recipe below.
 # M11.7 — add an org (an agency), e.g. `just org-create agency-x "Agency X"`

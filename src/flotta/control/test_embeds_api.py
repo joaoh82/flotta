@@ -1,0 +1,317 @@
+"""The agency's embed routes on the control plane, and `embed:ticket` here (FLOTTA-288).
+
+An agency turns an embed on, sets its sites, rotates its key and reads what
+visitors said. The tenant 404 for another org's agent is swept with every box
+route in `test_tenancy.py`; this file is what is particular to embeds: a
+client's people manage none, the plan's limit, the operator's and billing's
+caps, and the embed host's token, which no route here answers.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from flotta.auth import (
+    SCOPE_BOX_CHAT,
+    SCOPE_EMBED_TICKET,
+    SCOPE_FLEET_READ,
+    SCOPE_FLEET_WRITE,
+    SCOPE_ORG_ADMIN,
+    SCOPE_ORG_GOVERN,
+    mint,
+)
+from flotta.control.app import create_app
+from flotta.control.test_app import _uncatalogued, _unchecked
+from flotta.control.test_route_scope import OPEN_ROUTES
+from flotta.store import FleetStore
+
+KEY = "a-signing-key-for-embed-api-tests"
+BOX = "support--acme--agency-x"
+
+
+def _bearer(scopes, **claims):
+    return {"Authorization": f"Bearer {mint(subject='someone', scopes=scopes, key=KEY, **claims)}"}
+
+
+OWNER = _bearer(
+    {SCOPE_FLEET_READ, SCOPE_FLEET_WRITE, SCOPE_BOX_CHAT, SCOPE_ORG_ADMIN}, org="agency-x"
+)
+CLIENT_USER = _bearer({SCOPE_FLEET_READ, SCOPE_BOX_CHAT}, org="agency-x", client="acme")
+CLIENT_MEMBER = _bearer({SCOPE_FLEET_READ, SCOPE_FLEET_WRITE}, org="agency-x", client="acme")
+OPERATOR = _bearer({SCOPE_FLEET_READ, SCOPE_FLEET_WRITE, SCOPE_ORG_ADMIN})
+GOVERNOR = _bearer({SCOPE_ORG_GOVERN})
+EMBED_HOST = _bearer({SCOPE_EMBED_TICKET})
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    path = tmp_path / "fleet.db"
+    with FleetStore(path) as store:
+        store.update_box_status(store.create_box("eng-a").id, "running", endpoint="fly://app/m1")
+        store.create_org("agency-x", "Agency X")
+        store.create_client("agency-x", "acme", "Acme")
+        box = store.create_box("support", org="agency-x", client="acme")
+        store.update_box_status(box.id, "running", endpoint="fly://flotta-support/m1")
+        store.set_box_meta(box.id, display_name="Acme Support", instructions="You help Acme.")
+        store.create_box("sales", org="agency-x", client="acme")
+        owner = store.create_user("owner@agency-x.test")
+        store.add_membership(owner.id, "agency-x", "owner")
+    return path
+
+
+def _app(fleet):
+    return create_app(
+        store_factory=lambda: FleetStore(fleet),
+        run_loop=False,
+        background=False,
+        signing_key=KEY,
+        reachable=_unchecked,
+        known_model=_uncatalogued,
+    )
+
+
+@pytest.fixture
+def api(fleet):
+    with TestClient(_app(fleet)) as client:
+        yield client
+
+
+def _limit(api, n):
+    answer = api.put("/api/orgs/agency-x/limits", json={"embeds": n}, headers=OPERATOR)
+    assert answer.status_code == 200, answer.text
+
+
+# -- the embed itself ---------------------------------------------------------------
+
+
+def test_before_it_exists_an_embed_shows_what_it_would_start_with(api):
+    embed = api.get(f"/api/boxes/{BOX}/embed", headers=OWNER).json()["embed"]
+    assert embed["exists"] is False and embed["enabled"] is False
+    assert embed["public_prompt"] == "You help Acme."
+    assert embed["title"] == "Acme Support"
+    assert embed["key"] is None and embed["origins"] == []
+
+
+def test_enabling_needs_room_on_the_plan(api):
+    refused = api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    assert refused.status_code == 402, refused.text
+    assert refused.json()["limit"]["kind"] == "embeds"
+
+    _limit(api, 1)
+    answer = api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    assert answer.status_code == 200, answer.text
+    embed = answer.json()["embed"]
+    assert embed["enabled"] and embed["serving"] and not embed["paused_by_plan"]
+    assert embed["key"].startswith("fle_")
+    assert embed["public_prompt"] == "You help Acme."
+
+    second = api.put(
+        "/api/boxes/sales--acme--agency-x/embed", json={"enabled": True}, headers=OWNER
+    )
+    assert second.status_code == 402
+
+
+def test_settings_change_and_are_checked(api):
+    _limit(api, 1)
+    answer = api.put(
+        f"/api/boxes/{BOX}/embed",
+        json={
+            "enabled": True,
+            "public_prompt": "You answer questions about Acme's shop.",
+            "greeting": "Hello!",
+            "starters": ["Opening hours?", "Returns?"],
+            "accent": "#1F6FEB",
+            "position": "left",
+            "badge": False,
+        },
+        headers=OWNER,
+    )
+    embed = answer.json()["embed"]
+    assert (embed["accent"], embed["position"], embed["badge"], embed["badge_shown"]) == (
+        "#1f6feb",
+        "left",
+        False,
+        False,
+    )
+    for bad in ({"accent": "blue"}, {"starters": ["a"] * 5}, {"key": "fle_x"}):
+        assert api.put(f"/api/boxes/{BOX}/embed", json=bad, headers=OWNER).status_code == 422
+
+
+def test_a_locked_badge_is_shown_whatever_the_agency_chose(api):
+    _limit(api, 1)
+    api.put("/api/orgs/agency-x/embed-caps", json={"badge_locked": True}, headers=GOVERNOR)
+    embed = api.put(
+        f"/api/boxes/{BOX}/embed", json={"enabled": True, "badge": False}, headers=OWNER
+    ).json()["embed"]
+    assert (embed["badge"], embed["badge_locked"], embed["badge_shown"]) == (False, True, True)
+
+
+def test_a_lowered_plan_pauses_the_newest_and_keeps_them(api):
+    _limit(api, 2)
+    for name in (BOX, "sales--acme--agency-x"):
+        api.put(f"/api/boxes/{name}/embed", json={"enabled": True}, headers=OWNER)
+    _limit(api, 1)
+    first = api.get(f"/api/boxes/{BOX}/embed", headers=OWNER).json()["embed"]
+    second = api.get("/api/boxes/sales--acme--agency-x/embed", headers=OWNER).json()["embed"]
+    assert (first["serving"], first["paused_by_plan"]) == (True, False)
+    assert (second["enabled"], second["serving"], second["paused_by_plan"]) == (True, False, True)
+    limits = api.get("/api/orgs/agency-x/limits", headers=OWNER).json()
+    assert (limits["counts"]["embeds"], limits["over"]["embeds"]) == (2, True)
+
+
+def test_rotating_the_key_and_setting_sites(api):
+    assert api.post(f"/api/boxes/{BOX}/embed/keys", headers=OWNER).status_code == 409
+    assert (
+        api.put(f"/api/boxes/{BOX}/embed/origins", json={"origins": []}, headers=OWNER).status_code
+        == 409
+    )
+    _limit(api, 1)
+    old = api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER).json()
+    rotated = api.post(f"/api/boxes/{BOX}/embed/keys", headers=OWNER).json()
+    assert rotated["key"] != old["embed"]["key"]
+
+    sites = api.put(
+        f"/api/boxes/{BOX}/embed/origins",
+        json={"origins": ["https://Shop.Example/", "http://localhost:3000"]},
+        headers=OWNER,
+    )
+    # Kept in order of the text, whatever order they were sent in.
+    assert sites.json() == {"origins": ["http://localhost:3000", "https://shop.example"]}
+    refused = api.put(
+        f"/api/boxes/{BOX}/embed/origins",
+        json={"origins": ["http://shop.example"]},
+        headers=OWNER,
+    )
+    assert refused.status_code == 422 and "https" in refused.json()["detail"]
+    events = [
+        e["type"] for e in api.get(f"/api/boxes/{BOX}/events", headers=OWNER).json()["events"]
+    ]
+    assert {"embed_enabled", "embed_key_rotated", "embed_origins_set"} <= set(events)
+
+
+def test_conversations_are_listed_read_and_deleted(api, fleet):
+    _limit(api, 1)
+    api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name(BOX)
+        ids = []
+        for i in range(3):
+            c = store.open_embed_conversation(
+                box.id, visitor_id=f"visitor-{i:016d}", origin="https://shop.example"
+            )
+            store.add_embed_message(c, "visitor", f"question {i}")
+            store.add_embed_message(c, "assistant", f"answer {i}")
+            ids.append(c.id)
+
+    page = api.get(f"/api/boxes/{BOX}/embed/conversations?limit=2", headers=OWNER).json()
+    assert [c["id"] for c in page["conversations"]] == [ids[2], ids[1]]
+    assert page["conversations"][0]["turns"] == 1
+    assert "address_hash" not in repr(page)
+    rest = api.get(
+        f"/api/boxes/{BOX}/embed/conversations?limit=2&before={page['next']}", headers=OWNER
+    ).json()
+    assert [c["id"] for c in rest["conversations"]] == [ids[0]] and rest["next"] is None
+
+    one = api.get(f"/api/boxes/{BOX}/embed/conversations/{ids[0]}", headers=OWNER).json()
+    assert [m["text"] for m in one["messages"]] == ["question 0", "answer 0"]
+
+    assert api.delete(f"/api/boxes/{BOX}/embed/conversations/{ids[0]}", headers=OWNER).json() == {
+        "deleted": ids[0]
+    }
+    gone = api.get(f"/api/boxes/{BOX}/embed/conversations/{ids[0]}", headers=OWNER)
+    assert gone.status_code == 404
+    # Another agent's route never reaches this agent's conversation.
+    other = api.get(f"/api/boxes/sales--acme--agency-x/embed/conversations/{ids[1]}", headers=OWNER)
+    assert other.status_code == 404
+
+
+@pytest.mark.parametrize("who", [CLIENT_USER, CLIENT_MEMBER], ids=["client-user", "client-member"])
+def test_a_clients_people_manage_no_embed(api, who):
+    for method, path, body in [
+        ("GET", f"/api/boxes/{BOX}/embed", None),
+        ("PUT", f"/api/boxes/{BOX}/embed", {"enabled": True}),
+        ("POST", f"/api/boxes/{BOX}/embed/keys", None),
+        ("PUT", f"/api/boxes/{BOX}/embed/origins", {"origins": []}),
+        ("GET", f"/api/boxes/{BOX}/embed/conversations", None),
+    ]:
+        answer = api.request(method, path, json=body, headers=who)
+        assert answer.status_code == 403, (method, path, answer.text)
+
+
+def test_the_public_routes_are_not_served_here(api):
+    for path in ("/api/embed/session", "/api/embed/turn"):
+        assert api.post(path, json={}, headers=OPERATOR).status_code in (404, 405)
+    served = {getattr(r, "path", "") for r in api.app.routes}
+    assert not any(p.startswith("/api/embed/") for p in served)
+
+
+# -- the plan's caps --------------------------------------------------------------------
+
+
+def test_billing_and_the_operator_set_caps_and_the_org_reads_them(api):
+    answer = api.put(
+        "/api/orgs/agency-x/embed-caps",
+        json={"daily_turns": 300, "badge_locked": True, "kb_chunks": 1500},
+        headers=GOVERNOR,
+    )
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["embed_caps"] == {
+        "daily_turns": 300,
+        "badge_locked": True,
+        "kb_chunks": 1500,
+    }
+    read = api.get("/api/orgs/agency-x/limits", headers=OWNER).json()
+    assert read["embed_caps_effective"]["daily_turns"] == 300
+    assert read["embed_caps_effective"]["visitor_turns_hour"] == 30
+
+    assert api.put(
+        "/api/orgs/agency-x/embed-caps", json={"daily_turns": None}, headers=OPERATOR
+    ).json()["embed_caps"] == {"badge_locked": True, "kb_chunks": 1500}
+    assert (
+        api.put(
+            "/api/orgs/agency-x/embed-caps", json={"daily_turns": -1}, headers=OPERATOR
+        ).status_code
+        == 422
+    )
+    assert api.put("/api/orgs/nobody/embed-caps", json={}, headers=OPERATOR).status_code == 404
+
+
+def test_an_orgs_own_owner_cannot_set_its_caps(api):
+    answer = api.put("/api/orgs/agency-x/embed-caps", json={"badge_locked": False}, headers=OWNER)
+    assert answer.status_code == 403
+
+
+# -- `embed:ticket` reaches nothing here ------------------------------------------------------
+
+
+def _routes():
+    found = []
+    for route in _app(lambda: None).routes:
+        if not isinstance(route, APIRoute) or route.name in OPEN_ROUTES:
+            continue
+        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+            found.append((method, route.path))
+    return found
+
+
+def test_the_sweep_finds_the_routes():
+    routes = _routes()
+    assert len(routes) > 60
+    assert ("GET", "/api/me") in routes
+    assert ("PUT", "/api/boxes/{box_id}/embed") in routes
+
+
+@pytest.mark.parametrize(("method", "path"), _routes())
+def test_the_embed_host_token_reaches_no_control_plane_route(api, fleet, method, path):
+    """Held alone, and refused before any route's own check: `/api/me`
+    included, where any valid credential would otherwise do."""
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name(BOX)
+    fill = {"box_id": box.id, "org_id": "agency-x", "client_id": "acme"}
+    url = re.sub(r"\{(\w+)(?::\w+)?\}", lambda m: fill.get(m.group(1), "x"), path)
+    answer = api.request(method, url, headers=EMBED_HOST, json={"enabled": True})
+    assert answer.status_code == 403, (answer.status_code, answer.text)

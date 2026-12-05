@@ -5465,6 +5465,14 @@ def purge_closed_orgs(
     expired = store.purge_expired_access(now=now)
     if expired:
         outcomes.append({"expired": expired})
+    # Visitor conversations past `FLOTTA_EMBED_RETENTION_DAYS` (FLOTTA-288),
+    # every sweep, whatever the org's state. Counts only, as above.
+    from flotta.embed.config import resolve_retention_days
+
+    swept = store.sweep_embed_retention(days=resolve_retention_days(_settings_env(store)), now=now)
+    if swept:
+        _log.info("embed retention: %s", swept)
+        outcomes.append({"embed_retention": swept})
     outcomes.extend(close_org_agents(store, backend=backend))
     for org in store.orgs_to_purge(days=retention, now=now):
         try:

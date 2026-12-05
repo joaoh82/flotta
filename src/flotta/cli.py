@@ -819,7 +819,8 @@ ScopeOpt = typer.Option(
     "-s",
     help="Repeatable. fleet:read | fleet:write | box:destroy | ... | "
     "org:govern (the hosted product's billing: held alone) | "
-    "report:send (the hosted product's report schedule: held alone)",
+    "report:send (the hosted product's report schedule: held alone) | "
+    "embed:ticket (the hosted product's embed host: held alone)",
 )
 
 
@@ -3197,11 +3198,20 @@ def _limit_arg(raw: str | None, kind: str) -> tuple[bool, int | None]:
 
 
 def _limits_lines(view: dict[str, Any]) -> str:
+    from flotta.auth import DEFAULT_ORG
+
     lines = []
-    for kind in ("clients", "seats", "agents"):
+    org = view.get("org")
+    for kind in ("clients", "seats", "agents", "embeds"):
+        if kind not in view["limits"]:
+            continue
         limit = view["limits"][kind]
         held = view["counts"][kind]
-        shown = f"{held}, unlimited" if limit is None else f"{held} of {limit}"
+        if limit is None and kind == "embeds" and org != DEFAULT_ORG:
+            # Unlike the others, an unset embeds limit allows none (FLOTTA-288).
+            shown = f"{held}, none allowed until a limit is set"
+        else:
+            shown = f"{held}, unlimited" if limit is None else f"{held} of {limit}"
         over = "  (over the limit: nothing is taken away; the next is refused)"
         lines.append(f"  {kind:<8} {shown}{over if view['over'][kind] else ''}")
     return "\n".join(lines)
@@ -3217,6 +3227,11 @@ def org_limits(
     agents: str | None = typer.Option(
         None, "--agents", help="How many agents not torn down, or none"
     ),
+    embeds: str | None = typer.Option(
+        None,
+        "--embeds",
+        help="How many website embeds turned on; none (the default) allows no embed",
+    ),
     store: str | None = StoreOpt,
     as_json: bool = JsonOpt,
 ) -> None:
@@ -3229,7 +3244,12 @@ def org_limits(
     from flotta.store import LIMIT_KINDS, InvalidTenantError, UnknownEntityError
 
     wanted: dict[str, int | None] = {}
-    for kind, raw in (("clients", clients), ("seats", seats), ("agents", agents)):
+    for kind, raw in (
+        ("clients", clients),
+        ("seats", seats),
+        ("agents", agents),
+        ("embeds", embeds),
+    ):
         given, value = _limit_arg(raw, kind)
         if given:
             wanted[kind] = value

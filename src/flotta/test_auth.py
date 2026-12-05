@@ -220,7 +220,11 @@ def test_the_known_scopes_are_exactly_these():
     change that work too — and for M16.8's `report:send`, because the hosted
     product's schedule sends every agency's reports with no one signed in, and
     any other scope would let it read or change their agents as well; it is
-    held alone, like `org:govern`, and is never the operator.
+    held alone, like `org:govern`, and is never the operator — and for
+    FLOTTA-288's `embed:ticket`, because the embed host opens sessions for
+    anonymous visitors on every agency's embeds, and must reach the embed
+    service's public routes and nothing on the control plane; it is held
+    alone, refused by every fleet-API route, and is never the operator.
     """
     assert {
         "fleet:read",
@@ -238,6 +242,7 @@ def test_the_known_scopes_are_exactly_these():
         "org:govern",
         "portal:read",
         "report:send",
+        "embed:ticket",
     } == SCOPES
 
 
