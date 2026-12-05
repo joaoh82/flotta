@@ -1841,6 +1841,64 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        55,
+        "embed actions: what an embed may do for a visitor, and a record of each time",
+        # FLOTTA-296 (`flotta.embed.actions`). `embed_actions` is a job the
+        # agency lets its embedded agent do for a visitor: a signed webhook to
+        # the agency's URL (`secret` sealed, `flotta.sealed`) or a write tool
+        # of a connector the agency connected (`server`, `tool`), with the
+        # fields to collect as a JSON Schema. `embed_action_runs` is the audit
+        # log: every call, test, refusal at a cap and delivery, with what was
+        # sent minus any secret. `idempotency_key` is unique among runs that
+        # went or are going out, so the same handoff is never delivered twice;
+        # a failed one may be tried again.
+        (
+            """
+            CREATE TABLE embed_actions (
+                id           TEXT PRIMARY KEY,
+                box_id       TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                title        TEXT NOT NULL,
+                description  TEXT NOT NULL,
+                schema       TEXT NOT NULL,
+                target_kind  TEXT NOT NULL,
+                url          TEXT,
+                secret       TEXT,
+                server       TEXT,
+                tool         TEXT,
+                enabled      INTEGER NOT NULL DEFAULT 1,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            )
+            """,
+            "CREATE UNIQUE INDEX embed_actions_name ON embed_actions (box_id, name)",
+            """
+            CREATE TABLE embed_action_runs (
+                id               TEXT PRIMARY KEY,
+                action_id        TEXT NOT NULL,
+                action_name      TEXT NOT NULL,
+                box_id           TEXT NOT NULL,
+                conversation_id  TEXT,
+                turn_id          TEXT,
+                test             INTEGER NOT NULL DEFAULT 0,
+                idempotency_key  TEXT NOT NULL,
+                status           TEXT NOT NULL,
+                request          TEXT NOT NULL,
+                result           TEXT,
+                error            TEXT,
+                attempts         INTEGER NOT NULL DEFAULT 0,
+                created_at       TEXT NOT NULL,
+                finished_at      TEXT
+            )
+            """,
+            "CREATE INDEX embed_action_runs_conversation "
+            "ON embed_action_runs (box_id, conversation_id)",
+            "CREATE INDEX embed_action_runs_created ON embed_action_runs (box_id, created_at)",
+            "CREATE UNIQUE INDEX embed_action_runs_once ON embed_action_runs "
+            "(box_id, idempotency_key) WHERE status IN ('queued', 'running', 'succeeded')",
+        ),
+    ),
 )
 
 

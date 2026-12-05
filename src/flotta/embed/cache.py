@@ -55,6 +55,9 @@ class EmbedConfig:
     caps: dict[str, Any]
     #: Why it may serve nobody now (`admission.gate`), or `None`.
     refusal: Refusal | None
+    #: Its enabled actions (FLOTTA-296), offered to the model as tools. Each
+    #: is read again from the store before it runs, so a disable holds at once.
+    actions: tuple[Any, ...] = ()
     loaded_at: float = field(default=0.0, compare=False)
 
 
@@ -90,6 +93,7 @@ def load(
         model=embed_model(store, box.id, env),
         caps=effective_caps(org.embed_caps if org is not None else None, env),
         refusal=gate(store, box, embed, now=now),
+        actions=tuple(store.embed_actions(box.id, enabled_only=True)),
         loaded_at=time.monotonic(),
     )
 

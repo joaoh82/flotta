@@ -123,7 +123,7 @@ The events, in order:
 
 **`POST /api/embed/turn/<turn_id>/cancel`**, with the session, stops a turn of that session's conversation, queued or running. Another conversation's turn is a 404. A visitor who closes the connection cancels it too. Either way, the part of the answer already streamed is stored, marked `interrupted`, and every model call made so far stays on the turn's bill.
 
-**What a turn is given.** The system prompt is the embed's `public_prompt`, then its skills (fenced, as the agency's text), then a fixed set of rules from Flotta that win over both. History is the conversation's earlier messages, newest kept, within `FLOTTA_EMBED_HISTORY_TOKENS` (6,000, counted roughly). The model may call one tool, `search_knowledge`, at most twice; the third call lists it with `tool_choice: none`, so the model must answer (some providers refuse a history of tool calls sent with no tools). Text the model writes before a search and its answer after are kept as two paragraphs. What a search returns is fenced as data, and a citation is kept only for a number the turn retrieved. Answers stop at `FLOTTA_EMBED_MAX_OUTPUT_TOKENS` (600).
+**What a turn is given.** The system prompt is the embed's `public_prompt`, then its skills (fenced, as the agency's text), then a fixed set of rules from Flotta that win over both. History is the conversation's earlier messages, newest kept, within `FLOTTA_EMBED_HISTORY_TOKENS` (6,000, counted roughly). The model may call `search_knowledge` and the embed's enabled actions ([EMBED_ACTIONS.md](EMBED_ACTIONS.md)), in at most two steps; the third call lists the tools with `tool_choice: none`, so the model must answer (some providers refuse a history of tool calls sent with no tools). Text the model writes before a search and its answer after are kept as two paragraphs. What a search returns is fenced as data, and a citation is kept only for a number the turn retrieved. Answers stop at `FLOTTA_EMBED_MAX_OUTPUT_TOKENS` (600).
 
 **Who pays.** Every model call goes through the gateway, as the agent, on its model (its own, else the fleet's `FLOTTA_MODEL`), with a token that lasts a minute and names the turn. So a visitor's turns count against the agent's budgets and the org's spend ceiling like the agent's own work, and a stopped budget answers `unavailable`. Each call's usage row names its turn (`usage.embed_turn_id`) and no run: the gateway honours the turn header only when the token was minted for that same turn, so an agent's own token cannot bill a visitor's turn, nor the other way round. The conversation view adds them up from the ledger as they land. 30 seconds after a turn ends its totals are also written onto the turn, and once more an hour after, for a row the gateway was still retrying.
 
@@ -147,6 +147,8 @@ The embed service is `flotta embed`, or the same image as the control plane with
 | `FLOTTA_GATEWAY_URL` | The gateway. Without it every turn is `unavailable` |
 | `FLOTTA_MODEL` | The fleet's model, for an agent with none of its own |
 | `FLOTTA_TRUSTED_PROXY_HOPS` | As on the control plane |
+| `FLOTTA_SECRETS_KEY` | The control plane's, if it has one: an action's webhook secret is sealed with it (`flotta.sealed`). Without it on either side, both derive one from the signing key |
+| `FLOTTA_EMBED_ACTIONS`, `FLOTTA_EMBED_ACTION_CALLS_CONVERSATION`, `FLOTTA_EMBED_ACTION_CALLS_DAY` | Actions' caps for a self-hosted fleet (15, 20, 200; [EMBED_ACTIONS.md](EMBED_ACTIONS.md)) |
 | `FLOTTA_MODEL_BASE_URL`, `FLOTTA_ARCHITECT_API_KEY` | Optional: embed visitors' questions for the knowledge base's vector search. Without them, search matches words only |
 | `FLOTTA_EMBED_MAX_CONCURRENT`, `FLOTTA_EMBED_TURN_TIMEOUT_S`, `FLOTTA_EMBED_MAX_OUTPUT_TOKENS`, `FLOTTA_EMBED_HISTORY_TOKENS`, `FLOTTA_EMBED_CONFIG_TTL_S` | Tuning, with the defaults above |
 
@@ -176,7 +178,7 @@ A visitor's turn never reaches the agent's machine, so it never sees its live sk
 - **The agency** can write, edit or remove a skill. It is held to the same rule.
 - At most 20 skills, each at most 8,000 characters.
 
-A skill is text in the system prompt, fenced as the agency's and below Flotta's rules. It is never a tool and never run. **A turn has no tool that writes anything**: not to the agent's memory, its skills, its files or the knowledge base. What a visitor says is kept only as the conversation, for the agency to read.
+A skill is text in the system prompt, fenced as the agency's and below Flotta's rules. It is never a tool and never run. **A turn has no tool that writes to the agent**: not to its memory, its skills, its files or the knowledge base. What a visitor says is kept only as the conversation, for the agency to read. The one thing a turn can send out is one of the agency's own actions, to the agency's own webhook or connector ([EMBED_ACTIONS.md](EMBED_ACTIONS.md)).
 
 ## What is stored
 
@@ -201,4 +203,5 @@ What this does and does not protect, honestly:
 - **What really bounds abuse is the caps, the rate limits and the budgets.** Every session and turn is counted in the store, so every instance of the embed service shares one count. Each turn is metered against the agent's budgets and the org's spend ceiling, and a stopped budget refuses new sessions.
 - **The embed host's token** can open sessions on every agency's embeds, which are public anyway, under their caps. It can read nothing about any agent, org or conversation beyond the sessions it opened, and it changes nothing. Like every token, it is revoked by rotating the fleet's signing key.
 - **A visitor never reaches the agent's machine.** Turns run on the embed service with the embed's public prompt, instruction-only skills and the knowledge base (FLOTTA-289, FLOTTA-290). A visitor cannot run code, use the agent's tools, or write to its memory.
+- **An action is the agency's, and only runs through the model.** No route runs one, and a visitor can neither add nor change one. Prompt injection can still ask the model to call an action the agency set up, which is why each call's fields must fit the agency's schema, every call is capped and recorded, and a webhook URL is checked for SSRF on every attempt. See [EMBED_ACTIONS.md](EMBED_ACTIONS.md#threat-model).
 - **Visitor traffic is served by the embed service, not the control plane.** A spike on a client's site cannot slow the console.

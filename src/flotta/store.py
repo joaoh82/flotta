@@ -984,6 +984,8 @@ PURGED_BY_BOX = (
     "embed_messages",
     "embed_turns",
     "embed_skills",
+    "embed_actions",
+    "embed_action_runs",
     "kb_chunks",
     "kb_docs",
     "kb_sources",
@@ -1845,6 +1847,58 @@ class EmbedSkill:
     source: str
     created_at: str
     updated_at: str
+
+
+EMBED_ACTION_TARGETS = ("webhook", "connector")
+EMBED_ACTION_RUN_STATUSES = ("queued", "running", "succeeded", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedAction:
+    """A job an embed may do for a visitor (FLOTTA-296, `flotta.embed.actions`).
+
+    `secret` is sealed (`flotta.sealed`) and never leaves the store but to
+    the code that signs a delivery with it."""
+
+    id: str
+    box_id: str
+    name: str
+    title: str
+    description: str
+    schema: dict[str, Any]
+    target_kind: str
+    url: str | None
+    secret: str | None
+    server: str | None
+    tool: str | None
+    enabled: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedActionRun:
+    """One call of an action, a test, or a refusal at a cap: the audit log."""
+
+    id: str
+    action_id: str
+    action_name: str
+    box_id: str
+    conversation_id: str | None
+    turn_id: str | None
+    test: bool
+    idempotency_key: str
+    status: str
+    request: dict[str, Any]
+    result: str | None
+    error: str | None
+    attempts: int
+    created_at: str
+    finished_at: str | None
+
+
+class EmbedActionExists(StoreError):
+    """An embed already has an action of this name."""
 
 
 class KbSourceExists(StoreError):
@@ -6521,7 +6575,8 @@ class FleetStore:
         # said (`end_embed_turn`): a deleted conversation is never written to
         # again by a turn that was running when it was deleted.
         with self._embed_queue(box_id):
-            for table in ("embed_turns", "embed_messages"):
+            # Its action runs too: what they sent is what the visitor said.
+            for table in ("embed_turns", "embed_messages", "embed_action_runs"):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE box_id = ? AND conversation_id = ?",
                     (box_id, conversation_id),
@@ -6600,6 +6655,11 @@ class FleetStore:
                 (
                     "embed_turns",
                     f"conversation_id IN ({stale}) OR enqueued_at < ?",
+                    (cutoff, cutoff),
+                ),
+                (
+                    "embed_action_runs",
+                    f"conversation_id IN ({stale}) OR created_at < ?",
                     (cutoff, cutoff),
                 ),
                 ("embed_conversations", "last_at < ?", (cutoff,)),
@@ -7098,12 +7158,314 @@ class FleetStore:
             )
         return True
 
+    # -- an embed's actions (FLOTTA-296, `flotta.embed.actions`) ---------------
+
+    @staticmethod
+    def _embed_action(row: Any) -> EmbedAction:
+        try:
+            schema = json.loads(row["schema"])
+        except ValueError:
+            schema = {}
+        return EmbedAction(
+            id=row["id"],
+            box_id=row["box_id"],
+            name=row["name"],
+            title=row["title"],
+            description=row["description"],
+            schema=schema if isinstance(schema, dict) else {},
+            target_kind=row["target_kind"],
+            url=row["url"],
+            secret=row["secret"],
+            server=row["server"],
+            tool=row["tool"],
+            enabled=bool(row["enabled"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def embed_actions(self, box_id: str, *, enabled_only: bool = False) -> list[EmbedAction]:
+        sql = "SELECT * FROM embed_actions WHERE box_id = ?"
+        if enabled_only:
+            sql += " AND enabled = 1"
+        rows = self._conn.execute(sql + " ORDER BY name", (box_id,)).fetchall()
+        return [self._embed_action(r) for r in rows]
+
+    def embed_action(self, box_id: str, name: str) -> EmbedAction | None:
+        row = self._conn.execute(
+            "SELECT * FROM embed_actions WHERE box_id = ? AND name = ?", (box_id, name)
+        ).fetchone()
+        return self._embed_action(row) if row is not None else None
+
+    def create_embed_action(
+        self,
+        box_id: str,
+        *,
+        name: str,
+        title: str,
+        description: str,
+        schema: dict[str, Any],
+        target_kind: str,
+        url: str | None = None,
+        secret: str | None = None,
+        server: str | None = None,
+        tool: str | None = None,
+        enabled: bool = True,
+        limit: int,
+        now: datetime | None = None,
+    ) -> EmbedAction:
+        """A new action. `EmbedActionExists` for a name the embed has, and
+        `ToolLimitError` past `limit`, the org's `actions` cap."""
+        if target_kind not in EMBED_ACTION_TARGETS:
+            raise ValueError(f"target_kind is one of {', '.join(EMBED_ACTION_TARGETS)}")
+        at = _instant(now) if now is not None else _utcnow()
+        action_id = f"ea-{uuid.uuid4().hex[:24]}"
+        with self._conn.transaction(guard="embed_actions"):
+            if self._conn.execute(
+                "SELECT 1 FROM embed_actions WHERE box_id = ? AND name = ?", (box_id, name)
+            ).fetchone():
+                raise EmbedActionExists(f"this embed already has an action called {name!r}")
+            count = self._count_of(
+                "SELECT COUNT(*) AS n FROM embed_actions WHERE box_id = ?", (box_id,)
+            )
+            if count >= limit:
+                raise ToolLimitError(f"this plan allows {limit} actions on an embed")
+            self._conn.execute(
+                "INSERT INTO embed_actions (id, box_id, name, title, description, schema, "
+                "target_kind, url, secret, server, tool, enabled, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    action_id,
+                    box_id,
+                    name,
+                    title,
+                    description,
+                    json.dumps(schema, sort_keys=True),
+                    target_kind,
+                    url,
+                    secret,
+                    server,
+                    tool,
+                    int(enabled),
+                    at,
+                    at,
+                ),
+            )
+        found = self.embed_action(box_id, name)
+        assert found is not None
+        return found
+
+    def update_embed_action(
+        self, box_id: str, name: str, changes: Mapping[str, Any], *, now: datetime | None = None
+    ) -> EmbedAction | None:
+        """Change an action's `title`, `description`, `schema`, `url`, `server`,
+        `tool` or `enabled`. Its name, kind and secret stay (the secret has
+        its own route). `None` for an action the embed doesn't have."""
+        allowed = {"title", "description", "schema", "url", "server", "tool", "enabled"}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ValueError(f"an action has no field {sorted(unknown)[0]!r} to change")
+        at = _instant(now) if now is not None else _utcnow()
+        sets: list[str] = []
+        args: list[Any] = []
+        for key, value in changes.items():
+            sets.append(f"{key} = ?")
+            if key == "schema":
+                value = json.dumps(value, sort_keys=True)
+            elif key == "enabled":
+                value = int(bool(value))
+            args.append(value)
+        with self._conn.transaction(guard="embed_actions"):
+            if self.embed_action(box_id, name) is None:
+                return None
+            self._conn.execute(
+                f"UPDATE embed_actions SET {', '.join([*sets, 'updated_at = ?'])} "
+                "WHERE box_id = ? AND name = ?",
+                (*args, at, box_id, name),
+            )
+        return self.embed_action(box_id, name)
+
+    def set_embed_action_secret(
+        self, box_id: str, name: str, sealed: str, *, now: datetime | None = None
+    ) -> bool:
+        """A webhook action's new secret, sealed. The old one is gone at once."""
+        at = _instant(now) if now is not None else _utcnow()
+        with self._conn.transaction(guard="embed_actions"):
+            found = self.embed_action(box_id, name)
+            if found is None or found.target_kind != "webhook":
+                return False
+            self._conn.execute(
+                "UPDATE embed_actions SET secret = ?, updated_at = ? WHERE box_id = ? AND name = ?",
+                (sealed, at, box_id, name),
+            )
+        return True
+
+    def delete_embed_action(self, box_id: str, name: str) -> bool:
+        """Remove an action. Its runs stay, as the record of what it did."""
+        with self._conn.transaction(guard="embed_actions"):
+            if self.embed_action(box_id, name) is None:
+                return False
+            self._conn.execute(
+                "DELETE FROM embed_actions WHERE box_id = ? AND name = ?", (box_id, name)
+            )
+        return True
+
+    @staticmethod
+    def _embed_action_run(row: Any) -> EmbedActionRun:
+        try:
+            request = json.loads(row["request"])
+        except ValueError:
+            request = {}
+        return EmbedActionRun(
+            id=row["id"],
+            action_id=row["action_id"],
+            action_name=row["action_name"],
+            box_id=row["box_id"],
+            conversation_id=row["conversation_id"],
+            turn_id=row["turn_id"],
+            test=bool(row["test"]),
+            idempotency_key=row["idempotency_key"],
+            status=row["status"],
+            request=request if isinstance(request, dict) else {},
+            result=row["result"],
+            error=row["error"],
+            attempts=int(row["attempts"]),
+            created_at=row["created_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def embed_action_run(self, run_id: str) -> EmbedActionRun | None:
+        row = self._conn.execute(
+            "SELECT * FROM embed_action_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        return self._embed_action_run(row) if row is not None else None
+
+    def embed_action_runs(
+        self, box_id: str, *, conversation_id: str | None = None, limit: int = 100
+    ) -> list[EmbedActionRun]:
+        """Newest first: an embed's, or one conversation's."""
+        sql = "SELECT * FROM embed_action_runs WHERE box_id = ?"
+        args: list[Any] = [box_id]
+        if conversation_id is not None:
+            sql += " AND conversation_id = ?"
+            args.append(conversation_id)
+        rows = self._conn.execute(
+            sql + " ORDER BY created_at DESC, id DESC LIMIT ?", (*args, limit)
+        ).fetchall()
+        return [self._embed_action_run(r) for r in rows]
+
+    def begin_embed_action_run(
+        self,
+        action: EmbedAction,
+        *,
+        idempotency_key: str,
+        request: Mapping[str, Any],
+        conversation_id: str | None = None,
+        turn_id: str | None = None,
+        test: bool = False,
+        per_conversation: int | None = None,
+        per_day: int | None = None,
+        now: datetime | None = None,
+    ) -> tuple[EmbedActionRun, str]:
+        """Start a run of `action`: `(run, outcome)`.
+
+        `outcome` is `new` (a `running` row: go and deliver it), `duplicate`
+        (a run with this key went out or is going out: that run, and nothing
+        is sent again) or `capped` (a `failed` row saying which cap; nothing
+        is sent). The caps count this embed's visitor runs, under its queue
+        lock (`_embed_queue`), so two instances cannot both take the last
+        place. A test counts against neither.
+        """
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        at = _instant(moment)
+        run_id = f"ear-{uuid.uuid4().hex[:24]}"
+        stored = json.dumps(dict(request), sort_keys=True)
+        with self._embed_queue(action.box_id):
+            existing = self._conn.execute(
+                "SELECT * FROM embed_action_runs WHERE box_id = ? AND idempotency_key = ? "
+                "AND status IN ('queued', 'running', 'succeeded')",
+                (action.box_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                return self._embed_action_run(existing), "duplicate"
+            capped: str | None = None
+            if not test:
+                if per_conversation is not None and conversation_id is not None:
+                    n = self._count_of(
+                        "SELECT COUNT(*) AS n FROM embed_action_runs WHERE box_id = ? "
+                        "AND conversation_id = ? AND test = 0",
+                        (action.box_id, conversation_id),
+                    )
+                    if n >= per_conversation:
+                        capped = f"capped: at most {per_conversation} action calls a conversation"
+                if capped is None and per_day is not None:
+                    since = _instant(moment - timedelta(days=1))
+                    n = self._count_of(
+                        "SELECT COUNT(*) AS n FROM embed_action_runs WHERE box_id = ? "
+                        "AND test = 0 AND created_at > ?",
+                        (action.box_id, since),
+                    )
+                    if n >= per_day:
+                        capped = f"capped: at most {per_day} action calls a day on this embed"
+            self._conn.execute(
+                "INSERT INTO embed_action_runs (id, action_id, action_name, box_id, "
+                "conversation_id, turn_id, test, idempotency_key, status, request, error, "
+                "attempts, created_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    run_id,
+                    action.id,
+                    action.name,
+                    action.box_id,
+                    conversation_id,
+                    turn_id,
+                    int(test),
+                    idempotency_key,
+                    "failed" if capped else "running",
+                    stored,
+                    capped,
+                    at,
+                    at if capped else None,
+                ),
+            )
+        run = self.embed_action_run(run_id)
+        assert run is not None
+        return run, "capped" if capped else "new"
+
+    def finish_embed_action_run(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        attempts: int,
+        result: str | None = None,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """How a running run ended: `succeeded` or `failed`, with what came back."""
+        if status not in ("succeeded", "failed"):
+            raise ValueError("a run ends succeeded or failed")
+        at = _instant(now) if now is not None else _utcnow()
+        self._conn.execute(
+            "UPDATE embed_action_runs SET status = ?, attempts = ?, result = ?, error = ?, "
+            "finished_at = ? WHERE id = ? AND status = 'running'",
+            (
+                status,
+                attempts,
+                (result or "")[:2000] or None,
+                (error or "")[:500] or None,
+                at,
+                run_id,
+            ),
+        )
+
     def _forget_embed(self, box_id: str) -> None:
         """Every row of an agent's embed. The caller holds the transaction."""
         for table in (
             "embed_messages",
             "embed_turns",
             "embed_skills",
+            "embed_action_runs",
+            "embed_actions",
             "embed_conversations",
             "embed_origins",
             "embed_keys",
