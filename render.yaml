@@ -119,6 +119,15 @@ projects:
             healthCheckPath: /health
             branch: production
             autoDeploy: true
+            # Started as the embed service by name, not through the flag alone:
+            # an image from before FLOTTA-289 then fails to start, where with
+            # only FLOTTA_EMBED_SERVICE=1 it would run a second control plane,
+            # reconcile loop and all, against flotta-db. Staging's twin is
+            # flotta-embed-staging, following main, set up the same way.
+            # Plain words: Render does not run this through a shell, so a
+            # `sh -c '...'` here is one unknown command (checked on staging).
+            # 10000 is the port Render gives a web service.
+            dockerCommand: flotta embed --host 0.0.0.0 --port 10000
             # One instance at launch. Each runs at most FLOTTA_EMBED_MAX_CONCURRENT
             # turns (40), and every instance shares one queue through the store,
             # so adding instances is all scaling needs. Autoscaling needs a Pro

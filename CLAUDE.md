@@ -115,7 +115,13 @@ conventions, and the sharp edges below.
   transaction silently drops to an optimistic `BEGIN` and the concurrency caps
   become racy — and **the hermetic suite cannot see it**: three transactions
   lost their guard during the migration and all 453 tests still passed.
-  `test_every_read_check_write_is_guarded` reads the source and insists;
+  `test_every_read_check_write_is_guarded` reads the source and insists.
+  **One exception:** the embed turn queue (`FleetStore._embed_queue`,
+  FLOTTA-289) opens `guard=None` on Postgres and takes
+  `pg_advisory_xact_lock` on `embed_turns:<box_id>` instead, so one embed's
+  turns are serialized without locking the table for every embed; the
+  ratchet allows `guard=None` only where that lock follows. On SQLite it is
+  `BEGIN IMMEDIATE` like the rest;
   `test_concurrent_creates_cannot_both_win` (Postgres only) is the one that
   actually races two connections.
 - **Postgres has no `lastrowid`.** Inserts that need the generated id go

@@ -369,6 +369,124 @@ def test_a_visitor_who_hangs_up_cancels_the_turn(tmp_path):
     assert said[-1].interrupted
 
 
+def test_a_conversation_deleted_while_its_turn_runs_is_not_written_again(tmp_path):
+    """Deleting a conversation is the agency's (or the visitor's retention's)
+    word: a turn that was running must not put its messages back."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    upstream = FakeUpstream(chunk_delay_s=0.2)
+
+    async def go():
+        async with Harness(path, upstream, Search({}), poll_s=0.02).running() as h:
+            session = await h.open(_key(path, ids["support"]))
+            headers = {**HOST, "X-Flotta-Embed-Session": session["session"]}
+            streaming = asyncio.create_task(
+                h.client.post("/api/embed/turn", json={"message": "Hello"}, headers=headers)
+            )
+            for _ in range(200):
+                await asyncio.sleep(0.02)
+                if upstream.requests:
+                    break
+            await asyncio.sleep(0.3)
+            with FleetStore(path) as store:
+                assert store.delete_embed_conversation(ids["support"], session["conversation_id"])
+            answer = await streaming
+            await asyncio.sleep(0.2)
+            return session["conversation_id"], _events(answer.text)
+
+    conversation_id, events = _go(go())
+    assert events[-1]["event"] == "error"
+    with FleetStore(path) as store:
+        for table in ("embed_messages", "embed_turns", "embed_conversations"):
+            left = store._conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE "
+                + ("id" if table == "embed_conversations" else "conversation_id")
+                + " = ?",
+                (conversation_id,),
+            ).fetchone()["n"]
+            assert left == 0, table
+
+
+def test_a_turn_ended_twice_keeps_one_answer(tmp_path):
+    """A hang-up as the answer is being recorded ends the turn from two paths;
+    the answer is stored once."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    with FleetStore(path) as store:
+        conversation = store.open_embed_conversation(
+            ids["support"], visitor_id="visitor-0123456789ab", origin=SITE
+        )
+        turn = store.enqueue_embed_turn(conversation, stale_after_s=90)
+        store.try_start_embed_turn(turn.id, cap=5)
+        assert store.add_embed_turn_message(conversation, turn.id, "Hi") is not None
+        first, ended = store.end_embed_turn(conversation, turn.id, "done", text="Hello there.")
+        assert ended
+        again, ended_again = store.end_embed_turn(
+            conversation, turn.id, "cancelled", text="Hello there."
+        )
+        said = store.embed_messages(ids["support"], conversation.id)
+    assert again == first and not ended_again
+    assert [(m.role, m.text, m.interrupted) for m in said] == [
+        ("visitor", "Hi", False),
+        ("assistant", "Hello there.", False),
+    ]
+
+
+def test_a_reaped_turn_takes_no_visitor_message(tmp_path):
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    with FleetStore(path) as store:
+        conversation = store.open_embed_conversation(
+            ids["support"], visitor_id="visitor-0123456789ab", origin=SITE
+        )
+        turn = store.enqueue_embed_turn(conversation, stale_after_s=90)
+        store.finish_embed_turn(turn.id, "busy")
+        assert store.add_embed_turn_message(conversation, turn.id, "Hi") is None
+        assert store.embed_messages(ids["support"], conversation.id) == []
+
+
+def test_a_stream_of_tool_calls_without_an_index_keeps_each_call(tmp_path):
+    from flotta.embed.runtime import stream_completion
+
+    def chunk(delta: dict[str, Any]) -> str:
+        return "data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n"
+
+    def calls(name: str, call_id: str, args: str) -> dict[str, Any]:
+        return {"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}
+
+    body = (
+        chunk({"tool_calls": [calls("search_knowledge", "a", '{"query": ')]})
+        + chunk({"tool_calls": [{"function": {"arguments": '"hours"}'}}]})
+        + chunk({"tool_calls": [calls("search_knowledge", "b", '{"query": "prices"}')]})
+        + "data: [DONE]\n\n"
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body.encode()
+        )
+
+    async def go():
+        async def on_text(text: str) -> None:
+            return None
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            return await stream_completion(
+                client,
+                "http://gateway",
+                token="t",
+                turn_id="et-" + "a" * 24,
+                payload={"model": FAKE_MODEL, "messages": []},
+                on_text=on_text,
+            )
+
+    done = _go(go())
+    assert [(c["id"], c["name"], json.loads(c["arguments"])) for c in done.tool_calls] == [
+        ("a", "search_knowledge", {"query": "hours"}),
+        ("b", "search_knowledge", {"query": "prices"}),
+    ]
+
+
 def test_a_gateway_refusal_is_unavailable_to_the_visitor(tmp_path):
     path = tmp_path / "fleet.db"
     ids = _fleet(path)
@@ -406,6 +524,22 @@ def test_a_second_message_while_a_turn_is_in_progress_is_refused(tmp_path):
     assert answer.status_code == 409
     assert answer.json()["code"] == "turn_in_progress"
     assert answer.json()["turn_id"] == held.id
+
+
+def test_retrying_while_a_turn_is_in_progress_spends_no_rate_limit(tmp_path):
+    """A widget that retries a 409 is told 409 every time, never `rate_limited`."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+
+    async def go():
+        async with Harness(path, FakeUpstream(), Search({})).running() as h:
+            session = await h.open(_key(path, ids["support"]))
+            with FleetStore(path) as store:
+                conversation = store.embed_conversation(ids["support"], session["conversation_id"])
+                store.enqueue_embed_turn(conversation, stale_after_s=90)
+            return [(await h.turn(session, "Again?"))[0].status_code for _ in range(15)]
+
+    assert set(_go(go())) == {409}
 
 
 def test_a_rotated_key_ends_turns_for_sessions_opened_with_the_old_one(tmp_path):
@@ -479,8 +613,10 @@ def test_only_the_knowledge_search_is_offered_and_its_passages_are_fenced(tmp_pa
 
 
 def test_a_model_that_keeps_searching_is_made_to_answer_on_the_last_step(tmp_path):
-    """At most `MAX_STEPS` calls, the last offering no tool; what the answer
-    cites of what was retrieved is kept on the message."""
+    """At most `MAX_STEPS` calls. The last still lists the tools, since a
+    history of tool calls with no tools is refused by some providers, but with
+    `tool_choice: none`. Text before a search and the answer after it are kept
+    as separate paragraphs, and what the answer cites is kept on the message."""
     path = tmp_path / "fleet.db"
     ids = _fleet(path)
     sent: list[dict[str, Any]] = []
@@ -491,14 +627,14 @@ def test_a_model_that_keeps_searching_is_made_to_answer_on_the_last_step(tmp_pat
     def gateway(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         sent.append(body)
-        if body.get("tools"):
+        if body.get("tools") and body.get("tool_choice") != "none":
             call = {
                 "index": 0,
                 "id": f"c{len(sent)}",
                 "type": "function",
                 "function": {"name": "search_knowledge", "arguments": '{"query": "hours"}'},
             }
-            text = chunk({"tool_calls": [call]})
+            text = chunk({"content": "Let me look."}) + chunk({"tool_calls": [call]})
         else:
             text = chunk({"content": "We open at 9 [1] [9]."})
         return httpx.Response(
@@ -517,7 +653,8 @@ def test_a_model_that_keeps_searching_is_made_to_answer_on_the_last_step(tmp_pat
 
     answer, events = _go(go())
     assert len(sent) == 3
-    assert [bool(call.get("tools")) for call in sent] == [True, True, False]
+    assert [bool(call.get("tools")) for call in sent] == [True, True, True]
+    assert [call.get("tool_choice") for call in sent] == [None, None, "none"]
     assert [e["query"] for e in events if e["event"] == "searching"] == ["hours", "hours"]
     citations = next(e for e in events if e["event"] == "citations")["items"]
     assert [c["n"] for c in citations] == [1]
@@ -525,6 +662,9 @@ def test_a_model_that_keeps_searching_is_made_to_answer_on_the_last_step(tmp_pat
         turn = store.embed_turn(answer.headers["x-flotta-embed-turn"])
         said = store.embed_messages(ids["support"], turn.conversation_id)
     assert said[-1].citations == citations
+    assert said[-1].text == "Let me look.\n\nLet me look.\n\nWe open at 9 [1] [9]."
+    deltas = "".join(e["text"] for e in events if e["event"] == "delta")
+    assert deltas == said[-1].text
 
 
 def test_the_model_cites_only_passages_the_turn_retrieved(tmp_path):

@@ -209,6 +209,26 @@ def test_finished_turns_are_settled_with_their_calls(store, embed):
     settled = store.embed_turn(turn.id)
     assert (settled.tokens_in, settled.tokens_out) == (200, 20)
 
+    # A row the gateway's ledger was still retrying lands late; the final pass,
+    # an hour on, takes it in, and then the turn is settled for good.
+    store.record_usage(
+        embed.id,
+        model="fake/model",
+        upstream="custom",
+        tokens_in=50,
+        tokens_out=5,
+        idempotency_key="late",
+        eur_per_usd=Decimal("1"),
+        embed_turn_id=turn.id,
+        now=NOW + timedelta(seconds=50),
+    )
+    later = NOW + timedelta(seconds=40)
+    assert store.settle_embed_turns(after_s=30, final_after_s=3600, now=later) == 0
+    final = NOW + timedelta(seconds=3601)
+    assert store.settle_embed_turns(after_s=30, final_after_s=3600, now=final) == 1
+    assert store.embed_turn(turn.id).tokens_in == 250
+    assert store.settle_embed_turns(after_s=30, final_after_s=3600, now=final) == 0
+
 
 def test_deleting_a_conversation_deletes_its_turns(store, embed):
     conversation = _conversation(store, embed)

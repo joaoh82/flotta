@@ -711,6 +711,16 @@ def test_every_read_check_write_is_guarded():
         "transaction in the store is a read-check-write; an unguarded one "
         "silently drops to an optimistic BEGIN and the caps become racy."
     )
+    # The one transaction allowed no table guard on Postgres is the embed
+    # queue's (FLOTTA-289), which serializes one embed's turns with an advisory
+    # lock instead of locking `embed_turns` for every embed. Anything else
+    # passing `guard=None`, or this one losing its lock, fails here.
+    for found in re.finditer(r"transaction\(\s*guard=None", source):
+        following = source[found.start() : found.start() + 400]
+        assert "pg_advisory_xact_lock" in following, (
+            "a transaction with guard=None that takes no advisory lock: "
+            + source[found.start() : found.start() + 120]
+        )
 
 
 def test_the_guard_names_a_real_table():

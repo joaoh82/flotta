@@ -27,6 +27,7 @@ from flotta.embed.admission import Refusal, embed_admission
 from flotta.embed.cache import ConfigCache
 from flotta.embed.public import EmbedRefused, open_session, refusal_response
 from flotta.embed.runtime import SSE_HEADERS, Runtime, sse
+from flotta.store import EmbedTurnInProgress
 
 #: Turns a minute, for an embed and for one visitor of it. Counted in the
 #: store, so every instance shares them, beside the hourly and daily caps.
@@ -92,6 +93,13 @@ def turn_router(
             return refusal_response(Refusal(admission.BAD_REQUEST, "send {message}"))
         message = message.strip()
         moment = now()
+        # Refusals that use up nothing come first: a widget retrying while an
+        # answer streams, or an assistant with no model, never spends the
+        # visitor's rate limit.
+        if runtime.gateway_url() is None or config.model is None:
+            return refusal_response(
+                Refusal(admission.UNAVAILABLE, "this assistant is not available right now")
+            )
 
         def admit(store: Any) -> tuple[Refusal | None, Any]:
             conversation = store.embed_conversation(session.box, session.conversation)
@@ -102,6 +110,11 @@ def turn_router(
             refused = embed_admission(store, conversation, message, now=moment, env=env)
             if refused is not None:
                 return refused, conversation
+            busy = store.embed_turn_in_flight(
+                conversation, stale_after_s=runtime.stale_after_s, now=moment
+            )
+            if busy is not None:
+                raise EmbedTurnInProgress(busy)
             retry = store.embed_rate_hit(
                 [
                     (f"turns:{session.box}", TURNS_PER_EMBED),
@@ -121,22 +134,15 @@ def turn_router(
                 )
             return None, conversation
 
-        refused, conversation = await asyncio.to_thread(in_store, admit)
-        if refused is not None:
-            return refusal_response(refused)
-        if runtime.gateway_url() is None or config.model is None:
-            return refusal_response(
-                Refusal(admission.UNAVAILABLE, "this assistant is not available right now")
-            )
-
-        from flotta.store import EmbedTurnInProgress
-
         def enqueue(store: Any) -> Any:
             return store.enqueue_embed_turn(
-                conversation, stale_after_s=runtime.turn_timeout_s, now=moment
+                conversation, stale_after_s=runtime.stale_after_s, now=moment
             )
 
         try:
+            refused, conversation = await asyncio.to_thread(in_store, admit)
+            if refused is not None:
+                return refusal_response(refused)
             turn = await asyncio.to_thread(in_store, enqueue)
         except EmbedTurnInProgress as exc:
             refusal = Refusal(

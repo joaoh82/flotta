@@ -71,6 +71,8 @@ MAX_CONCURRENT_ENV = "FLOTTA_EMBED_MAX_CONCURRENT"
 DEFAULT_MAX_CONCURRENT = 40
 TURN_TIMEOUT_ENV = "FLOTTA_EMBED_TURN_TIMEOUT_S"
 DEFAULT_TURN_TIMEOUT_S = 90
+#: How long past the turn timeout before a running turn is someone else's to end.
+REAP_MARGIN_S = 15
 HISTORY_TOKENS_ENV = "FLOTTA_EMBED_HISTORY_TOKENS"
 #: The conversation sent with each turn, newest first, until this many tokens.
 DEFAULT_HISTORY_TOKENS = 6_000
@@ -350,7 +352,7 @@ async def stream_completion(
     from flotta.gateway.app import EMBED_TURN_HEADER
 
     done = Completion()
-    calls: dict[int, dict[str, Any]] = {}
+    calls: dict[tuple[str, Any], dict[str, Any]] = {}
     async with client.stream(
         "POST",
         f"{url}/chat/completions",
@@ -386,9 +388,20 @@ async def stream_completion(
                 for call in delta.get("tool_calls") or []:
                     if not isinstance(call, dict):
                         continue
+                    # By `index`; a provider that sends none names each call
+                    # by `id` instead, and a piece with neither continues the
+                    # call before it.
                     raw_index = call.get("index")
-                    index = raw_index if isinstance(raw_index, int) else 0
-                    held = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    key: tuple[str, Any]
+                    if isinstance(raw_index, int):
+                        key = ("index", raw_index)
+                    elif call.get("id"):
+                        key = ("id", str(call["id"]))
+                    elif calls:
+                        key = next(reversed(calls))
+                    else:
+                        key = ("index", 0)
+                    held = calls.setdefault(key, {"id": "", "name": "", "arguments": ""})
                     if call.get("id"):
                         held["id"] = str(call["id"])
                     raw_function = call.get("function")
@@ -399,7 +412,7 @@ async def stream_completion(
                         held["name"] += str(function["name"])
                     if function.get("arguments"):
                         held["arguments"] += str(function["arguments"])
-    done.tool_calls = [calls[i] for i in sorted(calls)]
+    done.tool_calls = list(calls.values())
     return done
 
 
@@ -445,6 +458,9 @@ class Runtime:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.max_concurrent = resolve_max_concurrent(env)
         self.turn_timeout_s = resolve_turn_timeout_s(env)
+        #: When a turn nobody ended counts as abandoned: past its own timeout,
+        #: with room for that timeout to end it first and record it truly.
+        self.stale_after_s = self.turn_timeout_s + REAP_MARGIN_S
         self.max_output_tokens = resolve_max_output_tokens(env)
         self.history_tokens = resolve_history_tokens(env)
         self.queue_wait_s = queue_wait_s
@@ -628,18 +644,13 @@ class Runtime:
         moment = self.clock()
 
         def record(store: Any) -> None:
-            if answer.strip():
-                store.add_embed_message(
-                    conversation,
-                    "assistant",
-                    answer,
-                    turn_id=turn_id,
-                    interrupted=True,
-                    now=moment,
-                )
-            store.finish_embed_turn(
+            # Nothing is written for a turn whose conversation was deleted, and
+            # an answer already stored as the turn ended is not stored again.
+            store.end_embed_turn(
+                conversation,
                 turn_id,
                 status,
+                text=answer,
                 error_code=None if status == "cancelled" else code,
                 now=moment,
             )
@@ -705,11 +716,15 @@ class Runtime:
 
         # The visitor's message first, before any model call: a turn that
         # fails still shows what was asked.
-        def visitor_turn(store: Any) -> list[Any]:
-            store.add_embed_message(conversation, "visitor", said, turn_id=turn_id, now=moment)
+        def visitor_turn(store: Any) -> list[Any] | None:
+            if store.add_embed_turn_message(conversation, turn_id, said, now=moment) is None:
+                return None
             return store.embed_messages(conversation.box_id, conversation.id)
 
         past = await self.in_store(visitor_turn)
+        if past is None:
+            # Cancelled, reaped or deleted before it began: nothing to say.
+            raise _Stopped(CANCELLED)
         fence = secrets.token_hex(6)
         ctx = TurnContext(box_id=config.box.id, org=config.box.org, fence=fence, search=self.search)
         tools = {t.name: t for t in tools_for(config)}
@@ -729,7 +744,15 @@ class Runtime:
             if status != "running":
                 raise _Stopped(CANCELLED if status == "cancelled" else TIMEOUT)
 
+        separate = False
+
         async def on_text(text: str) -> None:
+            nonlocal separate
+            if separate:
+                # What the model said before a search and its answer after are
+                # two paragraphs, on the page and in the stored answer.
+                text = "\n\n" + text
+                separate = False
             answer_parts.append(text)
             emit({"event": "delta", "text": text})
             if time.monotonic() - last_check >= CANCEL_CHECK_S:
@@ -737,6 +760,8 @@ class Runtime:
 
         for step in range(MAX_STEPS):
             await check_cancelled()
+            separate = bool(answer_parts) and not answer_parts[-1].endswith("\n")
+            last = step == MAX_STEPS - 1
             payload: dict[str, Any] = {
                 "model": config.model,
                 "messages": messages,
@@ -744,9 +769,13 @@ class Runtime:
                 "stream_options": {"include_usage": True},
                 "max_tokens": self.max_output_tokens,
             }
-            # The last step offers no tool, so the turn ends with an answer.
-            if tools and step < MAX_STEPS - 1:
+            if tools:
                 payload["tools"] = [t.spec() for t in tools.values()]
+                # The last step may call none, so the turn ends with an answer.
+                # The tools are still listed: a history with tool calls and no
+                # tools is refused by some providers (Anthropic's among them).
+                if last:
+                    payload["tool_choice"] = "none"
             try:
                 done = await stream_completion(
                     self.client(),
@@ -765,7 +794,7 @@ class Runtime:
             except httpx.HTTPError as exc:
                 _log.warning("the gateway could not be reached: %s", exc)
                 raise _Stopped(UNAVAILABLE) from exc
-            if not done.tool_calls or "tools" not in payload:
+            if not done.tool_calls or last or not tools:
                 break
             messages.append(
                 {
@@ -783,8 +812,13 @@ class Runtime:
             )
             for i, call in enumerate(done.tool_calls):
                 tool = tools.get(call["name"])
-                if tool is None or i >= MAX_CALLS_PER_STEP:
+                if tool is None:
                     result = f"{call['name']} is not a tool you have. Answer without it."
+                elif i >= MAX_CALLS_PER_STEP:
+                    result = (
+                        f"Too many calls at once: at most {MAX_CALLS_PER_STEP} a step. "
+                        "Use what the others returned."
+                    )
                 else:
                     try:
                         args = json.loads(call["arguments"] or "{}")
@@ -806,22 +840,17 @@ class Runtime:
         citations = cited(answer, ctx.retrieved)
         finished = self.clock()
 
-        def record(store: Any) -> str:
-            saved = store.add_embed_message(
-                conversation,
-                "assistant",
-                answer,
-                citations=citations,
-                turn_id=turn_id,
-                now=finished,
+        def record(store: Any) -> str | None:
+            # Cancelled or reaped as it ended: what was said stays, marked
+            # interrupted. Deleted while it ran: nothing is written.
+            message_id, _ = store.end_embed_turn(
+                conversation, turn_id, "done", text=answer, citations=citations, now=finished
             )
-            if not store.finish_embed_turn(turn_id, "done", now=finished):
-                # Cancelled or reaped as it ended: what was said stays, marked.
-                store.mark_embed_message_interrupted(conversation.box_id, saved.id)
-            return str(saved.id)
+            return message_id
 
         message_id = await self.in_store(record)
-        answer_parts.clear()
+        if message_id is None:
+            raise _Stopped(CANCELLED)
         return message_id, citations
 
 

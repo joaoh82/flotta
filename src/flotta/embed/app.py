@@ -46,6 +46,9 @@ SERVICE_ENV = "FLOTTA_EMBED_SERVICE"
 REAP_EVERY_S = 15.0
 #: A finished turn's calls are summed onto it once the ledger has had this long.
 SETTLE_AFTER_S = 30.0
+#: And once more an hour after, for usage rows the gateway's ledger was still
+#: retrying (it retries until the store takes them).
+SETTLE_FINAL_S = 3600.0
 
 _prepared: set[str] = set()
 
@@ -177,9 +180,11 @@ def reap(store: Any, runtime: Runtime, *, now: datetime | None = None) -> dict[s
     calls onto them. Every instance runs it; running it twice changes nothing."""
     moment = now or datetime.now(UTC)
     counts = store.reap_embed_turns(
-        running_s=runtime.turn_timeout_s, queued_s=QUEUED_REAP_S, now=moment
+        running_s=runtime.stale_after_s, queued_s=QUEUED_REAP_S, now=moment
     )
-    settled = store.settle_embed_turns(after_s=SETTLE_AFTER_S, now=moment)
+    settled = store.settle_embed_turns(
+        after_s=SETTLE_AFTER_S, final_after_s=SETTLE_FINAL_S, now=moment
+    )
     if settled:
         counts["settled"] = settled
     return counts

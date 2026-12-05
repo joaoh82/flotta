@@ -6505,13 +6505,6 @@ class FleetStore:
             interrupted,
         )
 
-    def mark_embed_message_interrupted(self, box_id: str, message_id: str) -> None:
-        """An answer that was stopped as it was recorded (FLOTTA-289)."""
-        self._conn.execute(
-            "UPDATE embed_messages SET interrupted = 1 WHERE id = ? AND box_id = ?",
-            (message_id, box_id),
-        )
-
     def embed_messages(self, box_id: str, conversation_id: str) -> list[EmbedMessage]:
         """A conversation's messages, oldest first. Another agent's are none."""
         rows = self._conn.execute(
@@ -6524,8 +6517,11 @@ class FleetStore:
     def delete_embed_conversation(self, box_id: str, conversation_id: str) -> bool:
         if self.embed_conversation(box_id, conversation_id) is None:
             return False
-        with self._conn.transaction(guard="embed_conversations"):
-            for table in ("embed_messages", "embed_turns"):
+        # The embed's queue lock, which a turn holds while it writes what was
+        # said (`end_embed_turn`): a deleted conversation is never written to
+        # again by a turn that was running when it was deleted.
+        with self._embed_queue(box_id):
+            for table in ("embed_turns", "embed_messages"):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE box_id = ? AND conversation_id = ?",
                     (box_id, conversation_id),
@@ -6702,6 +6698,27 @@ class FleetStore:
             turn_id, conversation.box_id, conversation.id, "queued", at, None, None, None
         )
 
+    def embed_turn_in_flight(
+        self,
+        conversation: EmbedConversation,
+        *,
+        stale_after_s: float,
+        now: datetime | None = None,
+    ) -> str | None:
+        """The turn of `conversation` still queued or running, if one is and it
+        is not one `enqueue_embed_turn` would end as abandoned. A read, for
+        refusing a second message before anything is counted against it."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        stale = _instant(moment - timedelta(seconds=stale_after_s))
+        for row in self._conn.execute(
+            "SELECT id, enqueued_at, started_at FROM embed_turns "
+            "WHERE box_id = ? AND conversation_id = ? AND status IN ('queued', 'running')",
+            (conversation.box_id, conversation.id),
+        ).fetchall():
+            if (row["started_at"] or row["enqueued_at"]) >= stale:
+                return str(row["id"])
+        return None
+
     def try_start_embed_turn(
         self, turn_id: str, *, cap: int, now: datetime | None = None
     ) -> tuple[str, int]:
@@ -6794,6 +6811,91 @@ class FleetStore:
             ).fetchone()
         return after is not None and after["status"] == status
 
+    def add_embed_turn_message(
+        self,
+        conversation: EmbedConversation,
+        turn_id: str,
+        text: str,
+        *,
+        now: datetime | None = None,
+    ) -> EmbedMessage | None:
+        """The visitor's message of a turn still running. `None`, and nothing
+        written, if the turn is gone or over: its conversation was deleted, or
+        it was cancelled or reaped before it got this far."""
+        with self._embed_queue(conversation.box_id):
+            row = self._conn.execute(
+                "SELECT status FROM embed_turns WHERE id = ? AND box_id = ? "
+                "AND conversation_id = ?",
+                (turn_id, conversation.box_id, conversation.id),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                return None
+            return self.add_embed_message(conversation, "visitor", text, turn_id=turn_id, now=now)
+
+    def end_embed_turn(
+        self,
+        conversation: EmbedConversation,
+        turn_id: str,
+        status: str,
+        *,
+        text: str = "",
+        citations: Sequence[dict[str, Any]] = (),
+        error_code: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[str | None, bool]:
+        """End a turn and keep its answer, together: `(message id, ended)`.
+
+        One write per turn, under the embed's queue lock: the answer is stored
+        once however many paths try to end the turn (a hang-up as it was being
+        recorded tries twice), and **nothing is written when the turn is gone**,
+        because its conversation was deleted while it ran. `ended` is False when
+        the turn had already ended (cancelled or reaped); its answer is then
+        kept marked interrupted, as is any answer of a turn that did not end
+        `done`. An empty answer is stored only for a turn that ended `done`.
+        """
+        if status not in EMBED_TURN_ENDS:
+            raise ValueError(f"a turn ends as one of {', '.join(EMBED_TURN_ENDS)}")
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        at = _instant(moment)
+        with self._embed_queue(conversation.box_id):
+            row = self._conn.execute(
+                "SELECT status FROM embed_turns WHERE id = ? AND box_id = ? "
+                "AND conversation_id = ?",
+                (turn_id, conversation.box_id, conversation.id),
+            ).fetchone()
+            if row is None:
+                return None, False
+            ended = False
+            if row["status"] in EMBED_TURN_IN_FLIGHT:
+                # Again in the update, as the reaper does not take this lock.
+                self._conn.execute(
+                    "UPDATE embed_turns SET status = ?, error_code = ?, finished_at = ? "
+                    "WHERE id = ? AND status IN ('queued', 'running')",
+                    (status, error_code, at, turn_id),
+                )
+                after = self._conn.execute(
+                    "SELECT status FROM embed_turns WHERE id = ?", (turn_id,)
+                ).fetchone()
+                ended = after is not None and after["status"] == status
+            existing = self._conn.execute(
+                "SELECT id FROM embed_messages WHERE turn_id = ? AND role = 'assistant'",
+                (turn_id,),
+            ).fetchone()
+            if existing is not None:
+                return str(existing["id"]), ended
+            if not text.strip() and status != "done":
+                return None, ended
+            saved = self.add_embed_message(
+                conversation,
+                "assistant",
+                text,
+                citations=citations,
+                turn_id=turn_id,
+                interrupted=status != "done" or not ended,
+                now=moment,
+            )
+            return saved.id, ended
+
     def cancel_embed_turn(
         self,
         box_id: str,
@@ -6875,28 +6977,52 @@ class FleetStore:
                 }
         return out
 
-    def settle_embed_turns(self, *, after_s: float, now: datetime | None = None) -> int:
+    def settle_embed_turns(
+        self,
+        *,
+        after_s: float,
+        final_after_s: float | None = None,
+        now: datetime | None = None,
+    ) -> int:
         """Write their calls' totals on turns that ended more than `after_s`
-        ago, by when every row the gateway owed them is written."""
+        ago, by when the rows the gateway owed them are normally written; and,
+        with `final_after_s`, once more that long after they ended, for a row
+        the gateway's ledger was still retrying. `settled` counts the passes
+        (0, 1, 2). The conversation view reads the ledger itself, so these are
+        a summary, never the only record."""
         moment = (now or datetime.now(UTC)).astimezone(UTC)
         cutoff = _instant(moment - timedelta(seconds=after_s))
-        rows = self._conn.execute(
-            "SELECT id FROM embed_turns WHERE settled = 0 AND finished_at IS NOT NULL "
-            "AND finished_at < ? ORDER BY finished_at LIMIT 500",
-            (cutoff,),
-        ).fetchall()
-        ids = [r["id"] for r in rows]
-        if not ids:
+        rows = list(
+            self._conn.execute(
+                "SELECT id, settled FROM embed_turns WHERE settled = 0 "
+                "AND finished_at IS NOT NULL AND finished_at < ? ORDER BY finished_at LIMIT 500",
+                (cutoff,),
+            ).fetchall()
+        )
+        if final_after_s is not None:
+            final = _instant(moment - timedelta(seconds=final_after_s))
+            rows += self._conn.execute(
+                "SELECT id, settled FROM embed_turns WHERE settled = 1 "
+                "AND finished_at IS NOT NULL AND finished_at < ? ORDER BY finished_at LIMIT 500",
+                (final,),
+            ).fetchall()
+        if not rows:
             return 0
-        used = self.embed_turn_usage(ids)
-        for turn_id in ids:
-            found = used.get(turn_id, {"tokens_in": 0, "tokens_out": 0, "cost_eur_nano": 0})
+        used = self.embed_turn_usage([r["id"] for r in rows])
+        for row in rows:
+            found = used.get(row["id"], {"tokens_in": 0, "tokens_out": 0, "cost_eur_nano": 0})
             self._conn.execute(
                 "UPDATE embed_turns SET tokens_in = ?, tokens_out = ?, cost_eur_nano = ?, "
-                "settled = 1 WHERE id = ?",
-                (found["tokens_in"], found["tokens_out"], found["cost_eur_nano"], turn_id),
+                "settled = ? WHERE id = ?",
+                (
+                    found["tokens_in"],
+                    found["tokens_out"],
+                    found["cost_eur_nano"],
+                    int(row["settled"]) + 1,
+                    row["id"],
+                ),
             )
-        return len(ids)
+        return len(rows)
 
     # -- an embed's skills -----------------------------------------------------------
 
