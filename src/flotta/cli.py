@@ -2414,7 +2414,14 @@ def _fake_architect(host: str) -> Any:
     """
     from flotta.architect import KEY_ENV
     from flotta.db import DATABASE_URL_ENV
-    from flotta.gateway.fake import FAKE_MODEL, FAKE_PRICE, FAKE_UPSTREAM_URL, FakeUpstream
+    from flotta.gateway.fake import (
+        FAKE_EMBED_MODEL,
+        FAKE_EMBED_PRICE,
+        FAKE_MODEL,
+        FAKE_PRICE,
+        FAKE_UPSTREAM_URL,
+        FakeUpstream,
+    )
 
     def refuse(message: str) -> typer.Exit:
         typer.secho(message, fg=typer.colors.RED, err=True)
@@ -2430,10 +2437,12 @@ def _fake_architect(host: str) -> Any:
     os.environ[KEY_ENV] = "fake"
     os.environ["FLOTTA_MODEL_BASE_URL"] = FAKE_UPSTREAM_URL
     os.environ["FLOTTA_ARCHITECT_MODEL"] = FAKE_MODEL
+    # The knowledge base embeds with the stand-in too (FLOTTA-290).
+    os.environ["FLOTTA_KNOWLEDGE_MODEL"] = FAKE_EMBED_MODEL
     # A made-up price needs a rate to become euros; one is as good as another here.
     os.environ.setdefault("FLOTTA_EUR_PER_USD", "1")
     with FleetStore(store_target(None)) as fleet:
-        fleet.refresh_prices([FAKE_PRICE])
+        fleet.refresh_prices([FAKE_PRICE, FAKE_EMBED_PRICE])
     return FakeUpstream(chunk_delay_s=0.05)
 
 

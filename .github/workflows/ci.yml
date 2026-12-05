@@ -54,11 +54,14 @@ jobs:
     # Three of those tests skipped on every PR — and a skip reports as a pass,
     # which is the same failure #36 found in `test_app.py`.
     #
-    # `postgres:16-alpine` matches what `just test-postgres` starts locally, so
-    # the two places these run cannot disagree about the server.
+    # `pgvector/pgvector:pg16` matches what `just test-postgres` starts
+    # locally, so the two places these run cannot disagree about the server.
+    # It is Postgres 16 with the pgvector extension, which the knowledge base
+    # uses where it is offered (FLOTTA-290); `just test-postgres
+    # postgres:16-alpine` runs the suite on a server without it.
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_PASSWORD: postgres
         options: >-

@@ -1376,6 +1376,7 @@ def create_app(
         runs: asyncio.Task | None = None
         pulls_task: asyncio.Task | None = None
         asks_task: asyncio.Task | None = None
+        knowledge_task: asyncio.Task | None = None
         if warm_release_cache is not None:
             # On its own thread: startup does not wait for it, and a lookup
             # that fails costs the first panel a wait, which is what it cost
@@ -1419,6 +1420,13 @@ def create_app(
             from flotta.topics import run_topics_loop
 
             asks_task = asyncio.create_task(run_topics_loop(store_factory, run=_topics_run))
+            # Agents' knowledge sources, crawled and embedded one at a time
+            # (FLOTTA-290). Its own task: a slow site never holds up a sweep.
+            from flotta.knowledge.ingest import run_knowledge_loop
+
+            knowledge_task = asyncio.create_task(
+                run_knowledge_loop(store_factory, run=_knowledge_run)
+            )
             if carry_run is not None:
                 from flotta.runner import run_run_loop
 
@@ -1465,6 +1473,12 @@ def create_app(
                     await asks_task
             if "client" in topics_state:
                 await topics_state["client"].aclose()
+            if knowledge_task is not None:
+                knowledge_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await knowledge_task
+            if "embedder" in knowledge_state:
+                await knowledge_state.pop("embedder").aclose()
 
     app = FastAPI(title="Flotta control plane", lifespan=lifespan)
     app.state.loop_state = state
@@ -5385,6 +5399,391 @@ def create_app(
             return {"deleted": conversation_id}
         finally:
             store.close()
+
+    # -- the knowledge base (FLOTTA-290, `flotta.knowledge`) -------------------------
+    #
+    # What an agent answers its website's visitors from: sites crawled and
+    # files uploaded, kept as text and passages, searched with citations. The
+    # agency's to manage, as an embed is (`_embed_box`): a client's people and
+    # an agent's own token are refused. Nothing here is reachable from the
+    # embed service, and no visitor ever writes to it.
+
+    knowledge_state: dict[str, Any] = {}
+
+    def _knowledge_embedder() -> Any:
+        """This process's embedder: the fleet's model key and endpoint, the
+        Architect's, through the same transport (a stand-in locally)."""
+        if "embedder" not in knowledge_state:
+            from flotta import architect
+            from flotta.knowledge.embedder import ProviderEmbedder
+
+            knowledge_state["embedder"] = ProviderEmbedder(
+                store_factory,
+                base_url=(os.environ.get("FLOTTA_MODEL_BASE_URL") or "").strip(),
+                api_key=(os.environ.get(architect.KEY_ENV) or "").strip(),
+                transport=architect_transport,
+            )
+        return knowledge_state["embedder"]
+
+    async def _knowledge_run(source: Any) -> str:
+        """One claimed source, read: what the loop calls, and what a test calls."""
+        from flotta.knowledge.config import allow_local
+        from flotta.knowledge.crawl import Fetcher
+        from flotta.knowledge.ingest import run_source
+
+        fetcher = Fetcher(allow_local=allow_local())
+        try:
+            return await run_source(
+                store_factory, source, embedder=_knowledge_embedder(), fetcher=fetcher
+            )
+        finally:
+            await fetcher.aclose()
+
+    app.state.read_knowledge_source = _knowledge_run
+
+    def _knowledge_ready() -> None:
+        from flotta import knowledge
+
+        if not knowledge.available():
+            raise HTTPException(status_code=501, detail=knowledge.UNAVAILABLE)
+
+    def _knowledge_box(store: Any, token: Token | None, box_id: str) -> Any:
+        box = _scoped_box(store, token, box_id)
+        if token is not None and (token.client is not None or subject_box(token.subject)):
+            raise HTTPException(
+                status_code=403, detail="an agent's knowledge is managed by the agency"
+            )
+        return box
+
+    def _kb_source_view(source: Any) -> dict[str, Any]:
+        return {
+            "id": source.id,
+            "kind": source.kind,
+            "name": source.name,
+            "url": source.url,
+            "status": source.status,
+            "error": source.error,
+            "options": source.options if source.kind == "url" else {},
+            "pages": source.pages,
+            "chunks": source.chunks,
+            "bytes": source.bytes,
+            "last_indexed_at": source.last_indexed_at,
+            "created_at": source.created_at,
+        }
+
+    def _kb_caps(store: Any, box: Any) -> dict[str, int]:
+        from flotta.knowledge.ingest import org_caps
+
+        return org_caps(store, box.org)
+
+    @app.get("/api/boxes/{box_id}/knowledge")
+    def box_knowledge(box_id: str, token: Token | None = needs_read) -> Any:
+        """An agent's knowledge: its sources, what they hold, and its plan's caps.
+
+        `used` counts sources, indexed pages, passages (`chunks`), those
+        embedded, and the bytes of uploaded files. `caps` is what the plan
+        allows: `kb_sources` and `kb_chunks` an agent, `crawl_pages` a site,
+        `kb_file_mb` a file.
+        """
+        _knowledge_ready()
+        store = store_factory()
+        try:
+            box = _knowledge_box(store, token, box_id)
+            return {
+                "box_id": box.id,
+                "sources": [_kb_source_view(s) for s in store.kb_sources(box.id)],
+                "used": store.kb_usage(box.id),
+                "caps": _kb_caps(store, box),
+            }
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/knowledge/urls", status_code=202)
+    def add_box_knowledge_url(
+        box_id: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """Crawl a site into the agent's knowledge: `{url, max_pages?, include?,
+        exclude?}`. `202`: it is `queued`, and the loop reads it.
+
+        `https` on a public address only. `include` and `exclude` are path
+        patterns (`/docs/*`). `max_pages` is capped by the plan's `crawl_pages`.
+        The same site twice is a 409; reindex it instead. Past the plan's
+        `kb_sources`, a 402.
+        """
+        from flotta.knowledge.config import (
+            InvalidKnowledge,
+            allow_local,
+            checked_options,
+            checked_start_url,
+        )
+        from flotta.store import KbSourceExists
+
+        _knowledge_ready()
+        store = store_factory()
+        try:
+            box = _knowledge_box(store, token, box_id)
+            try:
+                url = checked_start_url(body.get("url"), local=allow_local())
+                options = checked_options(body)
+            except InvalidKnowledge as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                source = store.add_kb_url_source(
+                    box.id,
+                    url=url,
+                    options=options,
+                    max_sources=_kb_caps(store, box)["kb_sources"],
+                )
+            except KbSourceExists as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store.add_event(
+                "box",
+                box.id,
+                "knowledge_source_added",
+                {"source": source.id, "kind": "url", "by": token.subject if token else "operator"},
+            )
+            return {"source": _kb_source_view(source)}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/knowledge/files", status_code=202)
+    async def add_box_knowledge_file(
+        box_id: str, request: Request, token: Token | None = needs_write
+    ) -> Any:
+        """Upload one file into the agent's knowledge, as multipart field `file`.
+
+        PDF, DOCX, Markdown or text, told apart by its bytes, never its name.
+        At most the plan's `kb_file_mb`; a PDF at most 300 pages, with text
+        (scanned pages are not read). Its text is kept and the file is not.
+        `202`: its passages are kept now and embedded by the loop. A file that
+        would pass the plan's `kb_chunks` is refused whole, with a 402.
+        """
+        from flotta.knowledge.config import InvalidKnowledge, checked_file_name
+        from flotta.knowledge.ingest import read_upload
+
+        _knowledge_ready()
+
+        def scope() -> tuple[Any, dict[str, int]]:
+            store = store_factory()
+            try:
+                box = _knowledge_box(store, token, box_id)
+                return box, _kb_caps(store, box)
+            finally:
+                store.close()
+
+        box, limits = await asyncio.to_thread(scope)
+        cap = limits["kb_file_mb"] * 1024 * 1024
+        declared = request.headers.get("content-length", "")
+        if not declared.isdigit():
+            # The parser spools a file part to disk whatever its size, so a
+            # body with no length (chunked) would be read whole before the
+            # cap below could refuse it.
+            raise HTTPException(status_code=411, detail="an upload says its Content-Length")
+        if int(declared) > cap + 64 * 1024:
+            raise HTTPException(
+                status_code=413, detail=f"a file is at most {limits['kb_file_mb']} MB"
+            )
+        try:
+            form = await request.form(max_files=1, max_fields=4)
+        except Exception as exc:  # noqa: BLE001 - Starlette's parser says no in several ways
+            raise HTTPException(
+                status_code=422, detail="expected multipart/form-data with one file, `file`"
+            ) from exc
+        try:
+            upload = form.get("file")
+            if upload is None or isinstance(upload, str):
+                raise HTTPException(
+                    status_code=422, detail="expected multipart/form-data with one file, `file`"
+                )
+            data = await upload.read(cap + 1)
+            name = checked_file_name(upload.filename)
+        finally:
+            await form.close()
+        if len(data) > cap:
+            raise HTTPException(
+                status_code=413, detail=f"a file is at most {limits['kb_file_mb']} MB"
+            )
+        try:
+            kind, docs = await asyncio.to_thread(
+                read_upload, data, name, max_mb=limits["kb_file_mb"]
+            )
+        except InvalidKnowledge as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        def keep() -> Any:
+            store = store_factory()
+            try:
+                source = store.add_kb_file_source(
+                    box.id,
+                    name=name,
+                    size=len(data),
+                    docs=docs,
+                    max_sources=limits["kb_sources"],
+                    max_chunks=limits["kb_chunks"],
+                )
+                store.add_event(
+                    "box",
+                    box.id,
+                    "knowledge_source_added",
+                    {
+                        "source": source.id,
+                        "kind": "file",
+                        "type": kind,
+                        "by": token.subject if token else "operator",
+                    },
+                )
+                return source
+            finally:
+                store.close()
+
+        source = await asyncio.to_thread(keep)
+        return {"source": _kb_source_view(source), "type": kind}
+
+    @app.get("/api/boxes/{box_id}/knowledge/{source_id}")
+    def box_knowledge_source(box_id: str, source_id: str, token: Token | None = needs_read) -> Any:
+        """One source and its pages: each with its status (`indexed`,
+        `skipped` for a page that asks not to be indexed, `error`), why, and
+        `thin` for a page with little text (most often one drawn by JavaScript,
+        which the crawler does not run)."""
+        _knowledge_ready()
+        store = store_factory()
+        try:
+            box = _knowledge_box(store, token, box_id)
+            source = store.kb_source(box.id, source_id)
+            if source is None:
+                raise HTTPException(status_code=404, detail=f"no knowledge source {source_id!r}")
+            return {
+                "source": _kb_source_view(source),
+                "pages": [
+                    {
+                        "id": d.id,
+                        "url": d.url,
+                        "title": d.title,
+                        "page": d.page,
+                        "status": d.status,
+                        "note": d.note,
+                        "thin": d.thin,
+                        "chars": d.chars,
+                        "fetched_at": d.fetched_at,
+                    }
+                    for d in store.kb_docs(source.id)
+                ],
+            }
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/knowledge/{source_id}/reindex", status_code=202)
+    def reindex_box_knowledge_source(
+        box_id: str, source_id: str, token: Token | None = needs_write
+    ) -> Any:
+        """Read a source again. A site is crawled again: unchanged pages keep
+        their passages and are not embedded again, and pages that are gone are
+        removed. A file is cut into passages again from its kept text. 409
+        while the loop is reading it."""
+        from flotta.knowledge.ingest import recut
+        from flotta.store import KbPassage
+
+        _knowledge_ready()
+        store = store_factory()
+        try:
+            box = _knowledge_box(store, token, box_id)
+            source = store.kb_source(box.id, source_id)
+            if source is None:
+                raise HTTPException(status_code=404, detail=f"no knowledge source {source_id!r}")
+            if source.status == "crawling":
+                raise HTTPException(status_code=409, detail="this source is being read now")
+            if source.kind == "file":
+                cut: dict[str, list[KbPassage]] = {
+                    doc_id: recut(text, title)
+                    for doc_id, title, _page, text in store.kb_doc_texts(source.id)
+                }
+                # Checked again where the passages are replaced: the loop may
+                # have claimed it since the read above.
+                if not store.replace_kb_chunks(
+                    box.id, source.id, cut, max_chunks=_kb_caps(store, box)["kb_chunks"]
+                ):
+                    raise HTTPException(status_code=409, detail="this source is being read now")
+            again = store.requeue_kb_source(
+                box.id, source.id, job="crawl" if source.kind == "url" else "embed"
+            )
+            if again is None or again.status == "crawling":
+                raise HTTPException(status_code=409, detail="this source is being read now")
+            store.add_event(
+                "box",
+                box.id,
+                "knowledge_source_reindexed",
+                {"source": source.id, "by": token.subject if token else "operator"},
+            )
+            return {"source": _kb_source_view(again)}
+        finally:
+            store.close()
+
+    @app.delete("/api/boxes/{box_id}/knowledge/{source_id}")
+    def delete_box_knowledge_source(
+        box_id: str, source_id: str, token: Token | None = needs_write
+    ) -> Any:
+        """Remove a source, its pages and its passages, for good."""
+        _knowledge_ready()
+        store = store_factory()
+        try:
+            box = _knowledge_box(store, token, box_id)
+            if not store.delete_kb_source(box.id, source_id):
+                raise HTTPException(status_code=404, detail=f"no knowledge source {source_id!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "knowledge_source_removed",
+                {"source": source_id, "by": token.subject if token else "operator"},
+            )
+            return {"deleted": source_id}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/knowledge/search")
+    async def search_box_knowledge(
+        box_id: str, body: dict[str, Any], token: Token | None = needs_read
+    ) -> Any:
+        """Ask the agent's knowledge a question, as a visitor's would be:
+        `{query, k?}`. Answers the same items the embed service's model gets,
+        `{n, source_id, title, url, file_name, page, snippet, score}`, and
+        `words_only` when the question could not be embedded (no key, or the
+        month's allowance used), so only its words were searched."""
+        from flotta.knowledge.search import DEFAULT_K, MAX_K, QUERY_CHARS, search_store
+
+        _knowledge_ready()
+
+        def scope() -> Any:
+            store = store_factory()
+            try:
+                return _knowledge_box(store, token, box_id)
+            finally:
+                store.close()
+
+        # Who may ask comes before what was asked: a refused caller learns
+        # nothing from how its body would have been read.
+        box = await asyncio.to_thread(scope)
+        query = body.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise HTTPException(status_code=422, detail="query is the question to search for")
+        k = body.get("k", DEFAULT_K)
+        if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= MAX_K:
+            raise HTTPException(status_code=422, detail=f"k is a whole number from 1 to {MAX_K}")
+        query = query.strip()[:QUERY_CHARS]
+        embedded = await _knowledge_embedder().embed(box.org, [query])
+        vector = embedded[0] if isinstance(embedded, list) and embedded else None
+
+        def run() -> list[dict[str, Any]]:
+            store = store_factory()
+            try:
+                return search_store(store, box.id, query, vector, k=k)
+            finally:
+                store.close()
+
+        return {
+            "query": query,
+            "results": await asyncio.to_thread(run),
+            "words_only": vector is None,
+        }
 
     @app.put("/api/boxes/{box_id}/instructions")
     def set_instructions(

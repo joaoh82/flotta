@@ -48,8 +48,18 @@ door = [
     "uvicorn>=0.34",
     "websockets>=13",
 ]
+# The knowledge base's readers (FLOTTA-290): PDF and DOCX text, and the
+# multipart upload a file arrives in. Imported only when a file is read; the
+# control plane runs without them and its knowledge routes answer 501. HTML is
+# read with the standard library. Licences: BSD-3 (pypdf), MIT (python-docx),
+# Apache-2.0 (python-multipart).
+knowledge = [
+    "pypdf>=5.0",
+    "python-docx>=1.1",
+    "python-multipart>=0.0.18",
+]
 # Everything, for a deployment that runs the control plane against Postgres.
-server = ["flotta[postgres,control]"]
+server = ["flotta[postgres,control,knowledge]"]
 
 [project.scripts]
 flotta = "flotta.cli:app"
@@ -110,6 +120,12 @@ dev = [
     # The `postgres` extra stays for *runtime*: someone pointing
     # $FLOTTA_DATABASE_URL at a real server still opts in.
     "psycopg[binary]>=3.1",
+    # The knowledge base's readers, for the same reason as everything above:
+    # its tests read real PDF, DOCX and multipart uploads, and an extra-only
+    # dependency would turn them into skips that report as passes.
+    "pypdf>=5.0",
+    "python-docx>=1.1",
+    "python-multipart>=0.0.18",
 ]
 
 [build-system]

@@ -101,6 +101,7 @@ SPEND_CEILING_EUR_DEFAULT = "500"
 ARCHITECT_MONTHLY_EUR_DEFAULT = "10"
 #: What grouping one org's clients' asks into topics may cost in a month (FLOTTA-283).
 TOPICS_MONTHLY_EUR_DEFAULT = "2"
+KNOWLEDGE_MONTHLY_EUR_DEFAULT = "2"
 
 #: Every setting the fleet exposes. Adding one here is what makes it settable —
 #: there is deliberately no way to write a key that is not in this list.
@@ -269,6 +270,19 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         kind="money",
         default=TOPICS_MONTHLY_EUR_DEFAULT,
+    ),
+    Setting(
+        key="FLOTTA_KNOWLEDGE_MONTHLY_EUR",
+        label="Knowledge base: monthly allowance",
+        help=(
+            "Euros of embedding calls each agency's knowledge bases may use in a "
+            "calendar month, on the fleet's own model key: reading what it "
+            "uploads and the sites it adds, and every search. Past it, new "
+            "knowledge waits for next month and search uses words alone. It is "
+            "not billed to the agency."
+        ),
+        kind="money",
+        default=KNOWLEDGE_MONTHLY_EUR_DEFAULT,
     ),
     Setting(
         key="FLOTTA_CLOSED_RETENTION_DAYS",
@@ -550,6 +564,16 @@ def architect_monthly_eur_nano(store: Any, env: Mapping[str, str] | None = None)
         layered(store, env).get("FLOTTA_ARCHITECT_MONTHLY_EUR"),
         "FLOTTA_ARCHITECT_MONTHLY_EUR",
         ARCHITECT_MONTHLY_EUR_DEFAULT,
+    )
+
+
+def knowledge_monthly_eur_nano(store: Any, env: Mapping[str, str] | None = None) -> int:
+    """What each org's knowledge bases may cost in embeddings in a calendar
+    month, in euro nanos (FLOTTA-290). Never zero and never missing."""
+    return _positive_eur_nano(
+        layered(store, env).get("FLOTTA_KNOWLEDGE_MONTHLY_EUR"),
+        "FLOTTA_KNOWLEDGE_MONTHLY_EUR",
+        KNOWLEDGE_MONTHLY_EUR_DEFAULT,
     )
 
 

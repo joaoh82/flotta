@@ -179,6 +179,18 @@ BOX_ROUTES = [
         SCOPE_FLEET_WRITE,
         None,
     ),
+    ("GET", "/api/boxes/{b}/knowledge", SCOPE_FLEET_READ, None),
+    ("POST", "/api/boxes/{b}/knowledge/urls", SCOPE_FLEET_WRITE, {"url": "https://a.example"}),
+    ("POST", "/api/boxes/{b}/knowledge/files", SCOPE_FLEET_WRITE, None),
+    ("GET", "/api/boxes/{b}/knowledge/ks-000000000000000000000000", SCOPE_FLEET_READ, None),
+    (
+        "POST",
+        "/api/boxes/{b}/knowledge/ks-000000000000000000000000/reindex",
+        SCOPE_FLEET_WRITE,
+        None,
+    ),
+    ("DELETE", "/api/boxes/{b}/knowledge/ks-000000000000000000000000", SCOPE_FLEET_WRITE, None),
+    ("POST", "/api/boxes/{b}/knowledge/search", SCOPE_FLEET_READ, {"query": "hours"}),
     ("POST", "/api/boxes/{b}/tools", SCOPE_FLEET_WRITE, {"name": "Mine", "prompt": "Do it."}),
     (
         "PUT",
@@ -301,7 +313,8 @@ def test_every_box_route_is_here(api):
             .replace("/t-000000000000", "/{run_id}")
             .replace("/a-000000000000", "/{approval_id}")
             .replace("/tl-000000000000", "/{tool_id}")
-            .replace("/ec-000000000000000000000000", "/{conversation_id}"),
+            .replace("/ec-000000000000000000000000", "/{conversation_id}")
+            .replace("/ks-000000000000000000000000", "/{source_id}"),
         )
         for method, path, _, _ in BOX_ROUTES
     }
