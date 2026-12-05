@@ -469,9 +469,13 @@ def gateway_token(
     ttl_s: int = MODEL_TOKEN_TTL_S,
     key: str | None = None,
     env: Mapping[str, str] | None = None,
+    turn: str | None = None,
 ) -> str:
     """A `model:call` token that names this agent: what the gateway meters a
     call against. Raises `AuthError`.
+
+    `turn` is the embed claim (FLOTTA-289): the embed service names the
+    visitor turn the call is part of, and the gateway puts it on that turn.
 
     The one a box is given lives as long as the box. The control plane mints a
     short one for a call it makes on an agent's behalf (FLOTTA-282), which the
@@ -485,6 +489,7 @@ def gateway_token(
         ttl_s=ttl_s,
         key=key,
         env=dict(env) if env is not None else None,
+        turn=turn,
         **_tenant_claims(org, client),
     )
 
@@ -2237,6 +2242,54 @@ def set_instructions(
         "instructions": meta.instructions,
         "changed_at": store.instructions_changed_at(box.id),
     }
+
+
+def read_agent_skills(
+    box_id: str,
+    *,
+    store: FleetStore,
+    backend: Backend | None = None,
+) -> list[dict[str, Any]]:
+    """The agent's own skills, as `flotta.box.skill_list` reads them off its
+    volume, for its embed to keep the text-only ones (FLOTTA-289).
+
+    Wakes the machine as `set_instructions` does, since an agent is asleep
+    most of the time, and refuses a held one the same way. Reads and writes
+    nothing on the machine: the script travels with the command, base64, and
+    prints JSON. Deciding which skills an embed may keep is not done here
+    (`flotta.embed.skills.classify`).
+    """
+    hermes_only(store, box_id, "an embed's skills from the agent")
+    import base64
+    import json
+    from pathlib import Path
+
+    from flotta.box import skill_list
+
+    box = store.get_box(box_id) or store.get_box_by_name(box_id)
+    if box is None:
+        raise ProvisionError(f"no box {box_id!r}")
+    _refuse_held(store, box)
+    if is_terminal("box", box.status):
+        raise ProvisionError(f"box {box.name} is {box.status}, so there is no volume to read")
+    if not box.endpoint:
+        raise ProvisionError(f"box {box.name} has no endpoint, so there is no machine to read")
+    impl = _resolve_backend(box, backend)
+    script = base64.b64encode(Path(skill_list.__file__).read_bytes()).decode("ascii")
+    try:
+        result = impl.exec(box.endpoint, f"printf %s {script} | base64 -d | {BOX_PYTHON} -")
+    except (NotSupported, BackendError) as exc:
+        raise ProvisionError(f"{box.name}'s skills cannot be read here: {exc}") from exc
+    if result.exit_code != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:500] or "no output"
+        raise ProvisionError(f"could not read {box.name}'s skills: {detail}")
+    try:
+        listed = json.loads(result.stdout)["skills"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ProvisionError(f"{box.name}'s skills came back unreadable") from exc
+    if not isinstance(listed, list):
+        raise ProvisionError(f"{box.name}'s skills came back unreadable")
+    return [item for item in listed if isinstance(item, dict)]
 
 
 #: The box's Python: Hermes's, which has `yaml`, as `box_entrypoint.sh` uses.

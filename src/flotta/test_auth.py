@@ -644,3 +644,47 @@ def test_the_keyless_operator_drives_and_a_box_only_watches():
         key=KEY,
     )
     assert screen_grant(box, has_screen=True, client_control=True) == "watch"
+
+
+# -- the embed claim (FLOTTA-289) ------------------------------------------------------
+
+
+def test_a_model_call_token_may_name_an_embed_turn():
+    from flotta.auth import SCOPE_MODEL_CALL, box_subject
+
+    turn = "et-" + "a" * 24
+    token = mint(subject=box_subject("b-one"), scopes={SCOPE_MODEL_CALL}, key=KEY, turn=turn)
+    assert verify(token, key=KEY).turn == turn
+    plain = mint(subject=box_subject("b-one"), scopes={SCOPE_MODEL_CALL}, key=KEY)
+    assert verify(plain, key=KEY).turn is None
+
+
+@pytest.mark.parametrize(
+    ("subject", "scopes", "turn"),
+    [
+        ("box:b-one", {"fleet:read"}, "et-" + "a" * 24),
+        ("someone", {"model:call"}, "et-" + "a" * 24),
+        ("box:b-one", {"model:call", "box:chat"}, "et-" + "a" * 24),
+        ("box:b-one", {"model:call"}, "r-123"),
+    ],
+)
+def test_only_an_agents_model_call_token_names_a_turn(subject, scopes, turn):
+    with pytest.raises(AuthError):
+        mint(subject=subject, scopes=scopes, key=KEY, turn=turn)
+
+
+def test_a_malformed_turn_claim_is_refused_not_ignored():
+    from flotta.auth import _encode, _sign
+
+    claims = {
+        "v": 1,
+        "sub": "box:b-one",
+        "scopes": ["model:call"],
+        "iat": 1,
+        "exp": 2**40,
+        "turn": "not-a-turn",
+    }
+    payload = _encode(claims)
+    forged = f"flotta_{payload}.{_sign(payload, KEY)}"
+    with pytest.raises(AuthError):
+        verify(forged, key=KEY)

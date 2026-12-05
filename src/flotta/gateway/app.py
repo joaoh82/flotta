@@ -168,6 +168,8 @@ _TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
 _NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
+#: The embed turn a call is part of (FLOTTA-289), from the embed service.
+EMBED_TURN_HEADER = "x-flotta-embed-turn"
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 #: Characters to a token, for a call nothing reported the tokens of.
@@ -759,6 +761,7 @@ def create_gateway(
         reason = admits(token, box_id=box.id, org=box.org, client=box.client)
         if reason is not None:
             raise _Refused(403, reason)
+        request.state.token = token
         return box
 
     async def mcp_caller(request: Request) -> Box:
@@ -962,6 +965,12 @@ def create_gateway(
             return _error(503, "the gateway has no upstream configured")
 
         run_id = request.headers.get("x-flotta-run", "").strip()
+        # A visitor's turn on an embed (FLOTTA-289): honoured only when the
+        # token was minted for that very turn, which only the embed service
+        # does. A box's own token names no turn, so it cannot claim one.
+        named_turn = request.headers.get(EMBED_TURN_HEADER, "").strip()
+        minted_for = getattr(getattr(request.state, "token", None), "turn", None)
+        embed_turn = minted_for if minted_for and named_turn == minted_for else None
         call = {
             "box_id": box.id,
             "model": model,
@@ -969,7 +978,8 @@ def create_gateway(
             "upstream": provider,
             "key_scope": key.scope,
             "idempotency_key": uuid.uuid4().hex,
-            "run_id": run_id if _RUN_ID.match(run_id) else None,
+            "run_id": run_id if _RUN_ID.match(run_id) and embed_turn is None else None,
+            "embed_turn_id": embed_turn,
         }
 
         def write(status: int, *, usage: Any = None, chars: int | None = None) -> None:

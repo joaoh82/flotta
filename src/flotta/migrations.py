@@ -1786,6 +1786,61 @@ MIGRATIONS: tuple[Migration, ...] = (
         _knowledge(postgres=False),
         postgres=_knowledge(postgres=True),
     ),
+    Migration(
+        54,
+        "embed turns: the queue, each turn's model calls, and an embed's skills",
+        # FLOTTA-289 (`flotta.embed.runtime`). `embed_turns` is one visitor turn
+        # from the moment it is queued: every instance of the embed service
+        # reads the same queue, so a turn waits and starts in the store, never
+        # in one process's memory. At most one turn of a conversation is queued
+        # or running (`embed_turns_in_flight`). `usage.embed_turn_id` is the
+        # turn a model call was part of, set by the gateway from the token the
+        # embed service minted for it, so a visitor's call is never guessed
+        # into an agent's live run. `tokens_*` and `cost_eur_nano` on a turn
+        # are its calls summed, once their rows have settled. `interrupted` is
+        # an answer the visitor stopped, or lost, part-way. `embed_skills` is
+        # the instruction-only skills a visitor's turn is given: text imported
+        # from the agent or written by the agency, never code.
+        (
+            """
+            CREATE TABLE embed_turns (
+                id               TEXT PRIMARY KEY,
+                box_id           TEXT NOT NULL,
+                conversation_id  TEXT NOT NULL,
+                status           TEXT NOT NULL,
+                enqueued_at      TEXT NOT NULL,
+                started_at       TEXT,
+                finished_at      TEXT,
+                error_code       TEXT,
+                tokens_in        BIGINT,
+                tokens_out       BIGINT,
+                cost_eur_nano    BIGINT,
+                settled          INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            "CREATE INDEX embed_turns_queue ON embed_turns (box_id, status, enqueued_at)",
+            "CREATE INDEX embed_turns_conversation ON embed_turns (conversation_id)",
+            "CREATE UNIQUE INDEX embed_turns_in_flight ON embed_turns (conversation_id) "
+            "WHERE status IN ('queued', 'running')",
+            "CREATE INDEX embed_turns_unsettled ON embed_turns (settled, finished_at)",
+            "ALTER TABLE usage ADD COLUMN embed_turn_id TEXT",
+            "CREATE INDEX idx_usage_embed_turn ON usage (embed_turn_id) "
+            "WHERE embed_turn_id IS NOT NULL",
+            "ALTER TABLE embed_messages ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0",
+            """
+            CREATE TABLE embed_skills (
+                box_id        TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                description   TEXT NOT NULL DEFAULT '',
+                instructions  TEXT NOT NULL,
+                source        TEXT NOT NULL,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                PRIMARY KEY (box_id, name)
+            )
+            """,
+        ),
+    ),
 )
 
 

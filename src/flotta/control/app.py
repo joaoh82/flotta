@@ -5363,6 +5363,26 @@ def create_app(
             conversation = store.embed_conversation(box.id, conversation_id)
             if conversation is None:
                 raise HTTPException(status_code=404, detail=f"no conversation {conversation_id!r}")
+            turns = store.embed_turns_of(box.id, conversation.id)
+            # From the ledger as it stands, so a turn that just ended shows its
+            # cost before it is settled onto the turn (FLOTTA-289).
+            used = store.embed_turn_usage([t.id for t in turns])
+            turn_views = [
+                {
+                    "id": t.id,
+                    "status": t.status,
+                    "error_code": t.error_code,
+                    "enqueued_at": t.enqueued_at,
+                    "started_at": t.started_at,
+                    "finished_at": t.finished_at,
+                    "calls": used.get(t.id, {}).get("calls", 0),
+                    "tokens_in": used.get(t.id, {}).get("tokens_in", 0),
+                    "tokens_out": used.get(t.id, {}).get("tokens_out", 0),
+                    "cost_eur_nano": used.get(t.id, {}).get("cost_eur_nano", 0),
+                }
+                for t in turns
+            ]
+            costs = [v["cost_eur_nano"] for v in turn_views]
             return {
                 "conversation": _embed_conversation_view(conversation),
                 "messages": [
@@ -5373,10 +5393,158 @@ def create_app(
                         "citations": m.citations,
                         "created_at": m.created_at,
                         "turn_id": m.turn_id,
+                        "interrupted": m.interrupted,
                     }
                     for m in store.embed_messages(box.id, conversation.id)
                 ],
+                "turns": turn_views,
+                # `None` when a call had no price, so a sum is never short.
+                "cost_eur_nano": None if None in costs else sum(costs),
             }
+        finally:
+            store.close()
+
+    # An embed's skills (FLOTTA-289, `flotta.embed.skills`): the text a
+    # visitor's turn is given, kept in the store so the embed service never
+    # wakes a machine. Imported from the agent, or written by the agency.
+
+    @app.get("/api/boxes/{box_id}/embed/skills")
+    def list_box_embed_skills(box_id: str, token: Token | None = needs_read) -> Any:
+        """The instruction-only skills an agent's embed answers with."""
+        from flotta.embed.skills import MAX_SKILLS, skill_json
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            return {
+                "skills": [skill_json(k) for k in store.embed_skills(box.id)],
+                "max": MAX_SKILLS,
+            }
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/embed/skills/import")
+    def import_box_embed_skills(box_id: str, token: Token | None = needs_write) -> Any:
+        """Read the agent's own skills off its machine and keep the ones that
+        are text alone. Wakes the agent. Answers `{skills, imported, excluded}`:
+        `excluded` names each skill that runs code or uses the machine's tools,
+        and why; a skill the agency wrote or edited keeps its text."""
+        from flotta.embed.skills import MAX_SKILLS, classify, skill_json
+        from flotta.provision import OrgSuspended, ProvisionError, read_agent_skills
+        from flotta.store import ToolLimitError
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                listed = read_agent_skills(box.id, store=store)
+            except OrgSuspended as exc:
+                raise HTTPException(status_code=402, detail=str(exc)) from exc
+            except ProvisionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            kept, excluded = classify(listed)
+            fresh = {k.name for k in kept}
+            existing = {k.name: k for k in store.embed_skills(box.id)}
+            for name, skill in existing.items():
+                if skill.source == "agent" and name not in fresh:
+                    store.remove_embed_skill(box.id, name)
+            imported: list[str] = []
+            for skill in kept:
+                held = existing.get(skill.name)
+                if held is not None and held.source == "agency":
+                    excluded.append(
+                        {"name": skill.name, "reason": "the agency's own version is kept"}
+                    )
+                    continue
+                try:
+                    store.put_embed_skill(
+                        box.id,
+                        skill.name,
+                        description=skill.description,
+                        instructions=skill.instructions,
+                        source="agent",
+                        limit=MAX_SKILLS,
+                    )
+                except ToolLimitError:
+                    excluded.append(
+                        {"name": skill.name, "reason": f"an embed keeps at most {MAX_SKILLS}"}
+                    )
+                    continue
+                imported.append(skill.name)
+            store.add_event(
+                "box",
+                box.id,
+                "embed_skills_imported",
+                {
+                    "by": token.subject if token else "operator",
+                    "imported": len(imported),
+                    "excluded": len(excluded),
+                },
+            )
+            return {
+                "skills": [skill_json(k) for k in store.embed_skills(box.id)],
+                "imported": imported,
+                "excluded": excluded,
+            }
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/embed/skills/{name}")
+    def put_box_embed_skill(
+        box_id: str, name: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """Write one skill: `{description?, instructions}`. Text only: a code
+        block to run is refused. It becomes the agency's, and an import keeps it."""
+        from flotta.embed.skills import MAX_SKILLS, InvalidSkill, checked_skill, skill_json
+        from flotta.store import ToolLimitError
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                skill = checked_skill(name, body)
+            except InvalidSkill as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                saved = store.put_embed_skill(
+                    box.id,
+                    skill.name,
+                    description=skill.description,
+                    instructions=skill.instructions,
+                    source="agency",
+                    limit=MAX_SKILLS,
+                )
+            except ToolLimitError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store.add_event(
+                "box",
+                box.id,
+                "embed_skill_set",
+                {"by": token.subject if token else "operator", "name": saved.name},
+            )
+            return skill_json(saved)
+        finally:
+            store.close()
+
+    @app.delete("/api/boxes/{box_id}/embed/skills/{name}")
+    def delete_box_embed_skill(box_id: str, name: str, token: Token | None = needs_write) -> Any:
+        """Stop giving visitors' turns this skill. The agent's own is untouched."""
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if not store.remove_embed_skill(box.id, name):
+                raise HTTPException(status_code=404, detail=f"no skill {name!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "embed_skill_removed",
+                {"by": token.subject if token else "operator", "name": name},
+            )
+            return {"deleted": name}
         finally:
             store.close()
 

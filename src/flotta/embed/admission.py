@@ -37,6 +37,8 @@ DAILY_CAP = "daily_cap"
 MESSAGE_TOO_LONG = "message_too_long"
 BAD_REQUEST = "bad_request"
 SESSION_EXPIRED = "session_expired"
+#: A turn of this conversation is still queued or running (FLOTTA-289).
+TURN_IN_PROGRESS = "turn_in_progress"
 
 STATUS: dict[str, int] = {
     UNKNOWN_KEY: 404,
@@ -50,6 +52,7 @@ STATUS: dict[str, int] = {
     MESSAGE_TOO_LONG: 413,
     BAD_REQUEST: 422,
     SESSION_EXPIRED: 401,
+    TURN_IN_PROGRESS: 409,
 }
 
 

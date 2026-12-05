@@ -353,10 +353,17 @@ embed-token:
 
 # The public embed routes and /health, never a console route. It needs the
 # control plane's signing key and store (FLOTTA_SIGNING_KEY, and
-# FLOTTA_DATABASE_URL or FLOTTA_STORE).
-# FLOTTA-288: the embed service on its own port
+# FLOTTA_DATABASE_URL or FLOTTA_STORE), and the gateway (FLOTTA_GATEWAY_URL) for
+# visitors' turns. `just local` starts one beside the control plane.
+# FLOTTA-288/289: the embed service on its own port
 embed port="8190":
-    uv run --extra control python -c 'from flotta.embed.app import serve; serve(port={{port}})'
+    uv run --extra control flotta embed --port {{port}}
+
+# A throwaway store, the real gateway and the stand-in upstream: time to first
+# word, the longest queue, and every turn recorded and attributed. $0, offline.
+# FLOTTA-289: 50 visitors at once on one embed
+embed-load visitors="50":
+    uv run --extra control python scripts/embed_load.py --visitors {{visitors}}
 
 # The operator's; through the control plane when $FLOTTA_CONTROL_URL is set,
 # else the local store — as every org and client recipe below.
@@ -577,8 +584,10 @@ serve port="8080":
 # `fake/model`, and $0. It calls a tool when a message names one, so a custom
 # agent's tools and approvals can be tried here: see `just create-local`.
 # Ctrl-C stops the control plane, the door, the gateway and every agent.
-# M12.6: the whole fleet on this machine — control plane on :8080, door on :8081, gateway on :8083
-local control="8080" door="8081" gateway="8083":
+# Website visitors' turns go to the embed service on :8190 (FLOTTA-289), which
+# calls the same gateway as the agents do.
+# M12.6: the whole fleet on this machine, control plane :8080, door :8081, gateway :8083, embed :8190
+local control="8080" door="8081" gateway="8083" embed="8190":
     #!/usr/bin/env bash
     set -euo pipefail
     DIR="${FLOTTA_LOCAL_DIR:-$HOME/.flotta/local}"
@@ -596,8 +605,8 @@ local control="8080" door="8081" gateway="8083":
     export FLOTTA_CONTROL_URL="http://127.0.0.1:{{control}}"
     # The fake upstream's one model, whatever .env names: the gateway refuses any other.
     export FLOTTA_GATEWAY_URL="http://127.0.0.1:{{gateway}}" FLOTTA_MODEL=fake/model
-    CP= DOOR= GW=
-    trap 'kill $CP $DOOR $GW 2>/dev/null; pkill -f "[f]lotta.backends.standin .*--home $FLOTTA_LOCAL_HOME/" || true; pkill -f "$FLOTTA_LOCAL_HOME/[^ ]*/venv/bin/python .*--flotta-box" || true' EXIT
+    CP= DOOR= GW= EMBED=
+    trap 'kill $CP $DOOR $GW $EMBED 2>/dev/null; pkill -f "[f]lotta.backends.standin .*--home $FLOTTA_LOCAL_HOME/" || true; pkill -f "$FLOTTA_LOCAL_HOME/[^ ]*/venv/bin/python .*--flotta-box" || true' EXIT
     uv run --extra control flotta gateway --fake-upstream --port {{gateway}} & GW=$!
     # The Architect answers from the same stand-in model agents do (FLOTTA-250),
     # and so does "what people ask", every minute here instead of once a day (FLOTTA-283).
@@ -605,7 +614,9 @@ local control="8080" door="8081" gateway="8083":
     until curl -sf "127.0.0.1:{{control}}/health" >/dev/null; do sleep 0.5; done
     export FLOTTA_CONTROL_TOKEN="$(uv run flotta token mint door --scope fleet:route --days 30 2>/dev/null)"
     FLOTTA_DOOR_LOCAL=1 uv run --extra door flotta door --host 127.0.0.1 --port {{door}} & DOOR=$!
-    echo "local fleet: control plane http://127.0.0.1:{{control}}, agents at http://<agent>.localhost:{{door}}, gateway http://127.0.0.1:{{gateway}}, state in $DIR"
+    # Its own process, as in production: visitors never share the console's.
+    uv run --extra control flotta embed --port {{embed}} --fake-upstream & EMBED=$!
+    echo "local fleet: control plane http://127.0.0.1:{{control}}, agents at http://<agent>.localhost:{{door}}, gateway http://127.0.0.1:{{gateway}}, embed service http://127.0.0.1:{{embed}}, state in $DIR"
     wait
 
 # Through the control plane at $FLOTTA_CONTROL_URL, which delivers it: under

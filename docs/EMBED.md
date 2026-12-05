@@ -1,6 +1,6 @@
 # Embeds: an agent on a client's website
 
-An agency can put one of its agents on a client's website with a snippet. A visitor chats with it with no Flotta sign-in. This page is the API and the rules behind it (FLOTTA-288). The widget and the embed host are flotta-cloud's (FLOTTA-292), the turn runtime is FLOTTA-289, and the knowledge base is FLOTTA-290 (`docs/KNOWLEDGE.md`).
+An agency can put one of its agents on a client's website with a snippet. A visitor chats with it with no Flotta sign-in. This page is the API and the rules behind it (FLOTTA-288). The widget and the embed host are flotta-cloud's (FLOTTA-292), the turn runtime and its service are FLOTTA-289, and the knowledge base is FLOTTA-290 (`docs/KNOWLEDGE.md`).
 
 ## Where it runs
 
@@ -10,7 +10,7 @@ Three parts, and visitors only ever reach the last two:
 - **The embed service** (`flotta.embed.app`) is its own process, built from this repo and deployed on its own, so a busy client site never shares CPU, connections or an event loop with the console. It serves the public embed routes below and `/health`, and nothing else. It reads and writes the same store as the control plane.
 - **The embed host** (flotta-cloud, `embed.<apex>`) serves the snippet and the chat page, and calls the embed service for the visitor with its `embed:ticket` token. The visitor's browser never calls the embed service or the control plane.
 
-Locally, `just embed` runs the embed service on port 8190 beside `just serve` or `just local`, with the same `FLOTTA_SIGNING_KEY` and store.
+Locally, `just local` starts the embed service on port 8190 beside the control plane, the door and the gateway, with the stand-in model, so a turn costs nothing. `just embed` runs it alone (`flotta embed --port 8190`), with the same `FLOTTA_SIGNING_KEY` and store as the control plane and `FLOTTA_GATEWAY_URL` naming the gateway. flotta-cloud's embed host reaches it at `FLOTTA_EMBED_URL` (`http://127.0.0.1:8190` locally).
 
 ## Turning one on
 
@@ -23,7 +23,11 @@ All routes take an agency token or session for the agent's org. Reads need `flee
 | `POST /api/boxes/<agent>/embed/keys` | A new public key. The old one names nothing from that moment: every snippet still carrying it is refused. |
 | `PUT /api/boxes/<agent>/embed/origins` | Replace the list of sites: `{"origins": ["https://www.example.com"]}`. |
 | `GET /api/boxes/<agent>/embed/conversations` | Visitor conversations, most recently active first. `?limit=` 1 to 100 (25), `?before=<id>` for the next page; `next` names it. |
-| `GET /api/boxes/<agent>/embed/conversations/<id>` | One conversation and its messages, with citations. |
+| `GET /api/boxes/<agent>/embed/conversations/<id>` | One conversation and its messages, with citations and `interrupted` on an answer cut short. `turns` lists each turn with its status, `error_code`, `calls`, tokens and `cost_eur_nano`, and `cost_eur_nano` is the conversation's total (`null` when a call had no price). |
+| `GET /api/boxes/<agent>/embed/skills` | The skills visitors' turns are given (see [Skills and memory](#skills-and-memory)). |
+| `POST /api/boxes/<agent>/embed/skills/import` | Read the agent's skills off its machine (this wakes it) and keep the instruction-only ones. Answers `{skills, imported, excluded}`, each excluded skill with why. |
+| `PUT /api/boxes/<agent>/embed/skills/<name>` | Write one: `{"instructions", "description"?}`. Text only: a code block to run is a 422. |
+| `DELETE /api/boxes/<agent>/embed/skills/<name>` | Stop giving visitors this skill. The agent's own copy is untouched. |
 | `DELETE /api/boxes/<agent>/embed/conversations/<id>` | Delete it and its messages. |
 
 The first change makes the embed. Its `public_prompt` starts as the agent's instructions as Flotta last wrote them (not the live file on the machine), for the agency to edit: visitors talk to this persona, not to the agent's machine, tools or memory. Turning it on gives it its first key; turning it off keeps the key, the sites and the conversations.
@@ -87,15 +91,100 @@ A refusal is `{"code", "detail"}` with its status, and `Retry-After` (and `retry
 | `session_expired` | 401 | No session, a bad one, or one past its 15 minutes |
 | `bad_request` | 422 | A malformed body, or a malformed `visitor_id` |
 
-`visitor_cap`, `daily_cap` and `message_too_long` are asked before each turn by `flotta.embed.admission.embed_admission`, which the turn runtime calls (FLOTTA-289). `flotta.embed.admission.gate` is the per-session check, which the runtime can repeat from its cache.
+| `turn_in_progress` | 409 | A reply to this conversation is still on its way. The body carries its `turn_id` |
 
-**Kill switches.** Turning an embed off, rotating its key, an org leaving `active`, a plan lowered below it and a budget that stops its agent all refuse the next session at once. A visitor already talking keeps their session until it expires, at most 15 minutes.
+`visitor_cap`, `daily_cap` and `message_too_long` are asked before each turn by `flotta.embed.admission.embed_admission`. `flotta.embed.admission.gate` is the per-session check, which the turn route repeats from its cache.
+
+**Kill switches.** Turning an embed off, rotating its key, an org leaving `active`, a plan lowered below it and a budget that stops its agent all refuse the next session at once. They refuse the next **turn** within the embed service's config cache (`FLOTTA_EMBED_CONFIG_TTL_S`, 30 seconds, at most 60), so a visitor already talking is stopped within half a minute rather than when their session expires. A key rotation is checked on every turn the same way: a session names the key it was opened with.
+
+## Visitor turns
+
+**`POST /api/embed/turn`**, with the session in `X-Flotta-Embed-Session` and `{"message": "..."}`, answers `text/event-stream`. The turn's id is in the `X-Flotta-Embed-Turn` header and on its events. The response carries `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`, so no proxy on the way buffers it, and a comment line every 15 seconds of quiet keeps idle connections open. A refusal before the stream starts is the JSON of [Refusals](#refusals), with `turn_in_progress` and `rate_limited` (600 turns a minute for an embed, 12 for one visitor) added.
+
+The events, in order:
+
+| Event | Data | Meaning |
+| --- | --- | --- |
+| `queued` | `{position, turn_id}` | Waiting for a place; `position` turns are ahead. Sent every 2 seconds while it waits |
+| `started` | `{turn_id}` | It has a place and is running |
+| `searching` | `{query}` | The model is searching the knowledge base |
+| `delta` | `{text}` | More of the answer |
+| `citations` | `{items: [{n, source_id, title, url}]}` | The passages the answer cites, by the numbers it used. Only ones this turn retrieved |
+| `done` | `{message_id, turn_id}` | The answer is stored |
+| `error` | `{code, turn_id}` | The turn ended without an answer: `busy`, `unavailable`, `timeout`, `cancelled` or `failed` |
+
+| Code | When |
+| --- | --- |
+| `busy` | It waited 30 seconds without a place |
+| `unavailable` | The agent's model calls are stopped (a budget, the org, no gateway or no model) |
+| `timeout` | It ran past `FLOTTA_EMBED_TURN_TIMEOUT_S` (90). What was said so far is kept, marked interrupted |
+| `cancelled` | The visitor stopped it, or hung up |
+| `failed` | Anything else; the turn is recorded as failed |
+
+**`POST /api/embed/turn/<turn_id>/cancel`**, with the session, stops a turn of that session's conversation, queued or running. Another conversation's turn is a 404. A visitor who closes the connection cancels it too. Either way, the part of the answer already streamed is stored, marked `interrupted`, and every model call made so far stays on the turn's bill.
+
+**What a turn is given.** The system prompt is the embed's `public_prompt`, then its skills (fenced, as the agency's text), then a fixed set of rules from Flotta that win over both. History is the conversation's earlier messages, newest kept, within `FLOTTA_EMBED_HISTORY_TOKENS` (6,000, counted roughly). The model may call one tool, `search_knowledge`, at most twice; the third call lists it with `tool_choice: none`, so the model must answer (some providers refuse a history of tool calls sent with no tools). Text the model writes before a search and its answer after are kept as two paragraphs. What a search returns is fenced as data, and a citation is kept only for a number the turn retrieved. Answers stop at `FLOTTA_EMBED_MAX_OUTPUT_TOKENS` (600).
+
+**Who pays.** Every model call goes through the gateway, as the agent, on its model (its own, else the fleet's `FLOTTA_MODEL`), with a token that lasts a minute and names the turn. So a visitor's turns count against the agent's budgets and the org's spend ceiling like the agent's own work, and a stopped budget answers `unavailable`. Each call's usage row names its turn (`usage.embed_turn_id`) and no run: the gateway honours the turn header only when the token was minted for that same turn, so an agent's own token cannot bill a visitor's turn, nor the other way round. The conversation view adds them up from the ledger as they land. 30 seconds after a turn ends its totals are also written onto the turn, and once more an hour after, for a row the gateway was still retrying.
+
+## The queue
+
+Every turn is a row in `embed_turns` from the moment it is asked, so every instance of the embed service shares one queue. A conversation has at most one turn in flight (`turn_in_progress`). An embed runs at most its `concurrent_turns` at once, first come first served: a turn starts when the turns running and the turns queued before it leave room. Each instance also runs at most `FLOTTA_EMBED_MAX_CONCURRENT` (40) turns at once, across every embed. A turn takes its place under a per-embed lock (`pg_advisory_xact_lock` on Postgres, the write lock on SQLite), which is what makes "count, then start" safe across instances.
+
+A reaper on every instance, every 15 seconds, ends turns that an instance which died left behind: `failed` (`timeout`) for one running 15 seconds past the turn timeout (the margin lets a live turn's own timeout end it first, as `interrupted`), `busy` for one queued more than 45 seconds. A new turn on a conversation whose turn is stuck that long ends the stuck one first, so no conversation is held for good. A second message while a turn is in flight is refused `turn_in_progress` before it counts against any rate limit.
+
+A turn writes what was said and how it ended in one step, under its embed's queue lock, and only while the turn still exists. So deleting a conversation while one of its turns runs is final: the turn writes nothing afterwards. An answer is stored once, however its turn ends.
+
+## Running it
+
+The embed service is `flotta embed`, or the same image as the control plane with `FLOTTA_EMBED_SERVICE=1`, which makes `flotta serve` run it instead of the control plane. It mounts only the public embed routes and `/health`; the control plane mounts none of them. On Render it is `flotta-embed` (following `production`) and `flotta-embed-staging` (following `main`), described in `render.yaml`. Both start it with `flotta embed` explicitly, not through the flag, so an image without the embed service fails to start instead of running a second control plane. It needs:
+
+| Variable | |
+| --- | --- |
+| `FLOTTA_EMBED_SERVICE` | `1` on the shared image |
+| `FLOTTA_DATABASE_URL` | The fleet's store, the control plane's |
+| `FLOTTA_SIGNING_KEY` | The control plane's. Sessions are signed with it, and it mints the model call tokens |
+| `FLOTTA_GATEWAY_URL` | The gateway. Without it every turn is `unavailable` |
+| `FLOTTA_MODEL` | The fleet's model, for an agent with none of its own |
+| `FLOTTA_TRUSTED_PROXY_HOPS` | As on the control plane |
+| `FLOTTA_MODEL_BASE_URL`, `FLOTTA_ARCHITECT_API_KEY` | Optional: embed visitors' questions for the knowledge base's vector search. Without them, search matches words only |
+| `FLOTTA_EMBED_MAX_CONCURRENT`, `FLOTTA_EMBED_TURN_TIMEOUT_S`, `FLOTTA_EMBED_MAX_OUTPUT_TOKENS`, `FLOTTA_EMBED_HISTORY_TOKENS`, `FLOTTA_EMBED_CONFIG_TTL_S` | Tuning, with the defaults above |
+
+flotta-cloud's embed host calls it at `FLOTTA_EMBED_URL`.
+
+**Sizing.** One instance runs 40 turns at once. A turn spends nearly all its time waiting on the model, so an instance is bound by connections, not CPU. Start with **one instance**. Add instances when visitors queue for long (`queued` events with a position, or `busy` errors); the queue is in the store, so instances need nothing else to cooperate. Render's autoscaling needs a Pro workspace; the comment in `render.yaml` has the block to use there.
+
+`just embed-load` sends 50 visitors to one embed at once (`scripts/embed_load.py`): a throwaway store, the real gateway with the stand-in model at 0.1 seconds a word, and the embed service, over real sockets. On a laptop, with the embed's `concurrent_turns` at 40:
+
+| | |
+| --- | --- |
+| First word, p50 | 746 ms |
+| First word, p95 | 1,121 ms |
+| Longest queue | 15 |
+| `BoxBusyError` | 0 |
+| Turns recorded / model calls attributed | 50 / 50 |
+
+It exits non-zero if a turn was refused as busy, a turn or message is missing, or a model call is not on its turn. The numbers measure Flotta's own overhead and queue, not a real model's speed.
+
+**Streaming through proxies.** The stream was checked over real sockets by the load script: first words arrive in well under the time a whole answer takes, so nothing between buffers it. The headers above are what tell Render's proxy, nginx and Cloudflare not to buffer; it has not yet been checked through Render's own proxy, which is the first thing to look at on staging.
+
+## Skills and memory
+
+A visitor's turn never reaches the agent's machine, so it never sees its live skills or its memory. An embed has its **own copy** of the skills it may use, in the store:
+
+- **Import** (`POST .../embed/skills/import`) wakes the agent once and reads its `SKILL.md` files. Only **instruction-only** skills are kept: no file beside `SKILL.md` but text, no tool or toolset it requires (`allowed-tools`, or `requires_tools` and the like in `metadata.hermes`), and no shell or program in a code block. Every other skill is listed in `excluded` with why. An import replaces the skills it imported last time and keeps any the agency wrote or edited.
+- **The agency** can write, edit or remove a skill. It is held to the same rule.
+- At most 20 skills, each at most 8,000 characters.
+
+A skill is text in the system prompt, fenced as the agency's and below Flotta's rules. It is never a tool and never run. **A turn has no tool that writes anything**: not to the agent's memory, its skills, its files or the knowledge base. What a visitor says is kept only as the conversation, for the agency to read.
 
 ## What is stored
 
 - `box_embeds`: the settings above. `embed_keys`: every key an embed has had, and when each was revoked. `embed_origins`: its sites.
 - `embed_conversations`: each visitor conversation: the visitor's random id, the site, the page, when it started and was last active, how many turns, and a keyed hash of the visitor's address for rate limits. **The address itself is never stored or logged**: it is hashed with the fleet's signing key as soon as a request arrives, and the embed service runs with no access log.
-- `embed_messages`: what visitors said and what they were told, with citations.
+- `embed_messages`: what visitors said and what they were told, with citations, the turn each belongs to, and whether an answer was cut short.
+- `embed_turns`: each visitor turn: its conversation, status, when it was asked, started and ended, why it failed, and its tokens and cost once settled. A model call's usage row names its turn (`usage.embed_turn_id`).
+- `embed_skills`: an embed's skills, as text, and whether each was imported or written by the agency.
 - `embed_rate`: per-minute counters for the session rate limits, keyed by a hash or a public key, and deleted after a day.
 - On `orgs`: `max_embeds` and `embed_caps`.
 

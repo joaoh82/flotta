@@ -103,6 +103,66 @@ projects:
                 sync: false
               - key: FLOTTA_APP_URL
                 sync: false
+          # The embed service (FLOTTA-289, docs/EMBED.md): website visitors'
+          # sessions and turns, and nothing of the console. The same image as
+          # the control plane; FLOTTA_EMBED_SERVICE=1 makes `flotta serve` run
+          # it instead, so this service mounts no agency or operator route and
+          # the control plane mounts no visitor route. Stateless: the queue,
+          # rate counts and conversations are all in flotta-db, so instances
+          # are added under load. Start with one; scale when visitors queue.
+          - type: web
+            name: flotta-embed
+            runtime: docker
+            dockerfilePath: ./Dockerfile
+            region: virginia
+            plan: starter
+            healthCheckPath: /health
+            branch: production
+            autoDeploy: true
+            # Started as the embed service by name, not through the flag alone:
+            # an image from before FLOTTA-289 then fails to start, where with
+            # only FLOTTA_EMBED_SERVICE=1 it would run a second control plane,
+            # reconcile loop and all, against flotta-db. Staging's twin is
+            # flotta-embed-staging, following main, set up the same way.
+            # Plain words: Render does not run this through a shell, so a
+            # `sh -c '...'` here is one unknown command (checked on staging).
+            # 10000 is the port Render gives a web service.
+            dockerCommand: flotta embed --host 0.0.0.0 --port 10000
+            # One instance at launch. Each runs at most FLOTTA_EMBED_MAX_CONCURRENT
+            # turns (40), and every instance shares one queue through the store,
+            # so adding instances is all scaling needs. Autoscaling needs a Pro
+            # workspace; there, replace this line with:
+            #   scaling: {minInstances: 1, maxInstances: 3, targetCPUPercent: 70}
+            numInstances: 1
+            envVars:
+              - key: FLOTTA_EMBED_SERVICE
+                value: "1"
+              - key: FLOTTA_DATABASE_URL
+                fromDatabase:
+                  name: flotta-db
+                  property: connectionString
+              # The control plane's: a visitor's session is signed with it,
+              # and the gateway checks the model call tokens it mints.
+              - key: FLOTTA_SIGNING_KEY
+                sync: false
+              # The gateway (docs/DEPLOY.md step 10): every visitor turn's
+              # model calls go through it, as the agent, on its usage.
+              - key: FLOTTA_GATEWAY_URL
+                sync: false
+              # The fleet's models, as the control plane has them: the agent's
+              # model when it has none of its own.
+              - key: FLOTTA_MODEL
+                sync: false
+              # The visitor's address, past the embed host's proxy.
+              - key: FLOTTA_TRUSTED_PROXY_HOPS
+                sync: false
+              # Optional: questions embedded for the knowledge base's vector
+              # search, as the control plane embeds passages (FLOTTA-290).
+              # Unset, search uses words alone.
+              - key: FLOTTA_MODEL_BASE_URL
+                sync: false
+              - key: FLOTTA_ARCHITECT_API_KEY
+                sync: false
         databases:
           - name: flotta-db
             region: virginia
