@@ -51,3 +51,7 @@ A key is for **one agent**. On another agent, even the same client's, the answer
 A key whose agent is destroyed stops working with it.
 
 The prompt a key sends is the run's instruction, the same as one the agency sends through the API. Unlike a webhook body, it isn't fenced as data, because whoever holds the key was trusted with the agent's work. Give keys only to systems the agency would let give the agent instructions.
+
+## Not an API key: the embed host's token
+
+An agent on a client's website (`EMBED.md`) uses neither an API key nor a webhook. Its snippet names a **public key** (`fle_…`), which is an identifier anyone can read off the page, not a credential: it starts no run and reads nothing. The embed host opens visitor sessions with its own token, holding `embed:ticket` alone, which only the embed service accepts; the fleet API refuses it on every route. A key made here is refused by the embed service in the same way.

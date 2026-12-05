@@ -196,6 +196,14 @@ SCOPE_PORTAL_READ = "portal:read"
 #: to the people its owners named; it reads no agent, run, conversation or
 #: setting, and changes nothing about any. Not the operator: see `is_report_sender`.
 SCOPE_REPORT_SEND = "report:send"
+#: Minting visitor sessions for embedded agents on the hosted product's behalf
+#: (FLOTTA-288): the embed host's credential, sent to the embed service's
+#: public routes with the key, site and visitor a browser named, and nothing
+#: else. Held by the embed host, never by a person, never beside another scope
+#: and never for one org (`mint`), like `report:send`. The control plane
+#: refuses it on every route (`control.app`'s `require`); a leaked one can open
+#: visitor sessions on embeds that are already public, under their caps.
+SCOPE_EMBED_TICKET = "embed:ticket"
 SCOPES: frozenset[str] = frozenset(
     {
         SCOPE_FLEET_READ,
@@ -213,6 +221,7 @@ SCOPES: frozenset[str] = frozenset(
         SCOPE_ORG_GOVERN,
         SCOPE_PORTAL_READ,
         SCOPE_REPORT_SEND,
+        SCOPE_EMBED_TICKET,
     }
 )
 
@@ -436,6 +445,15 @@ def is_report_sender(token: Token) -> bool:
     operator's, and must be asked about first.
     """
     return SCOPE_REPORT_SEND in token.scopes
+
+
+def is_embed_host(token: Token) -> bool:
+    """Whether `token` is the hosted product's embed host (`embed:ticket`).
+
+    Like `is_governor`: the default org's and unconfined, so it looks like the
+    operator's, and must be asked about first.
+    """
+    return SCOPE_EMBED_TICKET in token.scopes
 
 
 def screen_grant(token: Token | None, *, has_screen: bool, client_control: bool) -> str:
@@ -761,6 +779,18 @@ def mint(
                 f"{SCOPE_REPORT_SEND} sends every org's reports, for the hosted product; "
                 "it names no org, client or box"
             )
+    if SCOPE_EMBED_TICKET in wanted:
+        if wanted != {SCOPE_EMBED_TICKET}:
+            raise AuthError(
+                f"{SCOPE_EMBED_TICKET} is held alone: a token that opens visitor sessions "
+                "does nothing else"
+            )
+        elsewhere = org is not None and org.strip() != DEFAULT_ORG
+        if client is not None or box is not None or elsewhere:
+            raise AuthError(
+                f"{SCOPE_EMBED_TICKET} opens sessions on every org's embeds, for the hosted "
+                "product; it names no org, client or box"
+            )
     if SCOPE_ORG_GOVERN in wanted:
         if wanted != {SCOPE_ORG_GOVERN}:
             raise AuthError(
@@ -882,6 +912,101 @@ def verify_ticket(
     )
 
 
+#: A visitor's session with one embedded agent (FLOTTA-288): long enough for a
+#: conversation's pauses, short enough that turning an embed off, rotating
+#: its key or suspending its org ends every open session within this.
+EMBED_SESSION_TTL_S = 15 * 60
+#: Greppable like a ticket, and distinct. Starts with `TOKEN_PREFIX`, so
+#: `verify` names it rather than reading it as a malformed token.
+EMBED_SESSION_PREFIX = "flotta_embed_"
+#: Signed into every embed session and into nothing else, so a session never
+#: verifies as a token or a ticket, nor either as a session.
+_EMBED_SESSION_DOMAIN = "flotta-embed-session:"
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedSession:
+    """A verified embed session: which agent, conversation, visitor and site.
+
+    It grants one thing, talking in that conversation through the embed
+    service, and carries no scopes: nothing that reads a `Token` can be
+    handed one by mistake.
+    """
+
+    box: str
+    conversation: str
+    visitor: str
+    origin: str
+    org: str
+    client: str
+    issued_at: int
+    expires_at: int
+
+
+def mint_embed_session(
+    *,
+    box_id: str,
+    conversation_id: str,
+    visitor_id: str,
+    origin: str,
+    org: str,
+    client: str,
+    ttl_s: int = EMBED_SESSION_TTL_S,
+    key: str | None = None,
+    env: dict[str, str] | None = None,
+    now: int | None = None,
+) -> str:
+    """A visitor's session, bound to one box, conversation, visitor and site.
+
+    Signed as a chat ticket is, under its own domain. Never longer than
+    `EMBED_SESSION_TTL_S`: revoking a session is waiting for it to end.
+    """
+    signing_key = _require_key(key, env)
+    if not 0 < ttl_s <= EMBED_SESSION_TTL_S:
+        raise AuthError(f"an embed session lasts 1 to {EMBED_SESSION_TTL_S} seconds")
+    claims = {
+        "box": box_id,
+        "conversation": conversation_id,
+        "visitor": visitor_id,
+        "origin": origin,
+        "org": org,
+        "client": client,
+    }
+    for claim, value in claims.items():
+        if not value or not value.strip():
+            raise AuthError(f"an embed session names its {claim}")
+    issued = int(time.time()) if now is None else now
+    payload = _encode({"v": 1, **claims, "iat": issued, "exp": issued + ttl_s})
+    return f"{EMBED_SESSION_PREFIX}{payload}.{_sign(_EMBED_SESSION_DOMAIN + payload, signing_key)}"
+
+
+def verify_embed_session(
+    session: str,
+    *,
+    key: str | None = None,
+    env: dict[str, str] | None = None,
+    now: int | None = None,
+) -> EmbedSession:
+    """An embed session's claims, or `AuthError`. Refuses every token and ticket."""
+    signing_key = _require_key(key, env)
+    if not session or not session.startswith(EMBED_SESSION_PREFIX):
+        raise AuthError("not an embed session")
+    claims = _open(
+        session[len(EMBED_SESSION_PREFIX) :], signing_key, now=now, domain=_EMBED_SESSION_DOMAIN
+    )
+    found: dict[str, str] = {}
+    for claim in ("box", "conversation", "visitor", "origin", "org", "client"):
+        value = claims.get(claim)
+        if not isinstance(value, str) or not value.strip():
+            raise AuthError(f"malformed embed session: it names no {claim}")
+        found[claim] = value
+    return EmbedSession(
+        **found,
+        issued_at=int(claims.get("iat") or 0),
+        expires_at=int(claims["exp"]),
+    )
+
+
 def _screen_claim(value: Any) -> str:
     """A ticket's screen grant: one of `SCREEN_GRANTS`, and `none` for anything else."""
     return value if isinstance(value, str) and value in SCREEN_GRANTS else SCREEN_NONE
@@ -913,6 +1038,11 @@ def verify(
     if token and is_api_key(token):
         raise AuthError(
             "an API key starts an agent's runs through the fleet API; it is not a token"
+        )
+    if token and token.startswith(EMBED_SESSION_PREFIX):
+        raise AuthError(
+            "an embed session is one visitor's conversation with one embedded agent; "
+            "it is not a token"
         )
     if not token or not token.startswith(TOKEN_PREFIX):
         raise AuthError("not a Flotta token")

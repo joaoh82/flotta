@@ -162,6 +162,23 @@ BOX_ROUTES = [
     ("PUT", "/api/boxes/{b}/next-steps", SCOPE_FLEET_WRITE, {"on": False}),
     ("POST", "/api/boxes/{b}/next-steps", SCOPE_BOX_CHAT, {"said": "What next?"}),
     ("GET", "/api/boxes/{b}/tools", SCOPE_FLEET_READ, None),
+    ("GET", "/api/boxes/{b}/embed", SCOPE_FLEET_READ, None),
+    ("PUT", "/api/boxes/{b}/embed", SCOPE_FLEET_WRITE, {"enabled": True}),
+    ("POST", "/api/boxes/{b}/embed/keys", SCOPE_FLEET_WRITE, None),
+    ("PUT", "/api/boxes/{b}/embed/origins", SCOPE_FLEET_WRITE, {"origins": []}),
+    ("GET", "/api/boxes/{b}/embed/conversations", SCOPE_FLEET_READ, None),
+    (
+        "GET",
+        "/api/boxes/{b}/embed/conversations/ec-000000000000000000000000",
+        SCOPE_FLEET_READ,
+        None,
+    ),
+    (
+        "DELETE",
+        "/api/boxes/{b}/embed/conversations/ec-000000000000000000000000",
+        SCOPE_FLEET_WRITE,
+        None,
+    ),
     ("POST", "/api/boxes/{b}/tools", SCOPE_FLEET_WRITE, {"name": "Mine", "prompt": "Do it."}),
     (
         "PUT",
@@ -283,7 +300,8 @@ def test_every_box_route_is_here(api):
             .replace("/eng-a", "/{peer}")
             .replace("/t-000000000000", "/{run_id}")
             .replace("/a-000000000000", "/{approval_id}")
-            .replace("/tl-000000000000", "/{tool_id}"),
+            .replace("/tl-000000000000", "/{tool_id}")
+            .replace("/ec-000000000000000000000000", "/{conversation_id}"),
         )
         for method, path, _, _ in BOX_ROUTES
     }

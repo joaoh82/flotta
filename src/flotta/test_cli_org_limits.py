@@ -43,7 +43,7 @@ def test_org_limits_sets_and_shows_them_in_the_store(store):
 
     shown = CliRunner().invoke(app, ["org", "limits", "agency-x", "--json"])
     view = json.loads(shown.output)
-    assert view["limits"] == {"clients": 1, "seats": None, "agents": None}
+    assert view["limits"] == {"clients": 1, "seats": None, "agents": None, "embeds": None}
     assert view["counts"]["clients"] == 1
 
 
@@ -98,3 +98,14 @@ def test_org_govern_is_refused_beside_another_scope(monkeypatch):
     )
     assert result.exit_code != 0
     assert "held alone" in result.output
+
+
+def test_org_limits_sets_embeds_and_says_an_unset_one_allows_none(store):
+    """FLOTTA-288: unlike the other limits, no embeds limit is no embed."""
+    shown = CliRunner().invoke(app, ["org", "limits", "agency-x"])
+    assert shown.exit_code == 0, shown.output
+    assert "embeds   0, none allowed until a limit is set" in shown.output
+
+    set_ = CliRunner().invoke(app, ["org", "limits", "agency-x", "--embeds", "3", "--json"])
+    assert set_.exit_code == 0, set_.output
+    assert json.loads(set_.output)["limits"]["embeds"] == 3

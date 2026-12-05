@@ -80,6 +80,7 @@ from flotta.auth import (
     admits_tenant,
     is_api_key,
     is_client_person,
+    is_embed_host,
     is_governor,
     is_report_sender,
     key_token,
@@ -91,6 +92,11 @@ from flotta.auth import (
     screen_grant,
     subject_box,
     verify,
+)
+from flotta.caller import (  # noqa: F401 - re-exported: tests and the CLI read them here
+    TRUSTED_PROXY_HOPS_ENV,
+    caller_address,
+    resolve_trusted_proxy_hops,
 )
 from flotta.control.loop import DEFAULT_INTERVAL_S, LoopState, run_reconcile_loop
 from flotta.control.ratelimit import RateLimit, hit_all
@@ -318,38 +324,6 @@ CHAT_MAX_STEPS_SENT = 2_000
 #: believed on the operator's token holding `auth:relay`: from anyone else it
 #: would be a way to pick a fresh bucket for every request.
 CALLER_IP_HEADER = "X-Flotta-Caller-IP"
-#: How many proxies in front of the control plane append to `X-Forwarded-For`.
-#: Unset is none, and the caller is whoever connected: on Render, that is
-#: Render's proxy, for everybody.
-TRUSTED_PROXY_HOPS_ENV = "FLOTTA_TRUSTED_PROXY_HOPS"
-
-
-def resolve_trusted_proxy_hops(env: dict[str, str] | None = None) -> int:
-    env = os.environ if env is None else env
-    raw = (env.get(TRUSTED_PROXY_HOPS_ENV) or "").strip()
-    if not raw:
-        return 0
-    if not raw.isdigit():
-        raise ValueError(f"${TRUSTED_PROXY_HOPS_ENV} is a count of proxies, not {raw!r}")
-    return int(raw)
-
-
-def caller_address(peer: str | None, forwarded_for: list[str], hops: int) -> str:
-    """Where a request came from, seen past `hops` proxies that are trusted.
-
-    Each proxy appends the address it was reached from, so the entry `hops`
-    from the right is what the outermost trusted proxy saw. Everything left of
-    it the caller wrote, and could have made up: reading the leftmost entry
-    would hand every request a fresh bucket for the price of a header. Fewer
-    entries than hops means the request did not come through those proxies,
-    and the peer is all there is.
-    """
-    entries = [e.strip() for line in forwarded_for for e in line.split(",") if e.strip()]
-    if hops == 0 or len(entries) < hops:
-        return peer or "unknown"
-    return entries[-hops]
-
-
 INTERVAL_ENV = "FLOTTA_RECONCILE_INTERVAL_S"
 
 
@@ -975,6 +949,15 @@ def create_app(
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 
+            if is_embed_host(token):
+                # The embed host's token (FLOTTA-288) is for the embed service's
+                # public routes and no route here, `/api/me` included: it is
+                # held alone, so it would only ever pass a route needing no scope.
+                raise HTTPException(
+                    status_code=403,
+                    detail="an embed:ticket token is for the embed service, not the fleet API",
+                )
+
             missing = [s for s in scopes if not token.allows(s)]
             if any_of and len(missing) < len(scopes):
                 missing = []
@@ -1181,7 +1164,7 @@ def create_app(
         """
         if token is None:
             return True
-        if is_governor(token) or is_report_sender(token):
+        if is_governor(token) or is_report_sender(token) or is_embed_host(token):
             # The hosted product's billing credential is the default org's and
             # unconfined, so it looks like the operator's. It is not one: it
             # may read and set orgs' limits (FLOTTA-183) and suspend and resume
@@ -1726,12 +1709,18 @@ def create_app(
     # which can do this and nothing else (`control/test_govern.py`).
 
     def _limits_view(store: Any, org: Any) -> dict[str, Any]:
+        from flotta.embed.config import effective_caps, stored_caps
+
         counts = store.org_counts(org.id)
         limits = {kind: org.limit(kind) for kind in LIMIT_KINDS}
         return {
             "org": org.id,
             "limits": limits,
             "counts": counts,
+            # What its plan caps for its embeds (FLOTTA-288): as set, and as
+            # its embeds run, with the defaults filled in.
+            "embed_caps": stored_caps(org.embed_caps),
+            "embed_caps_effective": effective_caps(org.embed_caps),
             # Over, not at: a limit lowered below what the org already holds.
             # Nothing is taken away; the next one is refused.
             "over": {
@@ -1786,6 +1775,41 @@ def create_app(
                 org_id,
                 token.subject if token is not None else "the operator",
                 {kind: org.limit(kind) for kind in LIMIT_KINDS},
+            )
+            return _limits_view(store, org)
+        finally:
+            store.close()
+
+    @app.put("/api/orgs/{org_id}/embed-caps")
+    def put_org_embed_caps(
+        org_id: str, body: dict[str, Any], token: Token | None = needs_limits_write
+    ) -> Any:
+        """Set what an org's plan caps for its embeds (FLOTTA-288):
+        `{"daily_turns": 300, "badge_locked": true, "kb_chunks": null}`.
+
+        A cap left out is kept and `null` takes the default. Who may: as for
+        its limits, the operator or the hosted product's billing. Answers the
+        limits view, which carries the caps.
+        """
+        from flotta.embed.config import InvalidEmbed, checked_caps, stored_caps
+
+        if not (_is_operator(token) or (token is not None and is_governor(token))):
+            raise HTTPException(
+                status_code=403,
+                detail="only the fleet's operator, or its billing, may set an org's embed caps",
+            )
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            try:
+                org = store.set_org_embed_caps(org_id, checked_caps(dict(body)))
+            except InvalidEmbed as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            _log.info(
+                "embed caps of %s set by %s: %s",
+                org_id,
+                token.subject if token is not None else "the operator",
+                stored_caps(org.embed_caps),
             )
             return _limits_view(store, org)
         finally:
@@ -5103,6 +5127,262 @@ def create_app(
                 {"tool": tool.id, "name": tool.name, "by": token.subject if token else "operator"},
             )
             return {"removed": tool.id}
+        finally:
+            store.close()
+
+    # -- embeds (FLOTTA-288, `flotta.embed`) -----------------------------------
+    #
+    # An agency puts one of its agents on a client's website. These routes are
+    # the agency's: its settings, key, sites and what visitors said. The routes
+    # a visitor's widget reaches are the embed service's (`flotta.embed.public`),
+    # never this process's. A client's people manage no embed: a 403 once the
+    # box is theirs to see, the tenant 404 otherwise.
+
+    def _embed_box(store: Any, token: Token | None, box_id: str) -> Any:
+        box = _scoped_box(store, token, box_id)
+        if token is not None and (token.client is not None or subject_box(token.subject)):
+            raise HTTPException(status_code=403, detail="an embed is managed by the agency")
+        return box
+
+    def _embed_view(store: Any, box: Any) -> dict[str, Any]:
+        from flotta.embed.config import DEFAULT_ACCENT, effective_caps
+
+        embed = store.embed_for_box(box.id)
+        org = store.get_org(box.org)
+        caps = effective_caps(org.embed_caps if org is not None else None)
+        key = store.embed_key(box.id)
+        meta = store.meta_for_box(box.id)
+        enabled = embed is not None and embed.enabled
+        serving = enabled and store.embed_serving(box)
+        badge = embed.badge if embed is not None else True
+        return {
+            "box_id": box.id,
+            "exists": embed is not None,
+            "enabled": enabled,
+            # Before it exists, what it would start with: the agent's
+            # instructions as Flotta last wrote them, for the agency to edit.
+            "public_prompt": (
+                embed.public_prompt
+                if embed is not None
+                else ((meta.instructions if meta is not None else None) or "")
+            ),
+            "greeting": embed.greeting if embed is not None else "",
+            "starters": list(embed.starters) if embed is not None else [],
+            "title": embed.title if embed is not None else _embed_title(box, meta),
+            "accent": embed.accent if embed is not None else DEFAULT_ACCENT,
+            "position": embed.position if embed is not None else "right",
+            "badge": badge,
+            "badge_locked": bool(caps["badge_locked"]),
+            "badge_shown": bool(caps["badge_locked"]) or badge,
+            "key": key.public_key if key is not None else None,
+            "key_created_at": key.created_at if key is not None else None,
+            "origins": store.embed_origins(box.id) if embed is not None else [],
+            "serving": serving,
+            # On, and refused by the plan: kept, never deleted, until the plan
+            # has room again (FLOTTA-288's "oldest keep serving").
+            "paused_by_plan": enabled and not serving,
+            "caps": caps,
+            "created_at": embed.created_at if embed is not None else None,
+            "updated_at": embed.updated_at if embed is not None else None,
+        }
+
+    def _embed_title(box: Any, meta: Any) -> str:
+        from flotta.embed.config import TITLE_MAX
+
+        name = (meta.display_name if meta is not None else None) or box.name.split("--")[0]
+        return name[:TITLE_MAX]
+
+    def _embed_conversation_view(conversation: Any) -> dict[str, Any]:
+        # Never `address_hash`: it is the store's, for rate limits.
+        return {
+            "id": conversation.id,
+            "visitor_id": conversation.visitor_id,
+            "origin": conversation.origin,
+            "page_url": conversation.page_url,
+            "started_at": conversation.started_at,
+            "last_at": conversation.last_at,
+            "turns": conversation.turn_count,
+        }
+
+    @app.get("/api/boxes/{box_id}/embed")
+    def get_box_embed(box_id: str, token: Token | None = needs_read) -> Any:
+        """An agent's embed: its settings, key, sites, and whether it is serving."""
+        store = store_factory()
+        try:
+            return {"embed": _embed_view(store, _embed_box(store, token, box_id))}
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/embed")
+    def put_box_embed(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
+        """Change an agent's embed: `{"enabled": true, "title": "...", ...}`.
+
+        A setting left out is kept (`flotta.embed.config.checked_changes`).
+        Turning it on is counted against the org's `embeds` limit, a 402 when
+        there is no room (or no limit set, except for the default org), and
+        gives it its first key.
+        """
+        from flotta.embed.config import InvalidEmbed, checked_changes
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                changes = checked_changes(body)
+            except InvalidEmbed as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            before = store.embed_for_box(box.id)
+            meta = store.meta_for_box(box.id)
+            if before is None and "title" not in changes:
+                changes["title"] = _embed_title(box, meta)
+            embed = store.put_embed(
+                box.id,
+                changes,
+                default_prompt=(meta.instructions if meta is not None else None) or "",
+            )
+            was = before is not None and before.enabled
+            kind = (
+                "embed_enabled"
+                if embed.enabled and not was
+                else "embed_disabled"
+                if was and not embed.enabled
+                else "embed_changed"
+            )
+            store.add_event(
+                "box",
+                box.id,
+                kind,
+                {"by": token.subject if token else "operator", "fields": sorted(changes)},
+            )
+            return {"embed": _embed_view(store, box)}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/embed/keys")
+    def rotate_box_embed_key(box_id: str, token: Token | None = needs_write) -> Any:
+        """A new public key for an agent's embed. The old snippet stops working
+        at once: every page still naming the old key is refused."""
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                key = store.rotate_embed_key(box.id)
+            except UnknownEntityError as exc:
+                raise HTTPException(
+                    status_code=409, detail="this agent has no embed yet; turn it on first"
+                ) from exc
+            store.add_event(
+                "box", box.id, "embed_key_rotated", {"by": token.subject if token else "operator"}
+            )
+            return {"key": key.public_key, "key_created_at": key.created_at}
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/embed/origins")
+    def put_box_embed_origins(
+        box_id: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """Replace the sites an agent's embed may be shown on:
+        `{"origins": ["https://www.example.com"]}`. Exact scheme, host and
+        port; https, except http://localhost and http://127.0.0.1."""
+        from flotta.embed.config import InvalidEmbed, checked_origins
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                origins = checked_origins(body.get("origins"))
+            except InvalidEmbed as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                kept = store.set_embed_origins(box.id, origins)
+            except UnknownEntityError as exc:
+                raise HTTPException(
+                    status_code=409, detail="this agent has no embed yet; turn it on first"
+                ) from exc
+            store.add_event(
+                "box",
+                box.id,
+                "embed_origins_set",
+                {"by": token.subject if token else "operator", "count": len(kept)},
+            )
+            return {"origins": kept}
+        finally:
+            store.close()
+
+    @app.get("/api/boxes/{box_id}/embed/conversations")
+    def list_box_embed_conversations(
+        box_id: str,
+        limit: int = 25,
+        before: str | None = None,
+        token: Token | None = needs_read,
+    ) -> Any:
+        """What visitors said to an agent's embed, most recently active first.
+        `before` is the last id of the page shown; `next` is the next page's."""
+        if not 1 <= limit <= 100:
+            raise HTTPException(status_code=422, detail="limit is 1 to 100")
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            found = store.embed_conversations(box.id, limit=limit, before=before)
+            return {
+                "conversations": [_embed_conversation_view(c) for c in found],
+                "next": found[-1].id if len(found) == limit else None,
+            }
+        finally:
+            store.close()
+
+    @app.get("/api/boxes/{box_id}/embed/conversations/{conversation_id}")
+    def get_box_embed_conversation(
+        box_id: str, conversation_id: str, token: Token | None = needs_read
+    ) -> Any:
+        """One visitor conversation and its messages. Another agent's is a 404."""
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            conversation = store.embed_conversation(box.id, conversation_id)
+            if conversation is None:
+                raise HTTPException(status_code=404, detail=f"no conversation {conversation_id!r}")
+            return {
+                "conversation": _embed_conversation_view(conversation),
+                "messages": [
+                    {
+                        "id": m.id,
+                        "role": m.role,
+                        "text": m.text,
+                        "citations": m.citations,
+                        "created_at": m.created_at,
+                        "turn_id": m.turn_id,
+                    }
+                    for m in store.embed_messages(box.id, conversation.id)
+                ],
+            }
+        finally:
+            store.close()
+
+    @app.delete("/api/boxes/{box_id}/embed/conversations/{conversation_id}")
+    def delete_box_embed_conversation(
+        box_id: str, conversation_id: str, token: Token | None = needs_write
+    ) -> Any:
+        """Delete a visitor conversation and its messages, for good."""
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if not store.delete_embed_conversation(box.id, conversation_id):
+                raise HTTPException(status_code=404, detail=f"no conversation {conversation_id!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "embed_conversation_deleted",
+                {"by": token.subject if token else "operator"},
+            )
+            return {"deleted": conversation_id}
         finally:
             store.close()
 

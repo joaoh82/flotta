@@ -1569,6 +1569,103 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX box_tools_box ON box_tools (box_id, created_at)",
         ),
     ),
+    Migration(
+        52,
+        "embeds: an agent on a client's website, its key, sites, visitors and caps",
+        # FLOTTA-288 (`flotta.embed`). One `box_embeds` row is an agent's embed:
+        # what a visitor sees and the prompt it answers with. `enabled_at` is
+        # when it was last turned on, the order the "oldest keep serving" rule
+        # reads when an org holds more embeds than its plan. `embed_keys` holds
+        # the public key a snippet names (an identifier, not a secret); one is
+        # active at a time and a rotation revokes it. `embed_origins` is the
+        # allowlist. `embed_conversations` and `embed_messages` are what
+        # visitors said and were told; every row carries `box_id`, so every
+        # read is scoped by the agent, and `address_hash` is a salted hash,
+        # never an address. `embed_rate` is a fixed-window counter shared by
+        # every embed-service instance through the store (per key, per visitor).
+        # No references to `boxes`, as `box_tools` has none; `purge_org` and a
+        # teardown remove them by box.
+        (
+            """
+            CREATE TABLE box_embeds (
+                box_id          TEXT PRIMARY KEY,
+                enabled         INTEGER NOT NULL DEFAULT 0,
+                enabled_at      TEXT,
+                public_prompt   TEXT NOT NULL DEFAULT '',
+                greeting        TEXT NOT NULL DEFAULT '',
+                starters_json   TEXT NOT NULL DEFAULT '[]',
+                title           TEXT NOT NULL DEFAULT '',
+                accent          TEXT NOT NULL DEFAULT '#111827',
+                position        TEXT NOT NULL DEFAULT 'right',
+                badge           INTEGER NOT NULL DEFAULT 1,
+                model_override  TEXT,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE embed_keys (
+                id          TEXT PRIMARY KEY,
+                box_id      TEXT NOT NULL,
+                public_key  TEXT NOT NULL UNIQUE,
+                created_at  TEXT NOT NULL,
+                revoked_at  TEXT
+            )
+            """,
+            "CREATE INDEX embed_keys_box ON embed_keys (box_id)",
+            """
+            CREATE TABLE embed_origins (
+                box_id      TEXT NOT NULL,
+                origin      TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (box_id, origin)
+            )
+            """,
+            """
+            CREATE TABLE embed_conversations (
+                id            TEXT PRIMARY KEY,
+                box_id        TEXT NOT NULL,
+                visitor_id    TEXT NOT NULL,
+                origin        TEXT NOT NULL,
+                page_url      TEXT NOT NULL DEFAULT '',
+                started_at    TEXT NOT NULL,
+                last_at       TEXT NOT NULL,
+                turn_count    INTEGER NOT NULL DEFAULT 0,
+                address_hash  TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX embed_conversations_box ON embed_conversations (box_id, last_at)",
+            "CREATE INDEX embed_conversations_last ON embed_conversations (last_at)",
+            """
+            CREATE TABLE embed_messages (
+                id               TEXT PRIMARY KEY,
+                box_id           TEXT NOT NULL,
+                conversation_id  TEXT NOT NULL,
+                visitor_id       TEXT NOT NULL,
+                role             TEXT NOT NULL,
+                text             TEXT NOT NULL,
+                citations_json   TEXT NOT NULL DEFAULT '[]',
+                created_at       TEXT NOT NULL,
+                turn_id          TEXT
+            )
+            """,
+            "CREATE INDEX embed_messages_conversation "
+            "ON embed_messages (conversation_id, created_at)",
+            "CREATE INDEX embed_messages_box ON embed_messages (box_id, role, created_at)",
+            "CREATE INDEX embed_messages_visitor "
+            "ON embed_messages (box_id, visitor_id, created_at)",
+            """
+            CREATE TABLE embed_rate (
+                bucket        TEXT NOT NULL,
+                window_start  TEXT NOT NULL,
+                hits          INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (bucket, window_start)
+            )
+            """,
+            "ALTER TABLE orgs ADD COLUMN max_embeds INTEGER",
+            "ALTER TABLE orgs ADD COLUMN embed_caps TEXT",
+        ),
+    ),
 )
 
 

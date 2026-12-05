@@ -63,6 +63,8 @@ GOVERN_ROUTES = frozenset(
         ("GET", "/api/orgs/{org_id}/usage"),
         # Checkout and the first paid invoice, so the funnel joins the sign-up.
         ("POST", "/api/orgs/{org_id}/funnel"),
+        # FLOTTA-288: what an org's plan caps for its embeds, beside its limits.
+        ("PUT", "/api/orgs/{org_id}/embed-caps"),
     }
 )
 #: What any valid credential may ask about itself: who it is and what it holds.
@@ -191,10 +193,10 @@ def test_a_governing_token_reaches_no_route_but_its_own(api, fleet, method, path
 def test_a_governing_token_reads_and_sets_any_orgs_limits(api, fleet):
     answer = api.put("/api/orgs/agency-x/limits", headers=GOVERNOR, json={"clients": 1})
     assert answer.status_code == 200, answer.text
-    assert answer.json()["limits"] == {"clients": 1, "seats": None, "agents": None}
+    assert answer.json()["limits"] == {"clients": 1, "seats": None, "agents": None, "embeds": None}
     read = api.get("/api/orgs/agency-x/limits", headers=GOVERNOR).json()
-    assert read["counts"] == {"clients": 1, "seats": 1, "agents": 1}
-    assert read["over"] == {"clients": False, "seats": False, "agents": False}
+    assert read["counts"] == {"clients": 1, "seats": 1, "agents": 1, "embeds": 0}
+    assert read["over"] == {"clients": False, "seats": False, "agents": False, "embeds": False}
 
 
 def test_a_governing_token_is_not_the_operator(api):
