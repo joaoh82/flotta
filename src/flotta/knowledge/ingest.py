@@ -144,7 +144,7 @@ async def run_source(
 ) -> str:
     """Read one claimed source, and say how it ended: `ready`, `error`,
     `paused` or `gone`."""
-    from flotta.store import LimitReachedError
+    from flotta.store import KbPassage, LimitReachedError
 
     def look(s: Any) -> tuple[Any, Any]:
         box = s.get_box(source.box_id)
@@ -174,6 +174,9 @@ async def run_source(
         max_pages = max(1, min(int(asked), limits["crawl_pages"]))
         kept: list[str] = []
         finished = False
+        # A start page that failed for a moment (a timeout, a server error)
+        # led to none of the pages it links to: they were not seen, not gone.
+        start_failed = False
         try:
             kwargs: dict[str, Any] = {"sleep": sleep}
             if interval_s is not None:
@@ -181,7 +184,15 @@ async def run_source(
             async for page in crawl(
                 fetcher, source.url, options=source.options, max_pages=max_pages, **kwargs
             ):
-                cut = recut(page.text, page.title) if page.status == "indexed" else []
+                if page.url == source.url and page.status == "error" and page.note not in GONE:
+                    start_failed = True
+                # Cut from the page's own blocks, its headings included: its
+                # text is kept for reading, not to be parsed again as Markdown.
+                cut = (
+                    [KbPassage(p.title, p.text) for p in passages(page.title, page.blocks)]
+                    if page.status == "indexed"
+                    else []
+                )
                 text = page.text
 
                 def put(s: Any, page: Any = page, cut: list[Any] = cut, text: str = text) -> str:
@@ -212,7 +223,7 @@ async def run_source(
         except (CrawlFailed, CrawlRefused) as exc:
             await finish(status="error", error=str(exc))
             return "error"
-        if finished:
+        if finished and not start_failed:
             # Pages the site no longer has go, with their passages.
             await asyncio.to_thread(
                 _in_store, store_factory, lambda s: s.drop_kb_docs(source.id, keep=kept)

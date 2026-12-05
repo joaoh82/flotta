@@ -151,3 +151,27 @@ def test_crawl_options_are_checked_and_paths_filtered():
     for bad in ({"max_pages": 0}, {"max_pages": "x"}, {"include": "/docs"}, {"include": [1]}):
         with pytest.raises(InvalidKnowledge):
             checked_options(bad)
+
+
+def _encrypted(data: bytes, *, user_password: str) -> bytes:
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
+    writer.encrypt(user_password=user_password, owner_password="owner", algorithm="RC4-128")
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def test_a_pdf_that_opens_without_a_password_is_read_and_one_that_asks_is_not(pdf_bytes):
+    plain = pdf_bytes(["Refunds\nWithin 30 days."])
+    # Only printing or copying restricted: anyone can open it, so it is read.
+    _, docs = extract_file(_encrypted(plain, user_password=""), "a.pdf")
+    assert "Within 30 days." in docs[0].text
+    with pytest.raises(InvalidKnowledge, match="password"):
+        extract_file(_encrypted(plain, user_password="secret"), "a.pdf")
+
+
+def test_a_malformed_pdf_is_refused_not_an_error():
+    with pytest.raises(InvalidKnowledge, match="could not be read"):
+        extract_file(b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\n", "a.pdf")

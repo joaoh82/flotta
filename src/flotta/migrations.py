@@ -948,7 +948,6 @@ def _api_keys() -> tuple[str, ...]:
     )
 
 
-#: Every migration, in order. Append only.
 def _knowledge(postgres: bool) -> tuple[str, ...]:
     """Migration 53's statements (FLOTTA-290): the same tables on both
     engines, with each engine's own full-text index and binary type.
@@ -1055,6 +1054,7 @@ def _knowledge(postgres: bool) -> tuple[str, ...]:
     )
 
 
+#: Every migration, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,

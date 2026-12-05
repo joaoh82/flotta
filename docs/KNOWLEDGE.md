@@ -20,7 +20,7 @@ Reads need `fleet:read`, changes `fleet:write`.
 | --- | --- |
 | `GET /api/boxes/<agent>/knowledge` | Its sources, what they hold (`used`: sources, pages, passages as `chunks`, `embedded`, `bytes` of files) and its plan's `caps`. |
 | `POST /api/boxes/<agent>/knowledge/urls` | Crawl a site: `{"url", "max_pages"?, "include"?, "exclude"?}`. 202, `queued`. |
-| `POST /api/boxes/<agent>/knowledge/files` | Upload one file, as multipart field `file`. 202, its passages kept and waiting to be embedded. |
+| `POST /api/boxes/<agent>/knowledge/files` | Upload one file, as multipart field `file`, with a `Content-Length` (a body without one is refused with 411, since its size could not be checked before it was read). 202, its passages kept and waiting to be embedded. |
 | `GET /api/boxes/<agent>/knowledge/<source>` | One source and its pages, each `indexed`, `skipped` or `error`, with a `note` saying why and `thin` for a page with little text. |
 | `POST /api/boxes/<agent>/knowledge/<source>/reindex` | Read it again. 409 while the loop is reading it. |
 | `DELETE /api/boxes/<agent>/knowledge/<source>` | Remove it, its pages and its passages. |

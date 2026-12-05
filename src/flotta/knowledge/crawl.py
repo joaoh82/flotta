@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import re
 import urllib.robotparser
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from flotta.knowledge.config import (
     MAX_CRAWL_DELAY_S,
@@ -49,7 +50,8 @@ MAX_SITEMAPS = 5
 FETCHES_PER_PAGE = 3
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_LOC = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+_LOC = re.compile(r"<loc>\s*(<!\[CDATA\[[^\]]*\]\]>|[^<\s]+)\s*</loc>", re.IGNORECASE)
+_CDATA = re.compile(r"^<!\[CDATA\[\s*(.*?)\s*\]\]>$", re.DOTALL)
 
 
 class CrawlRefused(Exception):
@@ -68,6 +70,18 @@ class Fetched:
     content_type: str
     body: bytes
     too_large: bool
+
+
+def _on_site(start: str, url: str) -> str:
+    """`url` as the crawl keeps it: normalised, and on an `https` site, a
+    same-site `http` link taken as the `https` page it is. Every request is
+    `https` (the webhook rules), so the `http` address could only fail."""
+    target = normalise_url(url)
+    parts = urlsplit(target)
+    if parts.scheme == "http" and urlsplit(start).scheme == "https" and same_site(start, target):
+        netloc = parts.netloc[:-3] if parts.port == 80 else parts.netloc
+        target = urlunsplit(("https", netloc, parts.path, parts.query, ""))
+    return target
 
 
 def same_site(a: str, b: str) -> bool:
@@ -189,7 +203,9 @@ class CrawledPage:
 
     @property
     def text(self) -> str:
-        return "\n\n".join(b.text for b in self.blocks)
+        """The page's text as kept: headings marked as Markdown's, as a file's
+        are (`extract.Doc.text`), so what is kept still says where they were."""
+        return "\n\n".join(("#" * b.level + " " if b.level else "") + b.text for b in self.blocks)
 
     @property
     def content_hash(self) -> str:
@@ -257,7 +273,12 @@ async def _sitemap_pages(
         if fetched.status != 200 or fetched.too_large:
             continue
         text = _decoded(fetched)
-        found = [normalise_url(urljoin(url, loc)) for loc in _LOC.findall(text)]
+        # A sitemap is XML: `&amp;` in an address is `&`, and an address may
+        # be wrapped in CDATA.
+        found = [
+            _on_site(start, urljoin(url, html.unescape(_CDATA.sub(r"\1", loc))))
+            for loc in _LOC.findall(text)
+        ]
         if "<sitemapindex" in text.lower():
             queue.extend(found)
             continue
@@ -331,7 +352,7 @@ async def crawl(
             for link in page.links:
                 if urlsplit(link).scheme not in ("http", "https"):
                     continue
-                target = normalise_url(link)
+                target = _on_site(start, link)
                 if target not in seen and same_site(start, target):
                     seen.add(target)
                     queue.append((target, depth + 1))

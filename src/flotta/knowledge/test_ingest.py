@@ -191,3 +191,40 @@ def test_the_loop_survives_a_source_that_fails(fleet, site):
     with fleet() as store:
         after = store.kb_source(source.box_id, source.id)
     assert after.status == "error" and "RuntimeError" in after.error
+
+
+def test_a_crawled_page_is_cut_under_its_headings(fleet, site, embedder):
+    # Its headings name its passages, and a `#` line in its code is text,
+    # not a heading: the passages come from the page, not from its text.
+    site.html(
+        "/",
+        "<title>Shop</title><h1>Pricing</h1><h2>Refunds</h2>"
+        f"{PARAGRAPH}<pre># install\npip x</pre>",
+    )
+    source = _add_site(fleet, site.base + "/")
+    outcome, _ = _run(fleet, embedder)
+    assert outcome == "ready"
+    with fleet() as store:
+        rows = store._conn.execute(
+            "SELECT title, text FROM kb_chunks WHERE source_id = ? ORDER BY ord", (source.id,)
+        ).fetchall()
+    assert [r["title"] for r in rows] == ["Shop > Pricing > Refunds"]
+    assert "# install" in rows[0]["text"]
+
+
+def test_a_start_page_that_fails_for_a_moment_drops_nothing(fleet, site, embedder):
+    site.html("/", f'<a href="/a">A</a>{PARAGRAPH}')
+    site.html("/a", f"<h1>A</h1>{PARAGRAPH}")
+    source = _add_site(fleet, site.base + "/")
+    _run(fleet, embedder)
+    # Down for a moment: the pages it links to were not seen this time, which
+    # is not the same as gone.
+    site.html("/", "down", status=503)
+    _reindex(fleet, source)
+    _run(fleet, embedder)
+    with fleet() as store:
+        assert store.kb_source(source.box_id, source.id).pages == 2
+        assert sorted(d.url.removeprefix(site.base) for d in store.kb_docs(source.id)) == [
+            "/",
+            "/a",
+        ]

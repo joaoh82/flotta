@@ -5574,7 +5574,12 @@ def create_app(
         box, limits = await asyncio.to_thread(scope)
         cap = limits["kb_file_mb"] * 1024 * 1024
         declared = request.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > cap + 64 * 1024:
+        if not declared.isdigit():
+            # The parser spools a file part to disk whatever its size, so a
+            # body with no length (chunked) would be read whole before the
+            # cap below could refuse it.
+            raise HTTPException(status_code=411, detail="an upload says its Content-Length")
+        if int(declared) > cap + 64 * 1024:
             raise HTTPException(
                 status_code=413, detail=f"a file is at most {limits['kb_file_mb']} MB"
             )
@@ -5692,9 +5697,12 @@ def create_app(
                     doc_id: recut(text, title)
                     for doc_id, title, _page, text in store.kb_doc_texts(source.id)
                 }
-                store.replace_kb_chunks(
+                # Checked again where the passages are replaced: the loop may
+                # have claimed it since the read above.
+                if not store.replace_kb_chunks(
                     box.id, source.id, cut, max_chunks=_kb_caps(store, box)["kb_chunks"]
-                )
+                ):
+                    raise HTTPException(status_code=409, detail="this source is being read now")
             again = store.requeue_kb_source(
                 box.id, source.id, job="crawl" if source.kind == "url" else "embed"
             )

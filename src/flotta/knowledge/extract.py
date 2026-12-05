@@ -118,11 +118,23 @@ def _pdf(data: bytes, name: str) -> list[Doc]:
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            raise InvalidKnowledge("this PDF is protected by a password")
+            # Encrypted with an empty password is a PDF that only restricts
+            # printing or copying, and opens for anyone: it is read. One that
+            # asks for a password to open is not.
+            try:
+                opened = bool(reader.decrypt(""))
+            except Exception:  # noqa: BLE001 - an unsupported cipher is a refusal too
+                opened = False
+            if not opened:
+                raise InvalidKnowledge("this PDF is protected by a password")
         pages = reader.pages
         count = len(pages)
+    except InvalidKnowledge:
+        raise
     except PdfReadError as exc:
         raise InvalidKnowledge(f"this PDF could not be read: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - a malformed file fails in many ways
+        raise InvalidKnowledge(f"this PDF could not be read: {type(exc).__name__}") from exc
     if count > MAX_PDF_PAGES:
         raise InvalidKnowledge(f"this PDF has {count} pages; at most {MAX_PDF_PAGES} are read")
     title = name

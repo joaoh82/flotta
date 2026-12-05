@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from flotta.gateway.fake import fake_vector
-from flotta.store import KbPassage, KbSourceExists, LimitReachedError
+from flotta.store import KbPassage, KbSourceExists, LimitReachedError, UnknownEntityError
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -211,3 +211,56 @@ def test_purging_a_closed_org_removes_every_row_of_its_knowledge(store):
     if not store.is_postgres:
         held = store._conn.execute("SELECT COUNT(*) AS n FROM kb_fts").fetchone()["n"]
         assert held == store._conn.execute("SELECT COUNT(*) AS n FROM kb_chunks").fetchone()["n"]
+
+
+def test_a_file_is_not_cut_again_while_the_loop_holds_it(store):
+    box = _box(store)
+    source = _file(store, box, [("One", "First words.")])
+    assert store.claim_kb_source(now=NOW, stale_s=60).id == source.id
+    again = {source.id: [KbPassage("Help", "Other words.")]}
+    assert store.replace_kb_chunks(box.id, source.id, again, max_chunks=100) is False
+    assert [t for _, _, t in store.kb_chunks_to_embed(source.id, limit=10)] == ["First words."]
+
+
+def test_a_page_for_a_source_deleted_meanwhile_is_not_kept(store):
+    box = _box(store)
+    source = store.add_kb_url_source(
+        box.id, url="https://a.example/", options={}, max_sources=5, now=NOW
+    )
+    store.delete_kb_source(box.id, source.id)
+    with pytest.raises(UnknownEntityError):
+        store.put_kb_page(
+            source.id,
+            url="https://a.example/",
+            title="A",
+            text="Words.",
+            content_hash="h",
+            status="indexed",
+            note="",
+            thin=False,
+            passages=[KbPassage("A", "Words.")],
+            max_chunks=100,
+        )
+    assert store.kb_usage(box.id)["chunks"] == 0
+
+
+def test_a_long_crawl_keeps_its_claim_with_each_page(store):
+    box = _box(store)
+    source = store.add_kb_url_source(
+        box.id, url="https://a.example/", options={}, max_sources=5, now=NOW
+    )
+    store.claim_kb_source(now=NOW, stale_s=60)
+    store.put_kb_page(
+        source.id,
+        url="https://a.example/",
+        title="A",
+        text="Words.",
+        content_hash="h",
+        status="indexed",
+        note="",
+        thin=False,
+        passages=[KbPassage("A", "Words.")],
+        max_chunks=100,
+        now=NOW + timedelta(seconds=100),
+    )
+    assert store.claim_kb_source(now=NOW + timedelta(seconds=120), stale_s=60) is None

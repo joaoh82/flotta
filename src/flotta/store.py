@@ -6590,8 +6590,7 @@ class FleetStore:
             (box_id,),
         ).fetchone()
         chunks = self._conn.execute(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(embedded), 0) AS e "
-            "FROM kb_chunks WHERE box_id = ?",
+            "SELECT COUNT(*) AS n, COALESCE(SUM(embedded), 0) AS e FROM kb_chunks WHERE box_id = ?",
             (box_id,),
         ).fetchone()
         return {
@@ -6902,7 +6901,18 @@ class FleetStore:
         source = self._kb_source_by_id(source_id)
         if source is None:
             raise UnknownEntityError(f"no knowledge source {source_id!r}")
+        # The loop is still at it: a crawl longer than the stale window is not
+        # a process that died holding it (`claim_kb_source`). Its own write,
+        # before the guard, so no lock on `kb_sources` is held under it.
+        self._conn.execute(
+            "UPDATE kb_sources SET claimed_at = ? WHERE id = ? AND status = 'crawling'",
+            (moment, source_id),
+        )
         with self._conn.transaction(guard="kb_chunks"):
+            # Again under the guard: a source deleted since the read above
+            # would otherwise be given rows nothing can reach or delete.
+            if self._kb_source_by_id(source_id) is None:
+                raise UnknownEntityError(f"no knowledge source {source_id!r}")
             old = self._conn.execute(
                 "SELECT id, content_hash, status FROM kb_docs WHERE source_id = ? AND url = ?",
                 (source_id, url),
@@ -6973,12 +6983,21 @@ class FleetStore:
         *,
         max_chunks: int,
         now: datetime | None = None,
-    ) -> None:
+    ) -> bool:
         """A source's passages, cut again from its kept text (a file indexed
-        again). All of them wait for embedding."""
+        again). All of them wait for embedding. False, with nothing changed,
+        while the loop holds the source (`crawling`).
+
+        Both tables are guarded, in `add_kb_file_source`'s order: this writes
+        `kb_sources` (the recount) after `kb_chunks`, and a guard on
+        `kb_chunks` alone deadlocks on Postgres against a delete or an upload
+        that holds `kb_sources` and waits for `kb_chunks`."""
         moment = _instant(now or datetime.now(UTC))
         adding = sum(len(p) for p in passages_by_doc.values())
-        with self._conn.transaction(guard="kb_chunks"):
+        with self._conn.transaction(guard=("kb_sources", "kb_chunks")):
+            current = self.kb_source(box_id, source_id)
+            if current is None or current.status == "crawling":
+                return False
             held = self._kb_chunk_count(box_id) - int(
                 self._conn.execute(
                     "SELECT COUNT(*) AS n FROM kb_chunks WHERE source_id = ?", (source_id,)
@@ -6991,6 +7010,7 @@ class FleetStore:
             for doc_id, passages in passages_by_doc.items():
                 self._insert_kb_chunks(doc_id, source_id, box_id, passages, now=moment)
             self._recount_kb_source(source_id)
+        return True
 
     def kb_chunks_to_embed(self, source_id: str, *, limit: int) -> list[tuple[str, str, str]]:
         """`(chunk id, title, text)` of a source's passages with no embedding yet."""

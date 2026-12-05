@@ -221,3 +221,24 @@ def test_a_page_past_2_mb_is_not_kept():
     fetcher = _fetcher(handler, {"shop.example": [["93.184.216.34"]]})
     pages = _crawl(fetcher, "https://shop.example/")
     assert pages[0].status == "error" and "2 MB" in pages[0].note
+
+
+def test_a_sitemaps_addresses_are_read_as_xml(site):
+    locs = (
+        f"<url><loc>{site.base}/p?a=1&amp;b=2</loc></url>"
+        f"<url><loc><![CDATA[{site.base}/q]]></loc></url>"
+    )
+    site.text("/sitemap.xml", f"<urlset>{locs}</urlset>", "application/xml")
+    site.html("/", BODY)
+    site.html("/q", BODY)
+    _crawl(site, site.base + "/")
+    assert "/p?a=1&b=2" in site.paths() and "/q" in site.paths()
+
+
+def test_a_same_site_http_link_is_taken_as_https():
+    from flotta.knowledge.crawl import _on_site
+
+    assert _on_site("https://a.example/", "http://a.example/x") == "https://a.example/x"
+    assert _on_site("https://a.example/", "http://a.example:80/x") == "https://a.example/x"
+    assert _on_site("https://a.example/", "http://b.example/x") == "http://b.example/x"
+    assert _on_site("http://127.0.0.1:9/", "http://127.0.0.1:9/x") == "http://127.0.0.1:9/x"
