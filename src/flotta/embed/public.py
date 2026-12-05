@@ -108,23 +108,8 @@ def open_session(raw: str | None, *, key: str, now: datetime | None = None) -> E
         ) from exc
 
 
-def public_router(
-    *,
-    store_factory: Callable[[], Any],
-    signing_key: str,
-    trusted_proxy_hops: int = 0,
-    env: Mapping[str, str] | None = None,
-    clock: Callable[[], datetime] | None = None,
-) -> APIRouter:
-    """The public embed routes, for the embed service to mount.
-
-    `signing_key` is required: a session is a signature, and an embed service
-    with no key could neither mint nor check one. `clock` is for tests.
-    """
-    if not signing_key:
-        raise ValueError("the embed service needs the fleet's signing key")
-    now = clock or (lambda: datetime.now(UTC))
-    router = APIRouter()
+def host_check(signing_key: str) -> Callable[..., None]:
+    """The dependency every public embed route takes: the embed host's token."""
 
     def host(authorization: str | None = Header(default=None)) -> None:
         """The embed host's token, holding `embed:ticket`, or a refusal.
@@ -152,7 +137,27 @@ def public_router(
                 detail=f"token for {token.subject!r} lacks scope(s): {SCOPE_EMBED_TICKET}",
             )
 
-    needs_host = Depends(host)
+    return host
+
+
+def public_router(
+    *,
+    store_factory: Callable[[], Any],
+    signing_key: str,
+    trusted_proxy_hops: int = 0,
+    env: Mapping[str, str] | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> APIRouter:
+    """The public embed routes, for the embed service to mount.
+
+    `signing_key` is required: a session is a signature, and an embed service
+    with no key could neither mint nor check one. `clock` is for tests.
+    """
+    if not signing_key:
+        raise ValueError("the embed service needs the fleet's signing key")
+    now = clock or (lambda: datetime.now(UTC))
+    router = APIRouter()
+    needs_host = Depends(host_check(signing_key))
 
     @router.post("/api/embed/session")
     def open_embed_session(request: Request, body: dict[str, Any], _host: None = needs_host) -> Any:
@@ -245,6 +250,7 @@ def public_router(
                 client=box.client,
                 key=signing_key,
                 now=int(moment.timestamp()),
+                embed_key=found.id,
             )
             return {
                 "session": session,

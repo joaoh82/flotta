@@ -179,6 +179,15 @@ BOX_ROUTES = [
         SCOPE_FLEET_WRITE,
         None,
     ),
+    ("GET", "/api/boxes/{b}/embed/skills", SCOPE_FLEET_READ, None),
+    ("POST", "/api/boxes/{b}/embed/skills/import", SCOPE_FLEET_WRITE, None),
+    (
+        "PUT",
+        "/api/boxes/{b}/embed/skills/refunds",
+        SCOPE_FLEET_WRITE,
+        {"instructions": "Refunds take five days."},
+    ),
+    ("DELETE", "/api/boxes/{b}/embed/skills/refunds", SCOPE_FLEET_WRITE, None),
     ("GET", "/api/boxes/{b}/knowledge", SCOPE_FLEET_READ, None),
     ("POST", "/api/boxes/{b}/knowledge/urls", SCOPE_FLEET_WRITE, {"url": "https://a.example"}),
     ("POST", "/api/boxes/{b}/knowledge/files", SCOPE_FLEET_WRITE, None),
@@ -314,7 +323,8 @@ def test_every_box_route_is_here(api):
             .replace("/a-000000000000", "/{approval_id}")
             .replace("/tl-000000000000", "/{tool_id}")
             .replace("/ec-000000000000000000000000", "/{conversation_id}")
-            .replace("/ks-000000000000000000000000", "/{source_id}"),
+            .replace("/ks-000000000000000000000000", "/{source_id}")
+            .replace("/skills/refunds", "/skills/{name}"),
         )
         for method, path, _, _ in BOX_ROUTES
     }

@@ -57,7 +57,8 @@ import os
 import re
 import secrets
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -981,6 +982,8 @@ PURGED_BY_BOX = (
     "embed_origins",
     "embed_conversations",
     "embed_messages",
+    "embed_turns",
+    "embed_skills",
     "kb_chunks",
     "kb_docs",
     "kb_sources",
@@ -1497,6 +1500,8 @@ class Usage:
     estimated: bool = False
     cost_reported: bool = False
     requested_model: str | None = None
+    #: The embed turn the call was part of (FLOTTA-289), never a run as well.
+    embed_turn_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1785,10 +1790,61 @@ class EmbedMessage:
     created_at: str
     #: The turn that answered, once the embed service records turns (FLOTTA-289).
     turn_id: str | None = None
+    #: An answer the visitor stopped, or lost, part-way: what had arrived.
+    interrupted: bool = False
 
 
 #: Who speaks in an embed conversation.
 EMBED_ROLES = ("visitor", "assistant")
+
+#: Where a visitor turn is (FLOTTA-289). `queued` and `running` are in flight;
+#: the rest are where a turn ended: answered, stopped part-way, cancelled,
+#: given up on in the queue (`busy`) or failed (`error_code` says why).
+EMBED_TURN_IN_FLIGHT = ("queued", "running")
+EMBED_TURN_ENDS = ("done", "interrupted", "cancelled", "busy", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedTurn:
+    """One visitor turn, from the moment it was queued (`flotta.embed.runtime`)."""
+
+    id: str
+    box_id: str
+    conversation_id: str
+    status: str
+    enqueued_at: str
+    started_at: str | None
+    finished_at: str | None
+    error_code: str | None
+    #: Its model calls summed, once their rows have settled; `None` until then.
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    cost_eur_nano: int | None = None
+
+
+class EmbedTurnInProgress(RuntimeError):
+    """A conversation already has a turn queued or running."""
+
+    def __init__(self, turn_id: str) -> None:
+        super().__init__(f"turn {turn_id} is still in progress")
+        self.turn_id = turn_id
+
+
+#: Where an embed's skill came from: read off the agent, or written by the agency.
+EMBED_SKILL_SOURCES = ("agent", "agency")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedSkill:
+    """An instruction-only skill a visitor's turn is given: text, never code."""
+
+    box_id: str
+    name: str
+    description: str
+    instructions: str
+    source: str
+    created_at: str
+    updated_at: str
 
 
 class KbSourceExists(StoreError):
@@ -5580,6 +5636,15 @@ class FleetStore:
             valid_from=row["valid_from"],
         )
 
+    def _embed_turn_for_call(self, box_id: str, named: str | None) -> str | None:
+        """`named` if it is one of `box_id`'s embed turns, else `None`."""
+        if not named:
+            return None
+        row = self._conn.execute(
+            "SELECT id FROM embed_turns WHERE id = ? AND box_id = ?", (named, box_id)
+        ).fetchone()
+        return str(row["id"]) if row else None
+
     def record_usage(
         self,
         box_id: str,
@@ -5598,6 +5663,7 @@ class FleetStore:
         estimated: bool = False,
         reported_cost_nano: int | None = None,
         requested_model: str | None = None,
+        embed_turn_id: str | None = None,
         now: datetime | None = None,
     ) -> Usage:
         """Write one model call to the ledger, with its cost settled now.
@@ -5634,9 +5700,15 @@ class FleetStore:
             raise ValueError(f"key_scope must be one of {sorted(KEY_SCOPES)}, got {key_scope!r}")
         box = self._get_box_or_raise(box_id)
         moment = now or datetime.now(UTC)
-        run_id = self._run_for_call(
-            box.id, run_id, moment - timedelta(milliseconds=max(0, latency_ms or 0))
-        )
+        # A visitor's turn on the embed service is the call's own, never an
+        # agent's live run (FLOTTA-289): only one of this box's turns counts.
+        embed_turn_id = self._embed_turn_for_call(box.id, embed_turn_id)
+        if embed_turn_id is not None:
+            run_id = None
+        else:
+            run_id = self._run_for_call(
+                box.id, run_id, moment - timedelta(milliseconds=max(0, latency_ms or 0))
+            )
         price = self.price_of(model, at=moment)
         currency = None if price is None else price.currency
         upstream_cost: int | None
@@ -5670,8 +5742,9 @@ class FleetStore:
             "INSERT INTO usage (id, org_id, client_id, box_id, kind, model, upstream, key_scope, "
             "tokens_in, tokens_out, tokens_cached, latency_ms, currency, upstream_cost_nano, "
             "eur_per_usd, cost_eur_nano, run_id, at, idempotency_key, status, estimated, "
-            "cost_reported, requested_model, billed) "
-            "VALUES (?, ?, ?, ?, 'model', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "cost_reported, requested_model, billed, embed_turn_id) "
+            "VALUES (?, ?, ?, ?, 'model', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?) "
             "ON CONFLICT (box_id, idempotency_key) DO NOTHING",
             (
                 f"u-{uuid.uuid4().hex}",
@@ -5697,6 +5770,7 @@ class FleetStore:
                 1 if reported_cost_nano else 0,
                 requested_model,
                 billed,
+                embed_turn_id,
             ),
         )
         row = self._conn.execute(
@@ -5727,6 +5801,7 @@ class FleetStore:
             estimated=bool(row["estimated"]),
             cost_reported=bool(row["cost_reported"]),
             requested_model=row["requested_model"],
+            embed_turn_id=row["embed_turn_id"],
         )
 
     def record_machine_usage(
@@ -6382,6 +6457,7 @@ class FleetStore:
         *,
         citations: Sequence[dict[str, Any]] = (),
         turn_id: str | None = None,
+        interrupted: bool = False,
         now: datetime | None = None,
     ) -> EmbedMessage:
         """Record one message of `conversation`. A visitor's counts as a turn.
@@ -6397,7 +6473,8 @@ class FleetStore:
         mid = f"em-{uuid.uuid4().hex[:16]}"
         self._conn.execute(
             "INSERT INTO embed_messages (id, box_id, conversation_id, visitor_id, role, "
-            "text, citations_json, created_at, turn_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "text, citations_json, created_at, turn_id, interrupted) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 mid,
                 conversation.box_id,
@@ -6408,6 +6485,7 @@ class FleetStore:
                 json.dumps(list(citations)),
                 at,
                 turn_id,
+                1 if interrupted else 0,
             ),
         )
         self._conn.execute(
@@ -6416,7 +6494,22 @@ class FleetStore:
             (at, 1 if role == "visitor" else 0, conversation.id, conversation.box_id),
         )
         return EmbedMessage(
-            mid, conversation.box_id, conversation.id, role, text, list(citations), at, turn_id
+            mid,
+            conversation.box_id,
+            conversation.id,
+            role,
+            text,
+            list(citations),
+            at,
+            turn_id,
+            interrupted,
+        )
+
+    def mark_embed_message_interrupted(self, box_id: str, message_id: str) -> None:
+        """An answer that was stopped as it was recorded (FLOTTA-289)."""
+        self._conn.execute(
+            "UPDATE embed_messages SET interrupted = 1 WHERE id = ? AND box_id = ?",
+            (message_id, box_id),
         )
 
     def embed_messages(self, box_id: str, conversation_id: str) -> list[EmbedMessage]:
@@ -6432,10 +6525,11 @@ class FleetStore:
         if self.embed_conversation(box_id, conversation_id) is None:
             return False
         with self._conn.transaction(guard="embed_conversations"):
-            self._conn.execute(
-                "DELETE FROM embed_messages WHERE box_id = ? AND conversation_id = ?",
-                (box_id, conversation_id),
-            )
+            for table in ("embed_messages", "embed_turns"):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE box_id = ? AND conversation_id = ?",
+                    (box_id, conversation_id),
+                )
             self._conn.execute(
                 "DELETE FROM embed_conversations WHERE box_id = ? AND id = ?",
                 (box_id, conversation_id),
@@ -6507,6 +6601,11 @@ class FleetStore:
                     f"conversation_id IN ({stale}) OR created_at < ?",
                     (cutoff, cutoff),
                 ),
+                (
+                    "embed_turns",
+                    f"conversation_id IN ({stale}) OR enqueued_at < ?",
+                    (cutoff, cutoff),
+                ),
                 ("embed_conversations", "last_at < ?", (cutoff,)),
                 ("embed_rate", "window_start < ?", (old_rates,)),
             ):
@@ -6518,10 +6617,367 @@ class FleetStore:
                     counts[table] = int(n)
         return counts
 
+    # -- embed turns (FLOTTA-289, `flotta.embed.runtime`) -------------------------
+    #
+    # The queue every embed-service instance shares. A turn is queued, waits
+    # until it is the oldest of its embed's and the embed has a free place,
+    # runs, and ends. Each move reads and writes under one lock per embed: a
+    # Postgres advisory lock on the agent, so two embeds never wait on each
+    # other, and SQLite's write lock, which is the whole file's anyway.
+
+    @contextmanager
+    def _embed_queue(self, box_id: str) -> Iterator[None]:
+        """A transaction holding `box_id`'s queue until it ends."""
+        with self._conn.transaction(guard=None if self.is_postgres else "embed_turns"):
+            if self.is_postgres:
+                self._conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))", (f"embed_turns:{box_id}",)
+                )
+            yield
+
+    @staticmethod
+    def _embed_turn(row: Any) -> EmbedTurn:
+        return EmbedTurn(
+            id=row["id"],
+            box_id=row["box_id"],
+            conversation_id=row["conversation_id"],
+            status=row["status"],
+            enqueued_at=row["enqueued_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            error_code=row["error_code"],
+            tokens_in=row["tokens_in"],
+            tokens_out=row["tokens_out"],
+            cost_eur_nano=row["cost_eur_nano"],
+        )
+
+    def embed_turn(self, turn_id: str) -> EmbedTurn | None:
+        row = self._conn.execute("SELECT * FROM embed_turns WHERE id = ?", (turn_id,)).fetchone()
+        return self._embed_turn(row) if row else None
+
+    def embed_turns_of(self, box_id: str, conversation_id: str) -> list[EmbedTurn]:
+        """A conversation's turns, oldest first. Another agent's are none."""
+        rows = self._conn.execute(
+            "SELECT * FROM embed_turns WHERE box_id = ? AND conversation_id = ? "
+            "ORDER BY enqueued_at, id",
+            (box_id, conversation_id),
+        ).fetchall()
+        return [self._embed_turn(r) for r in rows]
+
+    def enqueue_embed_turn(
+        self,
+        conversation: EmbedConversation,
+        *,
+        stale_after_s: float,
+        now: datetime | None = None,
+    ) -> EmbedTurn:
+        """Queue a turn in `conversation`, or `EmbedTurnInProgress` if one is
+        queued or running. One left over from an instance that died, older than
+        `stale_after_s`, is ended first (`failed` or `busy`, `timeout`), so a
+        crash never holds a conversation shut for longer than that."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        at = _instant(moment)
+        stale = _instant(moment - timedelta(seconds=stale_after_s))
+        turn_id = f"et-{uuid.uuid4().hex[:24]}"
+        with self._embed_queue(conversation.box_id):
+            rows = self._conn.execute(
+                "SELECT id, status, enqueued_at, started_at FROM embed_turns "
+                "WHERE box_id = ? AND conversation_id = ? AND status IN ('queued', 'running')",
+                (conversation.box_id, conversation.id),
+            ).fetchall()
+            for row in rows:
+                if (row["started_at"] or row["enqueued_at"]) >= stale:
+                    raise EmbedTurnInProgress(row["id"])
+                self._conn.execute(
+                    "UPDATE embed_turns SET status = ?, error_code = 'timeout', finished_at = ? "
+                    "WHERE id = ?",
+                    ("failed" if row["status"] == "running" else "busy", at, row["id"]),
+                )
+            self._conn.execute(
+                "INSERT INTO embed_turns (id, box_id, conversation_id, status, enqueued_at) "
+                "VALUES (?, ?, ?, 'queued', ?)",
+                (turn_id, conversation.box_id, conversation.id, at),
+            )
+        return EmbedTurn(
+            turn_id, conversation.box_id, conversation.id, "queued", at, None, None, None
+        )
+
+    def try_start_embed_turn(
+        self, turn_id: str, *, cap: int, now: datetime | None = None
+    ) -> tuple[str, int]:
+        """Start `turn_id` if it may run now: `(status, position)`.
+
+        It may when the turns running and the turns of its embed queued before
+        it are fewer than `cap`: there is room for it and for each of them.
+        Any instance may ask for any turn, since all of it is in the store.
+        `position` is how many of the embed's turns are queued
+        ahead of it; `status` is `running` when it started, `queued` when it
+        waits, and where it ended otherwise (`cancelled`, say), or `gone`.
+        """
+        row = self._conn.execute(
+            "SELECT box_id FROM embed_turns WHERE id = ?", (turn_id,)
+        ).fetchone()
+        if row is None:
+            return "gone", 0
+        box_id = row["box_id"]
+        at = _instant((now or datetime.now(UTC)).astimezone(UTC))
+        with self._embed_queue(box_id):
+            mine = self._conn.execute(
+                "SELECT status, enqueued_at FROM embed_turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if mine is None:
+                return "gone", 0
+            if mine["status"] != "queued":
+                return mine["status"], 0
+            ahead = self._count_of(
+                "SELECT COUNT(*) AS n FROM embed_turns WHERE box_id = ? AND status = 'queued' "
+                "AND (enqueued_at < ? OR (enqueued_at = ? AND id < ?))",
+                (box_id, mine["enqueued_at"], mine["enqueued_at"], turn_id),
+            )
+            running = self._count_of(
+                "SELECT COUNT(*) AS n FROM embed_turns WHERE box_id = ? AND status = 'running'",
+                (box_id,),
+            )
+            # Room for it and for every turn queued before it: those keep
+            # their places, and none has to have started first, so a burst
+            # starts together rather than one poll after another.
+            if running + ahead >= cap:
+                return "queued", ahead
+            # Again in the update, so the reaper, which does not take this lock,
+            # cannot have its `busy` turned back into `running`.
+            self._conn.execute(
+                "UPDATE embed_turns SET status = 'running', started_at = ? "
+                "WHERE id = ? AND status = 'queued'",
+                (at, turn_id),
+            )
+            after = self._conn.execute(
+                "SELECT status FROM embed_turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+        return (str(after["status"]) if after is not None else "gone"), 0
+
+    def _count_of(self, sql: str, params: tuple[Any, ...]) -> int:
+        """`SELECT COUNT(*) AS n ...` as an int."""
+        row = self._conn.execute(sql, params).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def finish_embed_turn(
+        self,
+        turn_id: str,
+        status: str,
+        *,
+        error_code: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """End a turn that is still in flight. False if it had already ended,
+        say because the visitor cancelled it or the reaper gave up on it."""
+        if status not in EMBED_TURN_ENDS:
+            raise ValueError(f"a turn ends as one of {', '.join(EMBED_TURN_ENDS)}")
+        at = _instant((now or datetime.now(UTC)).astimezone(UTC))
+        row = self._conn.execute(
+            "SELECT box_id FROM embed_turns WHERE id = ?", (turn_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        with self._embed_queue(row["box_id"]):
+            current = self._conn.execute(
+                "SELECT status FROM embed_turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if current is None or current["status"] not in EMBED_TURN_IN_FLIGHT:
+                return False
+            self._conn.execute(
+                "UPDATE embed_turns SET status = ?, error_code = ?, finished_at = ? "
+                "WHERE id = ? AND status IN ('queued', 'running')",
+                (status, error_code, at, turn_id),
+            )
+            after = self._conn.execute(
+                "SELECT status FROM embed_turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+        return after is not None and after["status"] == status
+
+    def cancel_embed_turn(
+        self,
+        box_id: str,
+        conversation_id: str,
+        turn_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> EmbedTurn | None:
+        """Cancel a turn of this conversation, if it is in flight. The instance
+        running it sees it at its next check and stops. `None` for a turn that
+        is not this conversation's."""
+        row = self._conn.execute(
+            "SELECT * FROM embed_turns WHERE id = ? AND box_id = ? AND conversation_id = ?",
+            (turn_id, box_id, conversation_id),
+        ).fetchone()
+        if row is None:
+            return None
+        self.finish_embed_turn(turn_id, "cancelled", now=now)
+        return self.embed_turn(turn_id)
+
+    def embed_turn_status(self, turn_id: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT status FROM embed_turns WHERE id = ?", (turn_id,)
+        ).fetchone()
+        return str(row["status"]) if row else None
+
+    def reap_embed_turns(
+        self, *, running_s: float, queued_s: float, now: datetime | None = None
+    ) -> dict[str, int]:
+        """End turns nobody is serving any more: running longer than
+        `running_s` (`failed`, `timeout`), or queued longer than `queued_s`
+        (`busy`). An instance that dies mid-turn leaves both behind."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        at = _instant(moment)
+        counts: dict[str, int] = {}
+        with self._conn.transaction(guard="embed_turns"):
+            for status, ended, column, after in (
+                ("running", "failed", "started_at", running_s),
+                ("queued", "busy", "enqueued_at", queued_s),
+            ):
+                cutoff = _instant(moment - timedelta(seconds=after))
+                n = self._count_of(
+                    f"SELECT COUNT(*) AS n FROM embed_turns WHERE status = ? AND {column} < ?",
+                    (status, cutoff),
+                )
+                if n:
+                    self._conn.execute(
+                        "UPDATE embed_turns SET status = ?, error_code = 'timeout', "
+                        f"finished_at = ? WHERE status = ? AND {column} < ?",
+                        (ended, at, status, cutoff),
+                    )
+                    counts[ended] = int(n)
+        return counts
+
+    def embed_turn_usage(self, turn_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """What each turn's model calls used, from the ledger: `calls`,
+        `tokens_in`, `tokens_out`, and `cost_eur_nano` (`None` if a call had no
+        price). A turn with no calls yet is not in the answer."""
+        out: dict[str, dict[str, Any]] = {}
+        ids = list(dict.fromkeys(turn_ids))
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            rows = self._conn.execute(
+                "SELECT embed_turn_id, COUNT(*) AS calls, SUM(tokens_in) AS tin, "
+                "SUM(tokens_out) AS tout, SUM(cost_eur_nano) AS cost, "
+                "COUNT(cost_eur_nano) AS priced FROM usage "
+                f"WHERE embed_turn_id IN ({','.join('?' * len(chunk))}) GROUP BY embed_turn_id",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                calls = int(row["calls"])
+                out[row["embed_turn_id"]] = {
+                    "calls": calls,
+                    "tokens_in": int(row["tin"] or 0),
+                    "tokens_out": int(row["tout"] or 0),
+                    "cost_eur_nano": (
+                        int(row["cost"] or 0) if int(row["priced"]) == calls else None
+                    ),
+                }
+        return out
+
+    def settle_embed_turns(self, *, after_s: float, now: datetime | None = None) -> int:
+        """Write their calls' totals on turns that ended more than `after_s`
+        ago, by when every row the gateway owed them is written."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = _instant(moment - timedelta(seconds=after_s))
+        rows = self._conn.execute(
+            "SELECT id FROM embed_turns WHERE settled = 0 AND finished_at IS NOT NULL "
+            "AND finished_at < ? ORDER BY finished_at LIMIT 500",
+            (cutoff,),
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        if not ids:
+            return 0
+        used = self.embed_turn_usage(ids)
+        for turn_id in ids:
+            found = used.get(turn_id, {"tokens_in": 0, "tokens_out": 0, "cost_eur_nano": 0})
+            self._conn.execute(
+                "UPDATE embed_turns SET tokens_in = ?, tokens_out = ?, cost_eur_nano = ?, "
+                "settled = 1 WHERE id = ?",
+                (found["tokens_in"], found["tokens_out"], found["cost_eur_nano"], turn_id),
+            )
+        return len(ids)
+
+    # -- an embed's skills -----------------------------------------------------------
+
+    @staticmethod
+    def _embed_skill(row: Any) -> EmbedSkill:
+        return EmbedSkill(
+            box_id=row["box_id"],
+            name=row["name"],
+            description=row["description"],
+            instructions=row["instructions"],
+            source=row["source"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def embed_skills(self, box_id: str) -> list[EmbedSkill]:
+        rows = self._conn.execute(
+            "SELECT * FROM embed_skills WHERE box_id = ? ORDER BY name", (box_id,)
+        ).fetchall()
+        return [self._embed_skill(r) for r in rows]
+
+    def put_embed_skill(
+        self,
+        box_id: str,
+        name: str,
+        *,
+        description: str,
+        instructions: str,
+        source: str,
+        limit: int,
+        now: datetime | None = None,
+    ) -> EmbedSkill:
+        """Write one skill, replacing one of the same name. Refuses
+        (`ToolLimitError`) a new one past `limit`."""
+        if source not in EMBED_SKILL_SOURCES:
+            raise ValueError(f"source is one of {', '.join(EMBED_SKILL_SOURCES)}")
+        at = _instant(now) if now is not None else _utcnow()
+        with self._conn.transaction(guard="embed_skills"):
+            existing = self._conn.execute(
+                "SELECT created_at FROM embed_skills WHERE box_id = ? AND name = ?",
+                (box_id, name),
+            ).fetchone()
+            if existing is None:
+                count = self._count_of(
+                    "SELECT COUNT(*) AS n FROM embed_skills WHERE box_id = ?", (box_id,)
+                )
+                if count >= limit:
+                    raise ToolLimitError(f"an embed keeps at most {limit} skills")
+                self._conn.execute(
+                    "INSERT INTO embed_skills (box_id, name, description, instructions, source, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (box_id, name, description, instructions, source, at, at),
+                )
+                created = at
+            else:
+                self._conn.execute(
+                    "UPDATE embed_skills SET description = ?, instructions = ?, source = ?, "
+                    "updated_at = ? WHERE box_id = ? AND name = ?",
+                    (description, instructions, source, at, box_id, name),
+                )
+                created = existing["created_at"]
+        return EmbedSkill(box_id, name, description, instructions, source, created, at)
+
+    def remove_embed_skill(self, box_id: str, name: str) -> bool:
+        with self._conn.transaction(guard="embed_skills"):
+            found = self._conn.execute(
+                "SELECT 1 FROM embed_skills WHERE box_id = ? AND name = ?", (box_id, name)
+            ).fetchone()
+            if found is None:
+                return False
+            self._conn.execute(
+                "DELETE FROM embed_skills WHERE box_id = ? AND name = ?", (box_id, name)
+            )
+        return True
+
     def _forget_embed(self, box_id: str) -> None:
         """Every row of an agent's embed. The caller holds the transaction."""
         for table in (
             "embed_messages",
+            "embed_turns",
+            "embed_skills",
             "embed_conversations",
             "embed_origins",
             "embed_keys",
@@ -11045,6 +11501,7 @@ def _embed_message_from_row(row: db.Row) -> EmbedMessage:
         citations=[c for c in citations if isinstance(c, dict)],
         created_at=row["created_at"],
         turn_id=row["turn_id"],
+        interrupted=bool(row["interrupted"]),
     )
 
 

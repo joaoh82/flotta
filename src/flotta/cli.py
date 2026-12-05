@@ -2323,6 +2323,45 @@ def upgrade(
 
 
 @app.command()
+def embed(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address"),
+    port: int = typer.Option(8190, "--port", help="Bind port"),
+    fake_upstream: bool = typer.Option(
+        False,
+        "--fake-upstream",
+        help="Embed visitors' questions with the stand-in model, for $0. Loopback only.",
+    ),
+) -> None:
+    """Run the embed service: visitors' sessions and turns, and nothing else.
+
+    Its own process, so a busy client website never slows the console. It
+    needs the control plane's `FLOTTA_SIGNING_KEY` and store, and reaches
+    models through the gateway at `FLOTTA_GATEWAY_URL` (FLOTTA-289).
+    """
+    _serve_embed(host, port, fake_upstream=fake_upstream)
+
+
+def _serve_embed(host: str, port: int, *, fake_upstream: bool) -> None:
+    try:
+        from flotta.embed.app import serve as serve_embed
+    except ImportError as exc:
+        typer.secho(
+            "the embed service needs the control extra: `uv sync --extra control`",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2) from exc
+    transport = _fake_architect(host) if fake_upstream else None
+    typer.secho(
+        f"embed service on http://{host}:{port}  ·  fleet state in "
+        f"{describe_store(store_target(None))}",
+        fg=typer.colors.BRIGHT_BLACK,
+        err=True,
+    )
+    serve_embed(host=host, port=port, embedder_transport=transport)
+
+
+@app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address"),
     port: int = typer.Option(8080, "--port", help="Bind port"),
@@ -2346,7 +2385,13 @@ def serve(
     remembers. Bind loopback and tunnel in, or set
     `FLOTTA_CONTROL_ALLOW_INSECURE_BIND=1` if the port is only reachable on a
     network you own.
+
+    With `FLOTTA_EMBED_SERVICE=1` it runs the embed service instead (`flotta
+    embed`), and none of the control plane: one image, two services (FLOTTA-289).
     """
+    if (os.environ.get("FLOTTA_EMBED_SERVICE") or "").strip() == "1":
+        _serve_embed(host, port, fake_upstream=fake_upstream)
+        return
     try:
         from flotta.control import InsecureBindError, check_bind
     except ImportError as exc:
@@ -2617,6 +2662,9 @@ def gateway(
             FLEET_KEY_ENV: "fake",
             "FLOTTA_MODELS": FAKE_MODEL,
         }
+        # A made-up price needs a rate to become euros, as `_fake_architect`
+        # says; without one every local call, and a visitor turn's cost, is blank.
+        env.setdefault("FLOTTA_EUR_PER_USD", "1")
         app_ = create_gateway(
             transport=FakeUpstream(chunk_delay_s=0.2), env=env, price_source=lambda: [FAKE_PRICE]
         )

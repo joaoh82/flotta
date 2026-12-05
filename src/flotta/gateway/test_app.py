@@ -1265,3 +1265,63 @@ def test_without_tools_the_fake_model_says_what_it_always_said():
         {"model": "fake/model", "messages": [{"role": "user", "content": "refund"}]}
     )
     assert response.json()["choices"][0]["message"]["content"] == "Hello from the fake upstream"
+
+
+# -- an embed turn (FLOTTA-289) --------------------------------------------------------
+
+
+def _embed_turn(path, box="b-one"):
+    with FleetStore(path) as fleet:
+        org = fleet.get_org("studio-nord")
+        if org is not None and org.limit("embeds") is None:
+            fleet.set_org_limits("studio-nord", {"embeds": 5})
+        if fleet.embed_for_box(box) is None:
+            fleet.put_embed(box, {"enabled": True})
+        conversation = fleet.open_embed_conversation(
+            box, visitor_id="visitor-0123456789ab", origin="https://a.example"
+        )
+        return fleet.enqueue_embed_turn(conversation, stale_after_s=90).id
+
+
+def _turn_token(turn, box="b-one"):
+    return mint(
+        subject=box_subject(box),
+        scopes={SCOPE_MODEL_CALL},
+        key=SIGNING_KEY,
+        org="studio-nord",
+        client="acme",
+        turn=turn,
+    )
+
+
+def test_a_call_minted_for_an_embed_turn_is_on_that_turn_and_no_run(path, upstream):
+    turn = _embed_turn(path)
+    run = _queued_run(path)
+    headers = {**_auth(_turn_token(turn)), "X-Flotta-Embed-Turn": turn, "X-Flotta-Run": run}
+    with _client(path, upstream) as client:
+        assert client.post("/v1/chat/completions", json=CALL, headers=headers).status_code == 200
+    row = _rows(path)[0]
+    assert (row["embed_turn_id"], row["run_id"]) == (turn, None)
+    assert "x-flotta-embed-turn" not in upstream.requests[0].headers
+
+
+def test_the_turn_header_is_ignored_without_the_embed_claim(path, upstream):
+    """An agent's own token names no turn, so it cannot put a call on one."""
+    turn = _embed_turn(path)
+    with _client(path, upstream) as client:
+        client.post(
+            "/v1/chat/completions", json=CALL, headers={**_auth(), "X-Flotta-Embed-Turn": turn}
+        )
+    assert _rows(path)[0]["embed_turn_id"] is None
+
+
+def test_the_turn_header_must_name_the_turn_the_token_was_minted_for(path, upstream):
+    mine, other = _embed_turn(path), _embed_turn(path)
+    with _client(path, upstream) as client:
+        client.post(
+            "/v1/chat/completions",
+            json=CALL,
+            headers={**_auth(_turn_token(mine)), "X-Flotta-Embed-Turn": other},
+        )
+        client.post("/v1/chat/completions", json=CALL, headers=_auth(_turn_token(mine)))
+    assert [r["embed_turn_id"] for r in _rows(path)] == [None, None]

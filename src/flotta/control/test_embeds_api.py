@@ -229,6 +229,119 @@ def test_conversations_are_listed_read_and_deleted(api, fleet):
     assert other.status_code == 404
 
 
+def test_a_conversation_shows_each_turn_and_what_it_cost(api, fleet):
+    """FLOTTA-289: every model call of a turn is on it, read live from the
+    ledger, and an answer cut short says so."""
+    from decimal import Decimal
+
+    from flotta.gateway.fake import FAKE_MODEL, FAKE_PRICE
+
+    _limit(api, 1)
+    api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    with FleetStore(fleet) as store:
+        store.refresh_prices([FAKE_PRICE])
+        box = store.get_box_by_name(BOX)
+        c = store.open_embed_conversation(
+            box.id, visitor_id="visitor-0000000000000001", origin="https://shop.example"
+        )
+        turn = store.enqueue_embed_turn(c, stale_after_s=90)
+        store.try_start_embed_turn(turn.id, cap=5)
+        store.add_embed_message(c, "visitor", "hours?", turn_id=turn.id)
+        for key in ("a", "b"):
+            store.record_usage(
+                box.id,
+                model=FAKE_MODEL,
+                upstream="custom",
+                tokens_in=1_000_000,
+                tokens_out=0,
+                idempotency_key=key,
+                eur_per_usd=Decimal("1"),
+                embed_turn_id=turn.id,
+            )
+        store.add_embed_message(c, "assistant", "We open", turn_id=turn.id, interrupted=True)
+        store.finish_embed_turn(turn.id, "cancelled", error_code="cancelled")
+
+    one = api.get(f"/api/boxes/{BOX}/embed/conversations/{c.id}", headers=OWNER).json()
+    assert [(t["id"], t["status"], t["calls"]) for t in one["turns"]] == [(turn.id, "cancelled", 2)]
+    assert one["turns"][0]["tokens_in"] == 2_000_000
+    assert one["turns"][0]["cost_eur_nano"] > 0
+    assert one["cost_eur_nano"] == one["turns"][0]["cost_eur_nano"]
+    assert [m["interrupted"] for m in one["messages"]] == [False, True]
+    assert {m["turn_id"] for m in one["messages"]} == {turn.id}
+
+
+# -- an embed's skills (FLOTTA-289) -------------------------------------------------------
+
+
+AGENT_SKILLS = [
+    {"folder": "refunds", "text": "---\nname: refunds\ndescription: Refunds\n---\nFive days."},
+    {"folder": "tone", "text": "---\nname: tone\n---\nBe brief."},
+    {"folder": "deploy", "text": "---\nname: deploy\n---\nDeploy.", "files": ["run.sh"]},
+]
+
+
+@pytest.fixture
+def agent_skills(monkeypatch):
+    """The agent's machine, as `read_agent_skills` would read it."""
+    from flotta import provision
+
+    listed = list(AGENT_SKILLS)
+    calls: list[str] = []
+
+    def read(box_id, *, store, backend=None):
+        calls.append(box_id)
+        return list(listed)
+
+    monkeypatch.setattr(provision, "read_agent_skills", read)
+    return listed, calls
+
+
+def test_importing_keeps_the_text_skills_and_says_why_the_rest_were_not(api, agent_skills):
+    listed, calls = agent_skills
+    answer = api.post(f"/api/boxes/{BOX}/embed/skills/import", headers=OWNER)
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert body["imported"] == ["refunds", "tone"]
+    assert [e["name"] for e in body["excluded"]] == ["deploy"]
+    assert {(k["name"], k["source"]) for k in body["skills"]} == {
+        ("refunds", "agent"),
+        ("tone", "agent"),
+    }
+    assert len(calls) == 1
+
+    # The agency's own text survives an import; a skill gone from the agent goes.
+    edited = api.put(
+        f"/api/boxes/{BOX}/embed/skills/refunds",
+        json={"instructions": "Refunds take a week.", "description": "Ours"},
+        headers=OWNER,
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["source"] == "agency"
+    listed[:] = [s for s in listed if s["folder"] != "tone"]
+    again = api.post(f"/api/boxes/{BOX}/embed/skills/import", headers=OWNER).json()
+    assert again["imported"] == []
+    skills = {k["name"]: k for k in again["skills"]}
+    assert set(skills) == {"refunds"}
+    assert skills["refunds"]["instructions"] == "Refunds take a week."
+    assert any(e["name"] == "refunds" for e in again["excluded"])
+
+
+def test_an_agency_writes_and_removes_a_skill_and_code_is_refused(api):
+    url = f"/api/boxes/{BOX}/embed/skills"
+    assert api.get(url, headers=OWNER).json()["skills"] == []
+    refused = api.put(
+        f"{url}/restart", json={"instructions": "```bash\nreboot\n```"}, headers=OWNER
+    )
+    assert refused.status_code == 422
+    assert api.put(f"{url}/Bad Name", json={"instructions": "x"}, headers=OWNER).status_code == 422
+    assert (
+        api.put(f"{url}/tone", json={"instructions": "Be brief."}, headers=OWNER).status_code == 200
+    )
+    assert [k["name"] for k in api.get(url, headers=OWNER).json()["skills"]] == ["tone"]
+    assert api.delete(f"{url}/tone", headers=OWNER).json() == {"deleted": "tone"}
+    assert api.delete(f"{url}/tone", headers=OWNER).status_code == 404
+
+
 @pytest.mark.parametrize("who", [CLIENT_USER, CLIENT_MEMBER], ids=["client-user", "client-member"])
 def test_a_clients_people_manage_no_embed(api, who):
     for method, path, body in [

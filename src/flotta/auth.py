@@ -142,6 +142,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shlex
 import time
@@ -422,6 +423,9 @@ class Token:
     #: What a ticket's holder may do with the agent's screen: one of
     #: `SCREEN_GRANTS` (FLOTTA-209). Only a ticket says anything else.
     screen: str = SCREEN_NONE
+    #: The embed turn a `model:call` token was minted for, by the embed service
+    #: (FLOTTA-289): the gateway puts the call on that turn, never on a run.
+    turn: str | None = None
 
     def allows(self, scope: str) -> bool:
         return scope in self.scopes
@@ -728,6 +732,7 @@ def mint(
     org: str | None = None,
     client: str | None = None,
     box: str | None = None,
+    turn: str | None = None,
 ) -> str:
     """Issue a token. Refuses an unknown scope rather than carrying it.
 
@@ -803,6 +808,16 @@ def mint(
                 "it names no org, client or box"
             )
 
+    if turn is not None:
+        # The embed claim (FLOTTA-289): a turn is a visitor's, on one agent's
+        # embed, and only a model call is ever part of it.
+        if wanted != {SCOPE_MODEL_CALL} or subject_box(subject) is None:
+            raise AuthError(
+                f"an embed turn is named only on a {SCOPE_MODEL_CALL} token an agent holds"
+            )
+        if not _TURN.fullmatch(turn):
+            raise AuthError("an embed turn id is et- and 24 hex digits")
+
     issued = int(time.time()) if now is None else now
     claims: dict[str, Any] = {
         "v": 1,
@@ -819,6 +834,8 @@ def mint(
         claims["client"] = client.strip()
     if box is not None:
         claims["box"] = box.strip()
+    if turn is not None:
+        claims["turn"] = turn
     payload = _encode(claims)
     return f"{TOKEN_PREFIX}{payload}.{_sign(payload, signing_key)}"
 
@@ -916,6 +933,8 @@ def verify_ticket(
 #: conversation's pauses, short enough that turning an embed off, rotating
 #: its key or suspending its org ends every open session within this.
 EMBED_SESSION_TTL_S = 15 * 60
+#: An embed turn's id (`FleetStore.enqueue_embed_turn`), as a token names it.
+_TURN = re.compile(r"et-[0-9a-f]{24}")
 #: Greppable like a ticket, and distinct. Starts with `TOKEN_PREFIX`, so
 #: `verify` names it rather than reading it as a malformed token.
 EMBED_SESSION_PREFIX = "flotta_embed_"
@@ -941,6 +960,9 @@ class EmbedSession:
     client: str
     issued_at: int
     expires_at: int
+    #: The embed key the session was opened with (FLOTTA-289): a turn is
+    #: refused once it is revoked. `None` in a session minted before that.
+    embed_key: str | None = None
 
 
 def mint_embed_session(
@@ -955,6 +977,7 @@ def mint_embed_session(
     key: str | None = None,
     env: dict[str, str] | None = None,
     now: int | None = None,
+    embed_key: str | None = None,
 ) -> str:
     """A visitor's session, bound to one box, conversation, visitor and site.
 
@@ -975,6 +998,10 @@ def mint_embed_session(
     for claim, value in claims.items():
         if not value or not value.strip():
             raise AuthError(f"an embed session names its {claim}")
+    if embed_key is not None:
+        if not embed_key.strip():
+            raise AuthError("an embed session's key names a key")
+        claims["embed_key"] = embed_key
     issued = int(time.time()) if now is None else now
     payload = _encode({"v": 1, **claims, "iat": issued, "exp": issued + ttl_s})
     return f"{EMBED_SESSION_PREFIX}{payload}.{_sign(_EMBED_SESSION_DOMAIN + payload, signing_key)}"
@@ -1000,10 +1027,14 @@ def verify_embed_session(
         if not isinstance(value, str) or not value.strip():
             raise AuthError(f"malformed embed session: it names no {claim}")
         found[claim] = value
+    embed_key = claims.get("embed_key")
+    if embed_key is not None and (not isinstance(embed_key, str) or not embed_key.strip()):
+        raise AuthError("malformed embed session: its key names nothing")
     return EmbedSession(
         **found,
         issued_at=int(claims.get("iat") or 0),
         expires_at=int(claims["exp"]),
+        embed_key=embed_key,
     )
 
 
@@ -1111,4 +1142,16 @@ def _token_from(claims: dict[str, Any]) -> Token:
         org=tenancy["org"],
         client=tenancy["client"],
         box=tenancy["box"],
+        turn=_turn_claim(claims),
     )
+
+
+def _turn_claim(claims: dict[str, Any]) -> str | None:
+    """A token's embed turn. One that is present and malformed is refused, as
+    a tenancy claim is: read as absent, it would put the call on a run."""
+    if "turn" not in claims:
+        return None
+    value = claims["turn"]
+    if not isinstance(value, str) or not _TURN.fullmatch(value):
+        raise AuthError("malformed token: turn is not an embed turn")
+    return value
