@@ -949,6 +949,112 @@ def _api_keys() -> tuple[str, ...]:
 
 
 #: Every migration, in order. Append only.
+def _knowledge(postgres: bool) -> tuple[str, ...]:
+    """Migration 53's statements (FLOTTA-290): the same tables on both
+    engines, with each engine's own full-text index and binary type.
+
+    SQLite indexes text in an FTS5 table, `kb_fts`, kept in step with
+    `kb_chunks` by the store through `kb_chunks.fts_rowid`. Postgres keeps a
+    generated `tsv` column with a GIN index. An embedding is kept as bytes
+    (`embedding`) wherever it has to be compared in Python. On Postgres with
+    pgvector it goes in `embedding_vec`, a `vector(512)`, and is compared there. The extension is
+    created only where it can be: a Postgres without pgvector still migrates,
+    and searches as SQLite does (`docs/KNOWLEDGE.md`).
+    """
+    blob = "BYTEA" if postgres else "BLOB"
+    tables = (
+        """
+        CREATE TABLE kb_sources (
+            id               TEXT PRIMARY KEY,
+            box_id           TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            name             TEXT NOT NULL DEFAULT '',
+            url              TEXT,
+            status           TEXT NOT NULL DEFAULT 'queued',
+            error            TEXT,
+            options_json     TEXT NOT NULL DEFAULT '{}',
+            pages            INTEGER NOT NULL DEFAULT 0,
+            chunks           INTEGER NOT NULL DEFAULT 0,
+            bytes            INTEGER NOT NULL DEFAULT 0,
+            job              TEXT NOT NULL DEFAULT 'crawl',
+            claimed_at       TEXT,
+            next_try_at      TEXT,
+            last_indexed_at  TEXT,
+            created_at       TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX kb_sources_box ON kb_sources (box_id, created_at)",
+        "CREATE INDEX kb_sources_due ON kb_sources (status, next_try_at)",
+        """
+        CREATE TABLE kb_docs (
+            id            TEXT PRIMARY KEY,
+            source_id     TEXT NOT NULL,
+            box_id        TEXT NOT NULL,
+            url           TEXT,
+            title         TEXT NOT NULL DEFAULT '',
+            page          INTEGER,
+            content_hash  TEXT NOT NULL DEFAULT '',
+            text          TEXT NOT NULL DEFAULT '',
+            status        TEXT NOT NULL DEFAULT 'indexed',
+            note          TEXT NOT NULL DEFAULT '',
+            thin          INTEGER NOT NULL DEFAULT 0,
+            fetched_at    TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX kb_docs_source ON kb_docs (source_id, url)",
+        "CREATE INDEX kb_docs_box ON kb_docs (box_id)",
+        f"""
+        CREATE TABLE kb_chunks (
+            id          TEXT PRIMARY KEY,
+            doc_id      TEXT NOT NULL,
+            source_id   TEXT NOT NULL,
+            box_id      TEXT NOT NULL,
+            ord         INTEGER NOT NULL,
+            title       TEXT NOT NULL DEFAULT '',
+            text        TEXT NOT NULL,
+            embedded    INTEGER NOT NULL DEFAULT 0,
+            embedding   {blob},
+            fts_rowid   INTEGER,
+            created_at  TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX kb_chunks_box ON kb_chunks (box_id, embedded)",
+        "CREATE INDEX kb_chunks_doc ON kb_chunks (doc_id, ord)",
+        "CREATE INDEX kb_chunks_source ON kb_chunks (source_id, embedded)",
+    )
+    if not postgres:
+        return (
+            *tables,
+            # Its own rowid, kept on the chunk: a table's implicit rowid may
+            # change on VACUUM, an FTS5 table's does not.
+            "CREATE VIRTUAL TABLE kb_fts USING fts5("
+            "body, tokenize = 'unicode61 remove_diacritics 2')",
+            "CREATE INDEX kb_chunks_fts ON kb_chunks (fts_rowid)",
+        )
+    return (
+        *tables,
+        "ALTER TABLE kb_chunks ADD COLUMN tsv tsvector "
+        "GENERATED ALWAYS AS (to_tsvector('simple', title || ' ' || text)) STORED",
+        "CREATE INDEX kb_chunks_tsv ON kb_chunks USING gin (tsv)",
+        # In a block of its own, so a server without pgvector, or a role that
+        # may not create it, rolls back only this and migrates the rest.
+        """
+        DO $$
+        BEGIN
+            BEGIN
+                CREATE EXTENSION IF NOT EXISTS vector;
+            EXCEPTION WHEN OTHERS THEN
+                RAISE NOTICE 'pgvector is not available: knowledge vectors are compared in Flotta';
+            END;
+            IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+                EXECUTE 'ALTER TABLE kb_chunks ADD COLUMN embedding_vec vector(512)';
+            END IF;
+        END
+        $$
+        """,
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,
@@ -1665,6 +1771,20 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ALTER TABLE orgs ADD COLUMN max_embeds INTEGER",
             "ALTER TABLE orgs ADD COLUMN embed_caps TEXT",
         ),
+    ),
+    Migration(
+        53,
+        "knowledge base: an agent's sources, their text, and its searchable passages",
+        # FLOTTA-290 (`flotta.knowledge`). `kb_sources` is a site to crawl or a
+        # file that was uploaded, with what the loop does next (`job`) and when
+        # it may try again (`next_try_at`, after an allowance ran out).
+        # `kb_docs` is a page, a file or a PDF page, with its extracted text,
+        # so indexing again never needs the original. `kb_chunks` is a passage
+        # with its embedding. Every row carries `box_id`: a search reads one
+        # agent's knowledge and nothing else. See `_knowledge` for what differs
+        # between the engines.
+        _knowledge(postgres=False),
+        postgres=_knowledge(postgres=True),
     ),
 )
 

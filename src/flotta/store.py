@@ -57,7 +57,7 @@ import os
 import re
 import secrets
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -981,6 +981,9 @@ PURGED_BY_BOX = (
     "embed_origins",
     "embed_conversations",
     "embed_messages",
+    "kb_chunks",
+    "kb_docs",
+    "kb_sources",
     "client_approvers",
     "client_conversations",
     "client_screen_control",
@@ -1037,6 +1040,19 @@ PURGED_BY: dict[str, str] = {
         )
     },
     "users": "user",
+    # SQLite's full-text index of `kb_chunks` and FTS5's own tables behind it
+    # (FLOTTA-290): emptied with the passages, by `fts_rowid`. Postgres has none.
+    **{
+        table: "fts"
+        for table in (
+            "kb_fts",
+            "kb_fts_config",
+            "kb_fts_content",
+            "kb_fts_data",
+            "kb_fts_docsize",
+            "kb_fts_idx",
+        )
+    },
     **{
         table: "global"
         for table in (
@@ -1775,6 +1791,98 @@ class EmbedMessage:
 EMBED_ROLES = ("visitor", "assistant")
 
 
+class KbSourceExists(StoreError):
+    """An agent's knowledge already has a source for this site."""
+
+
+@dataclass(frozen=True, slots=True)
+class KbSource:
+    """A site to crawl or a file uploaded, in an agent's knowledge (FLOTTA-290)."""
+
+    id: str
+    box_id: str
+    kind: str
+    name: str
+    url: str | None
+    status: str
+    error: str | None
+    options: dict[str, Any]
+    pages: int
+    chunks: int
+    bytes: int
+    job: str
+    claimed_at: str | None
+    next_try_at: str | None
+    last_indexed_at: str | None
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class KbDoc:
+    """A page, a file or one page of a PDF, as its source was last read."""
+
+    id: str
+    source_id: str
+    url: str | None
+    title: str
+    page: int | None
+    status: str
+    note: str
+    thin: bool
+    chars: int
+    content_hash: str
+    fetched_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class KbPassage:
+    """A passage to keep: its citation title and its text."""
+
+    title: str
+    text: str
+
+
+def _kb_source_from_row(row: Any) -> KbSource:
+    try:
+        options = json.loads(row["options_json"] or "{}")
+    except ValueError:
+        options = {}
+    return KbSource(
+        id=row["id"],
+        box_id=row["box_id"],
+        kind=row["kind"],
+        name=row["name"],
+        url=row["url"],
+        status=row["status"],
+        error=row["error"],
+        options=options if isinstance(options, dict) else {},
+        pages=int(row["pages"]),
+        chunks=int(row["chunks"]),
+        bytes=int(row["bytes"]),
+        job=row["job"],
+        claimed_at=row["claimed_at"],
+        next_try_at=row["next_try_at"],
+        last_indexed_at=row["last_indexed_at"],
+        created_at=row["created_at"],
+    )
+
+
+def _kb_doc_from_row(row: Any) -> KbDoc:
+    return KbDoc(
+        id=row["id"],
+        source_id=row["source_id"],
+        url=row["url"],
+        title=row["title"],
+        page=row["page"],
+        status=row["status"],
+        note=row["note"],
+        thin=bool(row["thin"]),
+        chars=int(row["chars"]),
+        content_hash=row["content_hash"],
+        fetched_at=row["fetched_at"],
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Topic:
     """Something an org's clients' people ask its agents about (FLOTTA-283)."""
@@ -2462,6 +2570,7 @@ class FleetStore:
                 # stops naming anything, and what its visitors said is deleted
                 # now, not at the org's purge, since nobody can reach it again.
                 self._forget_embed(box_id)
+                self._forget_knowledge(box_id)
         return self._get_box_or_raise(box_id)
 
     def get_box(self, box_id: str) -> Box | None:
@@ -3006,6 +3115,13 @@ class FleetStore:
             tasks = f"SELECT id FROM tasks WHERE org_id = ? OR box_id IN ({boxes})"
             workspaces = f"SELECT id FROM workspaces WHERE box_id IN ({boxes})"
             o: tuple[Any, ...] = (org_id,)
+            if not self.is_postgres:
+                gone(
+                    "kb_fts",
+                    "rowid IN (SELECT fts_rowid FROM kb_chunks "
+                    f"WHERE box_id IN ({boxes}) AND fts_rowid IS NOT NULL)",
+                    o,
+                )
             for table in PURGED_BY_BOX:
                 if table == "box_peer_blocks":
                     gone(table, f"box_id IN ({boxes}) OR peer_id IN ({boxes})", o + o)
@@ -6412,6 +6528,579 @@ class FleetStore:
             "box_embeds",
         ):
             self._conn.execute(f"DELETE FROM {table} WHERE box_id = ?", (box_id,))
+
+    # -- the knowledge base (FLOTTA-290, `flotta.knowledge`) ---------------------
+    #
+    # An agent's sources, the text read from each (`kb_docs`) and its passages
+    # (`kb_chunks`). Every read and write names the agent, so a search can
+    # only ever see the knowledge of the agent it was asked for. On SQLite a
+    # passage's text is also in `kb_fts` (by `fts_rowid`), which every write
+    # here keeps in step; on Postgres the `tsv` column does that by itself.
+
+    _KB_SOURCE_COLUMNS = (
+        "id, box_id, kind, name, url, status, error, options_json, pages, chunks, bytes, "
+        "job, claimed_at, next_try_at, last_indexed_at, created_at"
+    )
+
+    def kb_vectors_in_sql(self) -> bool:
+        """Whether this store compares embeddings itself: Postgres with
+        pgvector, where `kb_chunks.embedding_vec` exists. Else Flotta does."""
+        cached = getattr(self, "_kb_vector", None)
+        if cached is None:
+            cached = bool(
+                self.is_postgres
+                and self._conn.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'kb_chunks' "
+                    "AND column_name = 'embedding_vec' AND to_regtype('vector') IS NOT NULL"
+                ).fetchone()
+            )
+            self._kb_vector = cached
+        return cached
+
+    def kb_sources(self, box_id: str) -> list[KbSource]:
+        rows = self._conn.execute(
+            f"SELECT {self._KB_SOURCE_COLUMNS} FROM kb_sources WHERE box_id = ? "
+            "ORDER BY created_at, id",
+            (box_id,),
+        ).fetchall()
+        return [_kb_source_from_row(r) for r in rows]
+
+    def kb_source(self, box_id: str, source_id: str) -> KbSource | None:
+        row = self._conn.execute(
+            f"SELECT {self._KB_SOURCE_COLUMNS} FROM kb_sources WHERE box_id = ? AND id = ?",
+            (box_id, source_id),
+        ).fetchone()
+        return _kb_source_from_row(row) if row else None
+
+    def _kb_source_by_id(self, source_id: str) -> KbSource | None:
+        row = self._conn.execute(
+            f"SELECT {self._KB_SOURCE_COLUMNS} FROM kb_sources WHERE id = ?", (source_id,)
+        ).fetchone()
+        return _kb_source_from_row(row) if row else None
+
+    def kb_usage(self, box_id: str) -> dict[str, int]:
+        """An agent's knowledge, counted: sources, pages, passages and bytes."""
+        sources = self._conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM kb_sources WHERE box_id = ?",
+            (box_id,),
+        ).fetchone()
+        pages = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM kb_docs WHERE box_id = ? AND status = 'indexed'",
+            (box_id,),
+        ).fetchone()
+        chunks = self._conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(embedded), 0) AS e "
+            "FROM kb_chunks WHERE box_id = ?",
+            (box_id,),
+        ).fetchone()
+        return {
+            "sources": int(sources["n"]),
+            "pages": int(pages["n"]),
+            "chunks": int(chunks["n"]),
+            "embedded": int(chunks["e"]),
+            "bytes": int(sources["b"]),
+        }
+
+    def _kb_room_for_source(self, box_id: str, max_sources: int) -> None:
+        held = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM kb_sources WHERE box_id = ?", (box_id,)
+        ).fetchone()["n"]
+        if held >= max_sources:
+            box = self.get_box(box_id)
+            raise LimitReachedError(box.org if box else "", "kb_sources", max_sources, held)
+
+    def add_kb_url_source(
+        self,
+        box_id: str,
+        *,
+        url: str,
+        options: Mapping[str, Any],
+        max_sources: int,
+        now: datetime | None = None,
+    ) -> KbSource:
+        """A site for the loop to crawl, `queued`. One source per site: the
+        same address again is `KbSourceExists`, since reindexing it is what
+        reads it again. Past `max_sources` it is `LimitReachedError`."""
+        moment = _instant(now or datetime.now(UTC))
+        source_id = f"ks-{uuid.uuid4().hex[:24]}"
+        with self._conn.transaction(guard="kb_sources"):
+            if self.get_box(box_id) is None:
+                raise UnknownEntityError(f"no box {box_id!r}")
+            taken = self._conn.execute(
+                "SELECT id FROM kb_sources WHERE box_id = ? AND kind = 'url' AND url = ?",
+                (box_id, url),
+            ).fetchone()
+            if taken:
+                raise KbSourceExists(f"this agent already has {url} as source {taken['id']}")
+            self._kb_room_for_source(box_id, max_sources)
+            self._conn.execute(
+                "INSERT INTO kb_sources (id, box_id, kind, name, url, status, options_json, "
+                "job, created_at) VALUES (?, ?, 'url', ?, ?, 'queued', ?, 'crawl', ?)",
+                (source_id, box_id, url, url, json.dumps(dict(options), sort_keys=True), moment),
+            )
+        found = self._kb_source_by_id(source_id)
+        assert found is not None
+        return found
+
+    def add_kb_file_source(
+        self,
+        box_id: str,
+        *,
+        name: str,
+        size: int,
+        docs: Sequence[tuple[str, int | None, str, Sequence[KbPassage]]],
+        max_sources: int,
+        max_chunks: int,
+        now: datetime | None = None,
+    ) -> KbSource:
+        """An uploaded file, read already: `docs` is `(title, page, text,
+        passages)` for each document in it. Kept whole or not at all: a file
+        that would pass `max_chunks` is `LimitReachedError`, with nothing kept.
+        Its passages wait for embedding (`job` 'embed')."""
+        moment = _instant(now or datetime.now(UTC))
+        source_id = f"ks-{uuid.uuid4().hex[:24]}"
+        adding = sum(len(d[3]) for d in docs)
+        with self._conn.transaction(guard=("kb_sources", "kb_chunks")):
+            box = self.get_box(box_id)
+            if box is None:
+                raise UnknownEntityError(f"no box {box_id!r}")
+            self._kb_room_for_source(box_id, max_sources)
+            held = self._kb_chunk_count(box_id)
+            if held + adding > max_chunks:
+                raise LimitReachedError(box.org, "kb_chunks", max_chunks, held)
+            self._conn.execute(
+                "INSERT INTO kb_sources (id, box_id, kind, name, status, bytes, job, created_at) "
+                "VALUES (?, ?, 'file', ?, 'queued', ?, 'embed', ?)",
+                (source_id, box_id, name, size, moment),
+            )
+            for title, page, text, passages in docs:
+                doc_id = self._insert_kb_doc(
+                    source_id,
+                    box_id,
+                    url=None,
+                    title=title,
+                    page=page,
+                    text=text,
+                    content_hash=hashlib.sha256(text.encode()).hexdigest(),
+                    status="indexed",
+                    note="",
+                    thin=False,
+                    now=moment,
+                )
+                self._insert_kb_chunks(doc_id, source_id, box_id, passages, now=moment)
+            self._recount_kb_source(source_id)
+        found = self._kb_source_by_id(source_id)
+        assert found is not None
+        return found
+
+    def _kb_chunk_count(self, box_id: str) -> int:
+        return int(
+            self._conn.execute(
+                "SELECT COUNT(*) AS n FROM kb_chunks WHERE box_id = ?", (box_id,)
+            ).fetchone()["n"]
+        )
+
+    def _insert_kb_doc(
+        self,
+        source_id: str,
+        box_id: str,
+        *,
+        url: str | None,
+        title: str,
+        page: int | None,
+        text: str,
+        content_hash: str,
+        status: str,
+        note: str,
+        thin: bool,
+        now: str,
+    ) -> str:
+        doc_id = f"kd-{uuid.uuid4().hex[:24]}"
+        self._conn.execute(
+            "INSERT INTO kb_docs (id, source_id, box_id, url, title, page, content_hash, text, "
+            "status, note, thin, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                doc_id,
+                source_id,
+                box_id,
+                url,
+                title,
+                page,
+                content_hash,
+                text,
+                status,
+                note,
+                1 if thin else 0,
+                now,
+            ),
+        )
+        return doc_id
+
+    def _insert_kb_chunks(
+        self,
+        doc_id: str,
+        source_id: str,
+        box_id: str,
+        passages: Sequence[KbPassage],
+        *,
+        now: str,
+    ) -> None:
+        for ord_, passage in enumerate(passages):
+            fts_rowid = None
+            if not self.is_postgres:
+                fts_rowid = self._conn.execute_returning_id(
+                    "INSERT INTO kb_fts (body) VALUES (?)", (f"{passage.title}\n{passage.text}",)
+                )
+            self._conn.execute(
+                "INSERT INTO kb_chunks (id, doc_id, source_id, box_id, ord, title, text, "
+                "fts_rowid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"kc-{uuid.uuid4().hex[:24]}",
+                    doc_id,
+                    source_id,
+                    box_id,
+                    ord_,
+                    passage.title,
+                    passage.text,
+                    fts_rowid,
+                    now,
+                ),
+            )
+
+    def _delete_kb_chunks(self, where: str, args: tuple[Any, ...]) -> None:
+        """Passages matching `where` on `kb_chunks`, with their full-text rows."""
+        if not self.is_postgres:
+            self._conn.execute(
+                "DELETE FROM kb_fts WHERE rowid IN "
+                f"(SELECT fts_rowid FROM kb_chunks WHERE {where})",
+                args,
+            )
+        self._conn.execute(f"DELETE FROM kb_chunks WHERE {where}", args)
+
+    def _recount_kb_source(self, source_id: str) -> None:
+        self._conn.execute(
+            "UPDATE kb_sources SET "
+            "pages = (SELECT COUNT(*) FROM kb_docs WHERE source_id = ? AND status = 'indexed'), "
+            "chunks = (SELECT COUNT(*) FROM kb_chunks WHERE source_id = ?) WHERE id = ?",
+            (source_id, source_id, source_id),
+        )
+
+    def claim_kb_source(self, *, now: datetime, stale_s: float) -> KbSource | None:
+        """The next source the loop should read, marked `crawling`, or None.
+
+        Due: `queued` and not waiting (`next_try_at`), or `crawling` under a
+        claim older than `stale_s` (the process that claimed it is gone).
+        Only one process gets a source: the claim is made under its guard.
+        """
+        at = _instant(now)
+        stale = _instant(now - timedelta(seconds=stale_s))
+        with self._conn.transaction(guard="kb_sources"):
+            row = self._conn.execute(
+                f"SELECT {self._KB_SOURCE_COLUMNS} FROM kb_sources "
+                "WHERE (status = 'queued' AND (next_try_at IS NULL OR next_try_at <= ?)) "
+                "OR (status = 'crawling' AND claimed_at < ?) "
+                "ORDER BY created_at, id LIMIT 1",
+                (at, stale),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE kb_sources SET status = 'crawling', claimed_at = ? WHERE id = ?",
+                (at, row["id"]),
+            )
+        return self._kb_source_by_id(row["id"])
+
+    def finish_kb_source(
+        self,
+        source_id: str,
+        *,
+        status: str,
+        error: str | None = None,
+        job: str | None = None,
+        next_try_at: datetime | None = None,
+        indexed: bool = False,
+        now: datetime | None = None,
+    ) -> None:
+        """Where a claimed source ended: `ready`, `error` with its words, or
+        `queued` again with a `job` and when to try (an allowance used up)."""
+        moment = now or datetime.now(UTC)
+        self._recount_kb_source(source_id)
+        self._conn.execute(
+            "UPDATE kb_sources SET status = ?, error = ?, job = COALESCE(?, job), "
+            "next_try_at = ?, claimed_at = NULL, "
+            "last_indexed_at = CASE WHEN ? = 1 THEN ? ELSE last_indexed_at END WHERE id = ?",
+            (
+                status,
+                error,
+                job,
+                _instant(next_try_at) if next_try_at else None,
+                1 if indexed else 0,
+                _instant(moment),
+                source_id,
+            ),
+        )
+
+    def requeue_kb_source(self, box_id: str, source_id: str, *, job: str) -> KbSource | None:
+        """Read a source again (`crawl`) or embed what it has (`embed`), unless
+        the loop holds it now."""
+        with self._conn.transaction(guard="kb_sources"):
+            source = self.kb_source(box_id, source_id)
+            if source is None or source.status == "crawling":
+                return source
+            self._conn.execute(
+                "UPDATE kb_sources SET status = 'queued', job = ?, error = NULL, "
+                "next_try_at = NULL WHERE id = ?",
+                (job, source_id),
+            )
+        return self.kb_source(box_id, source_id)
+
+    def kb_docs(self, source_id: str) -> list[KbDoc]:
+        """A source's pages, without their text."""
+        rows = self._conn.execute(
+            "SELECT id, source_id, url, title, page, status, note, thin, content_hash, "
+            "fetched_at, LENGTH(text) AS chars FROM kb_docs WHERE source_id = ? "
+            "ORDER BY COALESCE(url, ''), COALESCE(page, 0), id",
+            (source_id,),
+        ).fetchall()
+        return [_kb_doc_from_row(r) for r in rows]
+
+    def kb_doc_texts(self, source_id: str) -> list[tuple[str, str, int | None, str]]:
+        """`(doc id, title, page, text)` of a source's indexed documents."""
+        rows = self._conn.execute(
+            "SELECT id, title, page, text FROM kb_docs WHERE source_id = ? AND status = 'indexed' "
+            "ORDER BY COALESCE(page, 0), id",
+            (source_id,),
+        ).fetchall()
+        return [(r["id"], r["title"], r["page"], r["text"]) for r in rows]
+
+    def put_kb_page(
+        self,
+        source_id: str,
+        *,
+        url: str,
+        title: str,
+        text: str,
+        content_hash: str,
+        status: str,
+        note: str,
+        thin: bool,
+        passages: Sequence[KbPassage],
+        max_chunks: int,
+        keep_on_error: bool = False,
+        now: datetime | None = None,
+    ) -> str:
+        """A crawled page, kept: `unchanged` (same text as before, nothing
+        re-embedded), `kept`, or `LimitReachedError` past `max_chunks` with
+        the page not kept. Returns the page's doc id after a colon:
+        `"unchanged:kd-..."` or `"kept:kd-..."`.
+
+        `keep_on_error`: a page that failed for a moment (a timeout, a server
+        error) keeps what was read of it before, with the failure as its note.
+        """
+        moment = _instant(now or datetime.now(UTC))
+        source = self._kb_source_by_id(source_id)
+        if source is None:
+            raise UnknownEntityError(f"no knowledge source {source_id!r}")
+        with self._conn.transaction(guard="kb_chunks"):
+            old = self._conn.execute(
+                "SELECT id, content_hash, status FROM kb_docs WHERE source_id = ? AND url = ?",
+                (source_id, url),
+            ).fetchone()
+            if old and old["content_hash"] == content_hash and old["status"] == status:
+                self._conn.execute(
+                    "UPDATE kb_docs SET fetched_at = ?, title = ? WHERE id = ?",
+                    (moment, title, old["id"]),
+                )
+                return f"unchanged:{old['id']}"
+            if old and status == "error" and keep_on_error and old["status"] == "indexed":
+                self._conn.execute(
+                    "UPDATE kb_docs SET note = ? WHERE id = ?",
+                    (f"kept from before; this time: {note}"[:500], old["id"]),
+                )
+                return f"unchanged:{old['id']}"
+            held = self._kb_chunk_count(source.box_id)
+            if old:
+                held -= int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM kb_chunks WHERE doc_id = ?", (old["id"],)
+                    ).fetchone()["n"]
+                )
+            if passages and held + len(passages) > max_chunks:
+                box = self.get_box(source.box_id)
+                raise LimitReachedError(box.org if box else "", "kb_chunks", max_chunks, held)
+            if old:
+                self._delete_kb_chunks("doc_id = ?", (old["id"],))
+                self._conn.execute("DELETE FROM kb_docs WHERE id = ?", (old["id"],))
+            doc_id = self._insert_kb_doc(
+                source_id,
+                source.box_id,
+                url=url,
+                title=title,
+                page=None,
+                text=text,
+                content_hash=content_hash,
+                status=status,
+                note=note,
+                thin=thin,
+                now=moment,
+            )
+            self._insert_kb_chunks(doc_id, source_id, source.box_id, passages, now=moment)
+        return f"kept:{doc_id}"
+
+    def drop_kb_docs(self, source_id: str, *, keep: Sequence[str]) -> int:
+        """Delete a source's pages not in `keep` (vanished from the site), with
+        their passages. Returns how many went."""
+        kept = set(keep)
+        gone = [
+            r["id"]
+            for r in self._conn.execute(
+                "SELECT id FROM kb_docs WHERE source_id = ?", (source_id,)
+            ).fetchall()
+            if r["id"] not in kept
+        ]
+        with self._conn.transaction(guard="kb_chunks"):
+            for doc_id in gone:
+                self._delete_kb_chunks("doc_id = ?", (doc_id,))
+                self._conn.execute("DELETE FROM kb_docs WHERE id = ?", (doc_id,))
+        return len(gone)
+
+    def replace_kb_chunks(
+        self,
+        box_id: str,
+        source_id: str,
+        passages_by_doc: Mapping[str, Sequence[KbPassage]],
+        *,
+        max_chunks: int,
+        now: datetime | None = None,
+    ) -> None:
+        """A source's passages, cut again from its kept text (a file indexed
+        again). All of them wait for embedding."""
+        moment = _instant(now or datetime.now(UTC))
+        adding = sum(len(p) for p in passages_by_doc.values())
+        with self._conn.transaction(guard="kb_chunks"):
+            held = self._kb_chunk_count(box_id) - int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM kb_chunks WHERE source_id = ?", (source_id,)
+                ).fetchone()["n"]
+            )
+            if held + adding > max_chunks:
+                box = self.get_box(box_id)
+                raise LimitReachedError(box.org if box else "", "kb_chunks", max_chunks, held)
+            self._delete_kb_chunks("source_id = ?", (source_id,))
+            for doc_id, passages in passages_by_doc.items():
+                self._insert_kb_chunks(doc_id, source_id, box_id, passages, now=moment)
+            self._recount_kb_source(source_id)
+
+    def kb_chunks_to_embed(self, source_id: str, *, limit: int) -> list[tuple[str, str, str]]:
+        """`(chunk id, title, text)` of a source's passages with no embedding yet."""
+        rows = self._conn.execute(
+            "SELECT id, title, text FROM kb_chunks WHERE source_id = ? AND embedded = 0 "
+            "ORDER BY doc_id, ord LIMIT ?",
+            (source_id, limit),
+        ).fetchall()
+        return [(r["id"], r["title"], r["text"]) for r in rows]
+
+    def set_kb_embeddings(self, vectors: Sequence[tuple[str, Sequence[float]]]) -> None:
+        """Keep each passage's embedding (normalised, `vectors.DIMENSIONS` long)."""
+        from flotta.knowledge.vectors import as_pgvector, pack
+
+        in_sql = self.kb_vectors_in_sql()
+        for chunk_id, vector in vectors:
+            if in_sql:
+                self._conn.execute(
+                    "UPDATE kb_chunks SET embedding_vec = ?::vector, embedded = 1 WHERE id = ?",
+                    (as_pgvector(vector), chunk_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE kb_chunks SET embedding = ?, embedded = 1 WHERE id = ?",
+                    (pack(vector), chunk_id),
+                )
+
+    def delete_kb_source(self, box_id: str, source_id: str) -> bool:
+        """A source, its pages and its passages. False if there was none."""
+        with self._conn.transaction(guard="kb_sources"):
+            if self.kb_source(box_id, source_id) is None:
+                return False
+            self._delete_kb_chunks("source_id = ?", (source_id,))
+            self._conn.execute("DELETE FROM kb_docs WHERE source_id = ?", (source_id,))
+            self._conn.execute("DELETE FROM kb_sources WHERE id = ?", (source_id,))
+        return True
+
+    def kb_text_hits(self, box_id: str, terms: Sequence[str], *, limit: int) -> list[str]:
+        """An agent's passages that hold any of `terms`, best first."""
+        if not terms:
+            return []
+        if self.is_postgres:
+            rows = self._conn.execute(
+                "SELECT c.id FROM kb_chunks c, to_tsquery('simple', ?) q "
+                "WHERE c.box_id = ? AND c.tsv @@ q "
+                "ORDER BY ts_rank_cd(c.tsv, q) DESC, c.id LIMIT ?",
+                (" | ".join(terms), box_id, limit),
+            ).fetchall()
+        else:
+            match = " OR ".join(f'"{t}"' for t in terms)
+            rows = self._conn.execute(
+                "SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.fts_rowid = kb_fts.rowid "
+                "WHERE kb_fts MATCH ? AND c.box_id = ? ORDER BY bm25(kb_fts), c.id LIMIT ?",
+                (match, box_id, limit),
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    def kb_vector_hits(
+        self, box_id: str, vector: Sequence[float], *, limit: int, minimum: float
+    ) -> list[tuple[str, float]]:
+        """An agent's passages nearest `vector` by cosine, at least `minimum`.
+
+        Exact, over that agent's passages only (bounded by its plan): an
+        approximate index over every agent's would filter by agent after
+        finding the nearest, and could come back short.
+        """
+        if self.kb_vectors_in_sql():
+            from flotta.knowledge.vectors import as_pgvector
+
+            rows = self._conn.execute(
+                "WITH c AS MATERIALIZED (SELECT id, embedding_vec FROM kb_chunks "
+                "WHERE box_id = ? AND embedded = 1 AND embedding_vec IS NOT NULL) "
+                "SELECT id, 1 - (embedding_vec <=> ?::vector) AS sim FROM c "
+                "ORDER BY sim DESC, id LIMIT ?",
+                (box_id, as_pgvector(vector), limit),
+            ).fetchall()
+            return [(r["id"], float(r["sim"])) for r in rows if float(r["sim"]) >= minimum]
+        from flotta.knowledge.vectors import dot, unpack
+
+        scored = []
+        for row in self._conn.execute(
+            "SELECT id, embedding FROM kb_chunks "
+            "WHERE box_id = ? AND embedded = 1 AND embedding IS NOT NULL",
+            (box_id,),
+        ).fetchall():
+            sim = dot(vector, unpack(row["embedding"]))
+            if sim >= minimum:
+                scored.append((row["id"], sim))
+        scored.sort(key=lambda pair: (-pair[1], pair[0]))
+        return scored[:limit]
+
+    def kb_passages(self, box_id: str, chunk_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Each passage with what a citation needs, by id: of this agent only."""
+        if not chunk_ids:
+            return {}
+        marks = ", ".join("?" for _ in chunk_ids)
+        rows = self._conn.execute(
+            "SELECT c.id, c.source_id, c.title, c.text, d.url, d.page, s.kind, s.name "
+            "FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id "
+            "JOIN kb_sources s ON s.id = c.source_id "
+            f"WHERE c.box_id = ? AND c.id IN ({marks})",
+            (box_id, *chunk_ids),
+        ).fetchall()
+        return {r["id"]: dict(r) for r in rows}
+
+    def _forget_knowledge(self, box_id: str) -> None:
+        """Every row of an agent's knowledge. The caller holds the transaction."""
+        self._delete_kb_chunks("box_id = ?", (box_id,))
+        self._conn.execute("DELETE FROM kb_docs WHERE box_id = ?", (box_id,))
+        self._conn.execute("DELETE FROM kb_sources WHERE box_id = ?", (box_id,))
 
     # -- what people ask (FLOTTA-283, `flotta.topics`) ---------------------------
 

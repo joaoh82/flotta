@@ -589,6 +589,8 @@ local control="8080" door="8081" gateway="8083":
     export FLOTTA_BACKEND=local FLOTTA_LOCAL_HOME="$DIR/boxes" FLOTTA_STORE="$DIR/fleet.db"
     export FLOTTA_SIGNING_KEY="$(cat "$DIR/signing-key")" FLOTTA_BOX_PASSWORD="$(cat "$DIR/box-password")"
     export FLOTTA_PRINT_SIGN_IN_LINKS=1 FLOTTA_ALLOW_LOCAL_WEBHOOKS=1 FLOTTA_DOMAIN=localhost FLOTTA_DOOR_ORIGINS=http://localhost:3001
+    # A knowledge base may crawl a site on this machine (FLOTTA-290).
+    export FLOTTA_ALLOW_LOCAL_CRAWL=1
     # A browser reaches this door as `ws://<agent>.localhost:<port>`, not TLS on 443.
     export FLOTTA_DOOR_URL="ws://localhost:{{door}}"
     export FLOTTA_CONTROL_URL="http://127.0.0.1:{{control}}"
@@ -1164,8 +1166,11 @@ fly-doctor: fly-whoami
     # --wait-s: a box that just started is still importing Hermes.
     flyctl ssh console --app "$APP" -C "python3 -m flotta.box.doctor --wait-s 45"
 
-# M4: run the store suite against a real Postgres (throwaway container)
-test-postgres:
+# M4: run the store suite against a real Postgres (throwaway container).
+# The default image has pgvector, as CI's does; `just test-postgres
+# postgres:16-alpine` runs the same suite on a Postgres without it, where a
+# knowledge base keeps its embeddings as bytes (FLOTTA-290).
+test-postgres image="pgvector/pgvector:pg16":
     #!/usr/bin/env bash
     set -euo pipefail
     # A container per run, removed on exit. The hermetic suite stays the gate;
@@ -1175,7 +1180,7 @@ test-postgres:
     NAME=flotta-pg-$$
     docker run -d --rm --name "$NAME" \
       -e POSTGRES_PASSWORD=flotta -e POSTGRES_DB=flotta -P \
-      postgres:16-alpine >/dev/null
+      "{{image}}" >/dev/null
     trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
     PORT=$(docker port "$NAME" 5432/tcp | head -1 | sed 's/.*://')
     for _ in $(seq 1 30); do
@@ -1190,4 +1195,5 @@ test-postgres:
     # parameterises over both engines when this variable is set, which is where
     # "behaves identically" is actually proven.
     PYTEST_POSTGRES_URL="postgresql://postgres:flotta@127.0.0.1:$PORT/flotta" \
-      uv run --extra postgres pytest src/flotta/test_store.py src/flotta/test_store_postgres.py -q
+      uv run --extra postgres pytest src/flotta/test_store.py src/flotta/test_store_postgres.py \
+        src/flotta/knowledge/test_store.py -q

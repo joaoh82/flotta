@@ -26,6 +26,16 @@ FAKE_PRICE = Price(
     currency="USD",
     source="fake",
 )
+#: The stand-in for the knowledge base's embedding model (FLOTTA-290).
+FAKE_EMBED_MODEL = "fake/embed"
+FAKE_EMBED_PRICE = Price(
+    model=FAKE_EMBED_MODEL,
+    input_nano_per_m=NANO // 50,
+    output_nano_per_m=0,
+    cached_nano_per_m=0,
+    currency="USD",
+    source="fake",
+)
 _WORDS = ("Hello", " from", " the", " fake", " upstream")
 #: `flotta.next_steps.MARK`, which opens the system message of a call for
 #: follow-ups; a test holds the two together. Written out so this module, which
@@ -101,6 +111,8 @@ class FakeUpstream(httpx.AsyncBaseTransport):
                 self.status, json={"error": {"message": "the fake upstream says no"}}
             )
         body = json.loads(request.content)
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json=fake_embeddings(body), headers=cookie)
         words, calls = _decide(body)
         if body.get("stream") is True:
             wants_usage = (body.get("stream_options") or {}).get("include_usage") is True
@@ -255,3 +267,42 @@ def _arguments(schema: dict[str, Any], text: str) -> dict[str, Any]:
         else:
             out[name] = number.group() if number else text
     return out
+
+
+_EMBED_WORD = re.compile(r"[^\W_]+")
+
+
+def fake_vector(text: str, dimensions: int = 512) -> list[float]:
+    """A bag of words as a vector: each word adds to one of `dimensions`
+    places, by its hash. Texts that share words are near each other, which is
+    enough for a local knowledge base to find the right passage for $0."""
+    import hashlib
+    import math
+
+    vector = [0.0] * dimensions
+    for word in _EMBED_WORD.findall(text.lower()):
+        digest = hashlib.sha256(word.encode()).digest()
+        place = int.from_bytes(digest[:4], "big") % dimensions
+        vector[place] += 1.0 if digest[4] % 2 else -1.0
+    length = math.sqrt(sum(v * v for v in vector))
+    if length == 0:
+        vector[0] = 1.0
+        return vector
+    return [v / length for v in vector]
+
+
+def fake_embeddings(body: dict[str, Any]) -> dict[str, Any]:
+    """An OpenAI-compatible `/embeddings` answer for `body`'s inputs."""
+    raw = body.get("input")
+    texts = [raw] if isinstance(raw, str) else [t for t in (raw or []) if isinstance(t, str)]
+    dimensions = body.get("dimensions") if isinstance(body.get("dimensions"), int) else 512
+    tokens = sum(max(1, len(t) // 4) for t in texts)
+    return {
+        "object": "list",
+        "model": body.get("model") or FAKE_EMBED_MODEL,
+        "data": [
+            {"object": "embedding", "index": n, "embedding": fake_vector(t, dimensions)}
+            for n, t in enumerate(texts)
+        ],
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    }

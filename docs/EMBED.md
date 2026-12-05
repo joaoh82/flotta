@@ -1,6 +1,6 @@
 # Embeds: an agent on a client's website
 
-An agency can put one of its agents on a client's website with a snippet. A visitor chats with it with no Flotta sign-in. This page is the API and the rules behind it (FLOTTA-288). The widget and the embed host are flotta-cloud's (FLOTTA-292), the turn runtime is FLOTTA-289, and the knowledge base is FLOTTA-290.
+An agency can put one of its agents on a client's website with a snippet. A visitor chats with it with no Flotta sign-in. This page is the API and the rules behind it (FLOTTA-288). The widget and the embed host are flotta-cloud's (FLOTTA-292), the turn runtime is FLOTTA-289, and the knowledge base is FLOTTA-290 (`docs/KNOWLEDGE.md`).
 
 ## Where it runs
 
