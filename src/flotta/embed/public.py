@@ -349,6 +349,12 @@ def key_router(
             return refusal_response(unknown)
         config = await cache.get(key.box_id)
         if config is None or config.key_id != key.id:
+            # The store says this key is live, so the cache is behind it: a
+            # key rotated or an embed made since it was read. Read it again
+            # once, rather than call the new key unknown for the cache's TTL.
+            cache.forget(key.box_id)
+            config = await cache.get(key.box_id)
+        if config is None or config.key_id != key.id:
             return refusal_response(unknown)
         refused = config.refusal
         if refused is not None and refused.code == admission.UNKNOWN_KEY:

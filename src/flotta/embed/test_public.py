@@ -505,3 +505,14 @@ def test_only_the_embed_host_may_ask_about_a_key(api, fleet):
     assert api.get(path).status_code == 401
     person = mint(subject="someone", scopes={SCOPE_FLEET_READ, SCOPE_FLEET_WRITE}, key=KEY)
     assert api.get(path, headers={"Authorization": f"Bearer {person}"}).status_code == 403
+
+
+def test_a_new_key_answers_at_once_after_a_rotation(api, fleet):
+    # The cache holds the old key's config for its whole TTL: a lookup for the
+    # new one must not be a 404 until it runs out.
+    old = _key(fleet)
+    assert api.get(f"/api/embed/keys/{old}", headers=HOST).status_code == 200
+    with FleetStore(fleet) as store:
+        store.rotate_embed_key(_box(fleet).id)
+    assert api.get(f"/api/embed/keys/{_key(fleet)}", headers=HOST).status_code == 200
+    _refused(api.get(f"/api/embed/keys/{old}", headers=HOST), "unknown_key", 404)
