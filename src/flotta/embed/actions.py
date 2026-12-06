@@ -49,6 +49,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -84,6 +85,8 @@ RESULT_CHARS = 2_000
 #: The transcript sent with a webhook: the newest messages, each clipped.
 TRANSCRIPT_MESSAGES = 50
 TRANSCRIPT_CHARS = 4_000
+#: The most of an endpoint's answer read: enough for RESULT_CHARS in any encoding.
+RESULT_BYTES = RESULT_CHARS * 4
 
 SIGNATURE_HEADER = alerts.SIGNATURE_HEADER
 IDEMPOTENCY_HEADER = "Flotta-Idempotency-Key"
@@ -268,11 +271,24 @@ def _sample(prop: Mapping[str, Any], name: str) -> Any:
     if kind == "boolean":
         return True
     if kind in ("number", "integer"):
-        low = prop.get("minimum", 0)
-        return int(low) if kind == "integer" else float(low)
+        low, high = prop.get("minimum"), prop.get("maximum")
+        value: float = 0 if low is None else low
+        if high is not None and value > high:
+            value = high
+        if kind == "integer":
+            whole = math.ceil(value)
+            return math.floor(high) if high is not None and whole > high else whole
+        return float(value)
     if kind == "array":
-        return [_sample(prop["items"], name)]
-    return f"sample {name}"[: max(prop.get("maxLength", MAX_STRING), len(name) + 1)]
+        count = max(prop.get("minItems", 1), 1)
+        if prop.get("maxItems") is not None:
+            count = min(count, prop["maxItems"])
+        return [_sample(prop["items"], name) for _ in range(count)]
+    text = f"sample {name}"
+    shortest = prop.get("minLength", 0)
+    if len(text) < shortest:
+        text += "x" * (shortest - len(text))
+    return text[: prop.get("maxLength", MAX_STRING)]
 
 
 # -- an action as the agency writes it ------------------------------------------
@@ -544,8 +560,8 @@ def webhook_body(
     ).encode()
 
 
-def _retry_after(response: httpx.Response) -> float:
-    raw = (response.headers.get("retry-after") or "").strip()
+def _retry_after(headers: Mapping[str, str]) -> float:
+    raw = (headers.get("retry-after") or "").strip()
     try:
         return max(0.0, min(float(raw), MAX_RETRY_AFTER_S))
     except ValueError:
@@ -578,9 +594,11 @@ async def deliver_webhook(
         timeout=httpx.Timeout(timeout_s),
         limits=httpx.Limits(max_keepalive_connections=0),
     ) as client:
+        waited = False
         while attempts < max_attempts:
-            if attempts:
+            if attempts and not waited:
                 await sleep(BACKOFF_S[min(attempts - 1, len(BACKOFF_S) - 1)])
+            waited = False
             attempts += 1
             try:
                 if resolve is None:
@@ -606,17 +624,30 @@ async def deliver_webhook(
             }
             try:
                 async with asyncio.timeout(timeout_s):
-                    response = await client.post(
-                        pinned, content=body, headers=headers, extensions={"sni_hostname": sni}
-                    )
+                    # Streamed, and read only as far as what is kept: an
+                    # endpoint's answer can't fill the shared service's memory.
+                    async with client.stream(
+                        "POST",
+                        pinned,
+                        content=body,
+                        headers=headers,
+                        extensions={"sni_hostname": sni},
+                    ) as response:
+                        status = response.status_code
+                        status_headers = response.headers
+                        raw = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            raw += chunk
+                            if len(raw) >= RESULT_BYTES:
+                                break
+                        encoding = response.encoding or "utf-8"
             except (TimeoutError, httpx.TimeoutException):
                 error = f"no answer within {timeout_s:g} s"
                 continue
             except httpx.HTTPError as exc:
                 error = f"could not be reached: {type(exc).__name__}"
                 continue
-            answer = response.text[:RESULT_CHARS]
-            status = response.status_code
+            answer = bytes(raw[:RESULT_BYTES]).decode(encoding, errors="replace")[:RESULT_CHARS]
             if 200 <= status < 300:
                 return Outcome(True, attempts, result=f"HTTP {status}: {answer}".rstrip(": "))
             if 300 <= status < 400:
@@ -626,8 +657,9 @@ async def deliver_webhook(
             if status == 429 and not tried_429:
                 tried_429 = True
                 error = "HTTP 429"
-                await sleep(_retry_after(response))
-                # A 429 is tried once more, and that is not counted as a backoff.
+                await sleep(_retry_after(status_headers))
+                waited = True
+                # A 429 is tried once more, after its wait and no backoff besides.
                 if attempts >= max_attempts:
                     max_attempts += 1
                 continue
@@ -716,20 +748,21 @@ async def call_connector(
         while True:
             attempts += 1
             try:
-                opened = await client.post(
-                    url,
-                    content=_rpc(
-                        "initialize",
-                        {
-                            "protocolVersion": MCP_PROTOCOL,
-                            "capabilities": {},
-                            "clientInfo": {"name": "flotta-embed-actions", "version": "1"},
-                        },
-                        id_=1,
-                    ),
-                    headers=headers,
-                )
-            except httpx.HTTPError as exc:
+                async with asyncio.timeout(timeout_s):
+                    opened = await client.post(
+                        url,
+                        content=_rpc(
+                            "initialize",
+                            {
+                                "protocolVersion": MCP_PROTOCOL,
+                                "capabilities": {},
+                                "clientInfo": {"name": "flotta-embed-actions", "version": "1"},
+                            },
+                            id_=1,
+                        ),
+                        headers=headers,
+                    )
+            except (TimeoutError, httpx.HTTPError) as exc:
                 if attempts >= max_attempts:
                     return Outcome(False, attempts, error=f"the gateway: {type(exc).__name__}")
                 await sleep(BACKOFF_S[min(attempts - 1, len(BACKOFF_S) - 1)])
@@ -745,14 +778,21 @@ async def call_connector(
         if session:
             headers["Mcp-Session-Id"] = session
         try:
-            await client.post(
-                url, content=_rpc("notifications/initialized", id_=None), headers=headers
-            )
-            called = await client.post(
-                url,
-                content=_rpc("tools/call", {"name": tool, "arguments": dict(arguments)}, id_=2),
-                headers=headers,
-            )
+            # Each with a deadline of its own: httpx's timeout is per read, and
+            # an answer that keeps trickling in would never trip it.
+            async with asyncio.timeout(timeout_s):
+                await client.post(
+                    url, content=_rpc("notifications/initialized", id_=None), headers=headers
+                )
+            async with asyncio.timeout(timeout_s):
+                called = await client.post(
+                    url,
+                    content=_rpc("tools/call", {"name": tool, "arguments": dict(arguments)}, id_=2),
+                    headers=headers,
+                )
+        except TimeoutError:
+            # Not sent again: the vendor may have done it.
+            return Outcome(False, attempts, error=f"no answer within {timeout_s:g} s")
         except httpx.HTTPError as exc:
             # Not sent again: the vendor may have done it.
             return Outcome(False, attempts, error=f"the gateway: {type(exc).__name__}")

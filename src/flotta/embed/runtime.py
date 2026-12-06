@@ -1033,6 +1033,7 @@ async def run_action(
     """One action, start to finish, in whichever process runs it. See
     `Runtime.execute_action`."""
     from flotta.embed import actions as act
+    from flotta.store import INTERRUPTED_ACTION
 
     moment = (clock or (lambda: datetime.now(UTC)))()
     request = {"fields": fields, "test": test}
@@ -1073,6 +1074,7 @@ async def run_action(
                 test,
                 moment,
                 source=source,
+                signing_key=signing_key,
                 transport=transport,
                 resolve=resolve,
                 sleep=sleep,
@@ -1087,22 +1089,35 @@ async def run_action(
                 sleep=sleep,
                 in_store=in_store,
             )
+    except asyncio.CancelledError:
+        # The visitor hung up or the turn ran out of time mid-delivery. The run
+        # is ended here, shielded from the cancellation, so it is not left
+        # `running` to block the same handoff for good; the reaper
+        # (`reap_embed_action_runs`) ends any this could not.
+        await asyncio.shield(
+            in_store(_finisher(run.id, act.Outcome(False, 0, error=INTERRUPTED_ACTION)))
+        )
+        raise
     except Exception:  # noqa: BLE001 - recorded, and the turn goes on
         _log.exception("an embed action failed to run: %s", action.name)
         outcome = act.Outcome(False, 0, error="Flotta could not run it")
 
+    done = await in_store(_finisher(run.id, outcome))
+    return ("succeeded" if outcome.ok else "failed"), done
+
+
+def _finisher(run_id: str, outcome: Any) -> Callable[[Any], Any]:
     def finish(store: Any) -> Any:
         store.finish_embed_action_run(
-            run.id,
+            run_id,
             "succeeded" if outcome.ok else "failed",
             attempts=outcome.attempts,
             result=outcome.result,
             error=outcome.error,
         )
-        return store.embed_action_run(run.id)
+        return store.embed_action_run(run_id)
 
-    done = await in_store(finish)
-    return ("succeeded" if outcome.ok else "failed"), done
+    return finish
 
 
 async def _deliver(
@@ -1117,6 +1132,7 @@ async def _deliver(
     moment: datetime,
     *,
     source: Mapping[str, str],
+    signing_key: str,
     transport: httpx.AsyncBaseTransport | None,
     resolve: Any,
     sleep: Callable[[float], Awaitable[None]],
@@ -1145,7 +1161,8 @@ async def _deliver(
         test=test,
         now=moment,
     )
-    allow_local = (source.get(alerts.ALLOW_LOCAL_ENV) or "").strip() == "1"
+    # The same rule the action's URL was checked by when it was made.
+    allow_local = alerts.allow_local_webhooks(keyless=not signing_key, env=dict(source))
     return await act.deliver_webhook(
         action.url,
         body,

@@ -116,3 +116,43 @@ def test_a_conversations_runs_go_with_it(store, action):
     _begin(store, action, "t", test=True)
     store.delete_embed_conversation(action.box_id, conversation.id)
     assert [r.test for r in store.embed_action_runs(action.box_id)] == [True]
+
+
+def test_refusals_at_a_cap_do_not_count_toward_it(store, action):
+    """One visitor who keeps asking past the conversation's cap must not use up
+    the day's cap for every other visitor."""
+    pest = _conversation(store, action, "visitor-pest-0000001")
+    assert _begin(store, action, "p0", conversation_id=pest.id, per_conversation=1)[1] == "new"
+    for n in range(5):
+        outcome = _begin(
+            store, action, f"p{n + 1}", conversation_id=pest.id, per_conversation=1, per_day=3
+        )[1]
+        assert outcome == "capped"
+    other = _conversation(store, action, "visitor-other-000001")
+    assert _begin(store, action, "o1", conversation_id=other.id, per_day=3)[1] == "new"
+    assert _begin(store, action, "o2", conversation_id=other.id, per_day=3)[1] == "new"
+    assert _begin(store, action, "o3", conversation_id=other.id, per_day=3)[1] == "capped"
+
+
+def test_a_run_left_running_is_ended_by_the_sweep(store, action):
+    old, _ = _begin(store, action, "old", now=NOW - timedelta(minutes=5))
+    new, _ = _begin(store, action, "new", now=NOW)
+    assert store.reap_embed_action_runs(after_s=90, now=NOW) == 1
+    assert store.embed_action_run(old.id).status == "failed"
+    assert store.embed_action_run(old.id).error.startswith("interrupted")
+    assert store.embed_action_run(new.id).status == "running"
+    # Its finish, if it comes late, changes nothing; and the handoff may go again.
+    store.finish_embed_action_run(old.id, "succeeded", attempts=1)
+    assert store.embed_action_run(old.id).status == "failed"
+    assert _begin(store, action, "old", now=NOW)[1] == "new"
+
+
+def test_the_embed_reaper_sweeps_action_runs(store, action):
+    from types import SimpleNamespace
+
+    from flotta.embed.app import reap
+
+    stuck, _ = _begin(store, action, "stuck", now=NOW - timedelta(minutes=5))
+    counts = reap(store, SimpleNamespace(stale_after_s=90), now=NOW)
+    assert counts.get("actions_interrupted") == 1
+    assert store.embed_action_run(stuck.id).status == "failed"

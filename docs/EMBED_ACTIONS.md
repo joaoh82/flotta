@@ -77,10 +77,10 @@ Flotta sends a `POST` with a JSON body to the action's `url`:
 - **Retries:**
   - An attempt has 10 seconds.
   - A timeout, a connection error or a `5xx` is tried again, with the same key and body, up to three attempts in all.
-  - A `429` is tried once more after its `Retry-After`, waiting at most 5 seconds.
+  - A `429` is tried once more after its `Retry-After`, waiting at most 5 seconds and no backoff besides.
   - Any other `4xx` is final, and so is a redirect, which is never followed.
 - **Where Flotta connects:** before every attempt, Flotta resolves the host and refuses if any address isn't public. It then connects to the address it checked, so a name that changes its answer between the check and the connection can't reach a private network. Only `https` is accepted, except on a laptop with `FLOTTA_ALLOW_LOCAL_WEBHOOKS=1`.
-- **The answer:** a `2xx` counts as done. Up to 2,000 characters of your answer are kept in the audit log for the agency. The model is never shown your answer.
+- **The answer:** a `2xx` counts as done. Flotta reads only the start of your answer, and up to 2,000 characters of it are kept in the audit log for the agency. The model is never shown your answer.
 
 ### Idempotency
 
@@ -111,7 +111,7 @@ A connector action calls a **write tool** of a connector the agency connected. T
 | Action calls on one embed in 24 hours | 200 | `action_calls_day`; `FLOTTA_EMBED_ACTION_CALLS_DAY` |
 
 - **Where the caps are set:** the operator or billing sets them with `PUT /api/orgs/{id}/embed-caps`. The environment settings are a self-hosted fleet's defaults.
-- **What counts:** calls are counted in the store, under the embed's queue lock, so two instances of the embed service can't both take the last place. A call over a cap sends nothing: it is recorded as `failed` with the cap as its error, and the model is told it was not done. Test calls count against neither cap.
+- **What counts:** calls are counted in the store, under the embed's queue lock, so two instances of the embed service can't both take the last place. A call over a cap sends nothing: it is recorded as `failed` with the cap as its error, and the model is told it was not done. Those refusals don't count toward the caps, so a visitor who keeps asking can't hold the embed at its cap. Test calls count against neither cap.
 - **The day cap:** it is per embed, which is per public key, since an embed has one key at a time. Counting per embed means rotating the key does not reset it.
 
 A turn has at most three model steps. That is enough to search, act and answer, or to act twice.
@@ -143,7 +143,9 @@ The stream sends `action {name, title, status}` once an action has run, so the w
 - the answer kept, the error and the number of attempts;
 - when it started and when it finished.
 
-A row never holds a secret or a token. Deleting a conversation, by hand or by retention, deletes its runs too, because they hold what the visitor said. A test run stays until its embed is removed.
+A row never holds a secret or a token. Deleting a conversation, by hand or by retention, deletes its runs too, because they hold what the visitor said. Retention also removes any run older than the retention period (`FLOTTA_EMBED_RETENTION_DAYS`, 90 days), test runs included.
+
+A run whose turn ended before it did, because the visitor left or the turn ran out of time, is `failed` with the error "interrupted". So is one that is still `running` once a turn could no longer be. It may or may not have reached the target. The same handoff can be called again later, with the same idempotency key, so your endpoint can tell if it already has it.
 
 ## Threat model
 

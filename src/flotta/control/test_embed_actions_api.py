@@ -184,3 +184,25 @@ def test_a_connector_action_is_checked_when_it_is_made(api, monkeypatch):
     target["server"] = "nowhere"
     answer = api.post(ROUTE, json={**ACTION, "target": target}, headers=OWNER)
     assert answer.status_code == 422 and "no connector" in answer.json()["detail"]
+
+
+def test_a_webhook_action_is_stored_with_its_secret_in_one_step(api, monkeypatch):
+    """Never an enabled action without a secret, for a visitor's turn to find."""
+    stored: list[object] = []
+    create = FleetStore.create_embed_action
+
+    def spy(self, box_id, **kwargs):
+        stored.append(kwargs.get("secret"))
+        return create(self, box_id, **kwargs)
+
+    monkeypatch.setattr(FleetStore, "create_embed_action", spy)
+    _create(api)
+    assert len(stored) == 1 and isinstance(stored[0], str) and stored[0]
+
+
+def test_an_action_whose_secret_cannot_be_sealed_is_not_made(api, fleet, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("FLOTTA_SIGNING_KEY")
+    answer = api.post(ROUTE, json=ACTION, headers=OWNER)
+    assert answer.status_code == 503
+    with FleetStore(fleet) as store:
+        assert store.embed_actions(store.get_box_by_name(BOX).id) == []

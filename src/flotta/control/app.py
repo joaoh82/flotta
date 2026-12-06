@@ -5610,7 +5610,7 @@ def create_app(
             secret_context,
         )
         from flotta.embed.config import effective_caps
-        from flotta.store import EmbedActionExists, ToolLimitError
+        from flotta.store import EmbedActionExists, ToolLimitError, new_embed_action_id
 
         store = store_factory()
         try:
@@ -5625,9 +5625,19 @@ def create_app(
                 _check_connector(store, box, given.server, given.tool)
             org = store.get_org(box.org)
             caps = effective_caps(org.embed_caps if org is not None else None)
+            # A webhook's secret is sealed under the action's id before the
+            # action is stored, and stored with it: a visitor's turn never
+            # finds the action without one.
+            action_id = new_embed_action_id()
+            secret = sealed = None
+            if given.target_kind == "webhook":
+                secret = new_secret()
+                sealed = _seal(secret, secret_context(box.id, action_id))
             try:
                 action = store.create_embed_action(
                     box.id,
+                    action_id=action_id,
+                    secret=sealed,
                     name=given.name,
                     title=given.title,
                     description=given.description,
@@ -5644,15 +5654,8 @@ def create_app(
             except ToolLimitError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             answer = action_json(action)
-            if action.target_kind == "webhook":
-                secret = new_secret()
-                try:
-                    sealed = _seal(secret, secret_context(box.id, action.id))
-                except HTTPException:
-                    store.delete_embed_action(box.id, action.name)
-                    raise
-                store.set_embed_action_secret(box.id, action.name, sealed)
-                answer = {**action_json(store.embed_action(box.id, action.name)), "secret": secret}
+            if secret is not None:
+                answer = {**answer, "secret": secret}
             store.add_event(
                 "box",
                 box.id,

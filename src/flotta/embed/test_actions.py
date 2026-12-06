@@ -403,12 +403,13 @@ def test_the_caps_hold_across_two_instances_and_a_capped_call_sends_nothing(tmp_
             )
             outcomes.append(outcome)
         assert outcomes == ["new", "new", "capped"]
-        # The day's cap counts every conversation of the embed.
+        # The day's cap counts every conversation of the embed: the two that
+        # went out, not the refusal.
         other = two.open_embed_conversation(
             ids["support"], visitor_id="visitor-another-one", origin=SITE
         )
         _, outcome = two.begin_embed_action_run(
-            action, idempotency_key="k9", request={}, conversation_id=other.id, per_day=3
+            action, idempotency_key="k9", request={}, conversation_id=other.id, per_day=2
         )
         assert outcome == "capped"
         # A test counts against neither.
@@ -606,3 +607,208 @@ def test_a_connector_action_needs_a_granted_write_tool_on_a_working_connection(
         box = store.get_box(ids["support"])
         problem = act.connector_problem(store, box, "airtable", tool, env)
     assert problem is not None and why in problem
+
+
+# -- review fixes ------------------------------------------------------------------------
+
+
+def test_a_sample_for_a_test_call_fits_the_schema():
+    schema = act.checked_schema(
+        {
+            "type": "object",
+            "properties": {
+                "country_code": {"type": "string", "maxLength": 2},
+                "summary": {"type": "string", "minLength": 20},
+                "tags": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+                "rating": {"type": "integer", "minimum": 0.5, "maximum": 3},
+                "debt": {"type": "number", "maximum": -3},
+                "level": {"type": "integer", "maximum": -2},
+            },
+        }
+    )
+    fields = act.sample_fields(schema)
+    assert act.checked_arguments(schema, fields) == fields
+    assert fields["rating"] == 1 and fields["debt"] == -3 and fields["level"] == -2
+
+
+def test_a_429_waits_its_retry_after_and_no_backoff_besides():
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    hook = Hook(429, 200, headers={"retry-after": "1"})
+    outcome = asyncio.run(
+        act.deliver_webhook(
+            HOOK,
+            b"{}",
+            secret=SECRET,
+            key="eak-1",
+            action_name="a",
+            transport=hook.transport(),
+            resolve=_public,
+            sleep=record,
+        )
+    )
+    assert outcome.ok and waits == [1.0]
+
+
+def test_only_the_start_of_an_endpoints_answer_is_read():
+    sent = {"bytes": 0}
+
+    async def endless():
+        while sent["bytes"] < 50_000_000:
+            sent["bytes"] += 65_536
+            yield b"x" * 65_536
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=endless())
+
+    outcome = asyncio.run(
+        act.deliver_webhook(
+            HOOK,
+            b"{}",
+            secret=SECRET,
+            key="eak-1",
+            action_name="a",
+            transport=httpx.MockTransport(handler),
+            resolve=_public,
+            sleep=_no_wait,
+        )
+    )
+    assert outcome.ok and len(outcome.result or "") <= act.RESULT_CHARS + 20
+    assert sent["bytes"] < 1_000_000
+
+
+def test_a_connector_answer_that_never_ends_is_given_up_on():
+    async def trickle():
+        while True:
+            await asyncio.sleep(0.05)
+            yield b": still working\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        if message.get("method") == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+        if message.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=trickle())
+
+    async def go():
+        async with asyncio.timeout(5):
+            return await act.call_connector(
+                "http://gateway",
+                "airtable",
+                "create_records_for_table",
+                {},
+                token="t",
+                transport=httpx.MockTransport(handler),
+                sleep=_no_wait,
+                timeout_s=0.3,
+            )
+
+    outcome = asyncio.run(go())
+    assert not outcome.ok and "no answer within" in (outcome.error or "")
+
+
+def test_a_run_its_turn_could_not_finish_is_ended_not_left_running(tmp_path):
+    """A visitor who hangs up mid-delivery: the run is `failed`, so the same
+    handoff is not blocked for the rest of the conversation."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    action = _webhook_action(path, ids["support"])
+    with FleetStore(path) as store:
+        conversation = store.open_embed_conversation(
+            ids["support"], visitor_id="visitor-0123456789ab", origin=SITE
+        )
+    fields = {"passed": True, "summary": "x", "score": 1}
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(3600)
+        raise AssertionError("never answered")
+
+    async def go():
+        task = asyncio.create_task(
+            run_action(
+                _in_store(path),
+                action,
+                fields,
+                key="eak-hang",
+                conversation_id=conversation.id,
+                turn_id=None,
+                messages=[],
+                test=False,
+                per_conversation=20,
+                per_day=200,
+                signing_key="k",
+                env=ENV,
+                transport=httpx.MockTransport(hang),
+                resolve=_public,
+                sleep=_no_wait,
+            )
+        )
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            with FleetStore(path) as store:
+                if store.embed_action_runs(ids["support"]):
+                    break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    with FleetStore(path) as store:
+        (run,) = store.embed_action_runs(ids["support"])
+        assert (run.status, run.error.startswith("interrupted")) == ("failed", True)
+        _, outcome = store.begin_embed_action_run(
+            action, idempotency_key="eak-hang", request={}, conversation_id=conversation.id
+        )
+    assert outcome == "new"
+
+
+def test_delivery_allows_a_local_target_where_making_the_action_did(tmp_path):
+    """A keyless laptop accepts a local URL when the action is made; its
+    delivery must not then refuse it."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    with FleetStore(path) as store:
+        action = store.create_embed_action(
+            ids["support"],
+            name="local_hook",
+            title="Local",
+            description="A laptop's hook.",
+            schema=act.checked_schema({"type": "object", "properties": {}}),
+            target_kind="webhook",
+            url="http://127.0.0.1:9000/hook",
+            limit=15,
+        )
+    assert "FLOTTA_ALLOW_LOCAL_WEBHOOKS" not in ENV
+    sealed = seal(SECRET, context=act.secret_context(ids["support"], action.id), env=ENV)
+    with FleetStore(path) as store:
+        store.set_embed_action_secret(ids["support"], "local_hook", sealed)
+        action = store.embed_action(ids["support"], "local_hook")
+
+    async def local(host: str, port: int) -> list[str]:
+        return ["127.0.0.1"]
+
+    hook = Hook(200)
+    outcome, run = asyncio.run(
+        run_action(
+            _in_store(path),
+            action,
+            {},
+            key="eak-local",
+            conversation_id=None,
+            turn_id=None,
+            messages=[],
+            test=True,
+            per_conversation=None,
+            per_day=None,
+            signing_key="",
+            env=ENV,
+            transport=hook.transport(),
+            resolve=local,
+            sleep=_no_wait,
+        )
+    )
+    assert outcome == "succeeded", run.error

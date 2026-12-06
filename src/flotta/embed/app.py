@@ -194,6 +194,11 @@ def reap(store: Any, runtime: Runtime, *, now: datetime | None = None) -> dict[s
     )
     if settled:
         counts["settled"] = settled
+    # Past the longest a turn may run, an action run still `running` has nobody
+    # to finish it.
+    interrupted = store.reap_embed_action_runs(after_s=runtime.stale_after_s, now=moment)
+    if interrupted:
+        counts["actions_interrupted"] = interrupted
     return counts
 
 
@@ -208,7 +213,7 @@ async def reap_loop(store_factory: Callable[[], Any], runtime: Runtime, *, every
     while True:
         try:
             counts = await asyncio.to_thread(once)
-            if counts.get("failed") or counts.get("busy"):
+            if counts.get("failed") or counts.get("busy") or counts.get("actions_interrupted"):
                 _log.info("embed turns ended by the reaper: %s", counts)
         except Exception:
             _log.exception("the embed turn reaper failed")

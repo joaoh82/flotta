@@ -1852,6 +1852,18 @@ class EmbedSkill:
 EMBED_ACTION_TARGETS = ("webhook", "connector")
 EMBED_ACTION_RUN_STATUSES = ("queued", "running", "succeeded", "failed")
 
+#: A run that counts toward the caps: anything but a refusal at a cap, which
+#: sent nothing. Counting refusals would let one visitor who keeps asking hold
+#: the whole embed at its day's cap.
+#: (`substr`, not `LIKE '...%'`: a literal `%` is a placeholder to psycopg.)
+_WENT_OUT = "(error IS NULL OR substr(error, 1, 7) <> 'capped:')"
+#: Why a run ended that its turn did not finish.
+INTERRUPTED_ACTION = "interrupted: it may or may not have reached the target"
+
+
+def new_embed_action_id() -> str:
+    return f"ea-{uuid.uuid4().hex[:24]}"
+
 
 @dataclass(frozen=True, slots=True)
 class EmbedAction:
@@ -7211,14 +7223,19 @@ class FleetStore:
         tool: str | None = None,
         enabled: bool = True,
         limit: int,
+        action_id: str | None = None,
         now: datetime | None = None,
     ) -> EmbedAction:
         """A new action. `EmbedActionExists` for a name the embed has, and
-        `ToolLimitError` past `limit`, the org's `actions` cap."""
+        `ToolLimitError` past `limit`, the org's `actions` cap.
+
+        `action_id` is for a caller that seals the webhook's `secret` under the
+        id first (`new_embed_action_id`), so the action is never stored, and
+        never offered to a visitor's turn, without one."""
         if target_kind not in EMBED_ACTION_TARGETS:
             raise ValueError(f"target_kind is one of {', '.join(EMBED_ACTION_TARGETS)}")
         at = _instant(now) if now is not None else _utcnow()
-        action_id = f"ea-{uuid.uuid4().hex[:24]}"
+        action_id = action_id or new_embed_action_id()
         with self._conn.transaction(guard="embed_actions"):
             if self._conn.execute(
                 "SELECT 1 FROM embed_actions WHERE box_id = ? AND name = ?", (box_id, name)
@@ -7392,7 +7409,7 @@ class FleetStore:
                 if per_conversation is not None and conversation_id is not None:
                     n = self._count_of(
                         "SELECT COUNT(*) AS n FROM embed_action_runs WHERE box_id = ? "
-                        "AND conversation_id = ? AND test = 0",
+                        f"AND conversation_id = ? AND test = 0 AND {_WENT_OUT}",
                         (action.box_id, conversation_id),
                     )
                     if n >= per_conversation:
@@ -7401,7 +7418,7 @@ class FleetStore:
                     since = _instant(moment - timedelta(days=1))
                     n = self._count_of(
                         "SELECT COUNT(*) AS n FROM embed_action_runs WHERE box_id = ? "
-                        "AND test = 0 AND created_at > ?",
+                        f"AND test = 0 AND created_at > ? AND {_WENT_OUT}",
                         (action.box_id, since),
                     )
                     if n >= per_day:
@@ -7457,6 +7474,31 @@ class FleetStore:
                 run_id,
             ),
         )
+
+    def reap_embed_action_runs(self, *, after_s: float, now: datetime | None = None) -> int:
+        """End runs still `running` after `after_s`: their instance died, or
+        a store error kept it from writing the end. They are `failed`, so the
+        same handoff may be called again, with the same idempotency key, which
+        is how the agency's endpoint can tell if the first one reached it."""
+        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = _instant(moment - timedelta(seconds=after_s))
+        # One conditional UPDATE and no transaction, as `finish_embed_action_run`
+        # does: it only ends a run still `running`, so whichever comes second
+        # changes nothing, and no lock is needed.
+        stuck = [
+            row["id"]
+            for row in self._conn.execute(
+                "SELECT id FROM embed_action_runs WHERE status = 'running' AND created_at < ?",
+                (cutoff,),
+            ).fetchall()
+        ]
+        if stuck:
+            self._conn.execute(
+                "UPDATE embed_action_runs SET status = 'failed', finished_at = ?, "
+                "error = ? WHERE status = 'running' AND created_at < ?",
+                (_instant(moment), INTERRUPTED_ACTION, cutoff),
+            )
+        return len(stuck)
 
     def _forget_embed(self, box_id: str) -> None:
         """Every row of an agent's embed. The caller holds the transaction."""
