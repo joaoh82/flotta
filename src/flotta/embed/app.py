@@ -170,9 +170,7 @@ def create_embed_app(
         )
     )
 
-    app.include_router(
-        key_router(store_factory=store_factory, cache=cache, host=host_check(key))
-    )
+    app.include_router(key_router(store_factory=store_factory, cache=cache, host=host_check(key)))
 
     @app.exception_handler(EmbedRefused)
     def _refused(_request: Any, exc: EmbedRefused) -> Any:
