@@ -206,3 +206,161 @@ def test_an_action_whose_secret_cannot_be_sealed_is_not_made(api, fleet, monkeyp
     assert answer.status_code == 503
     with FleetStore(fleet) as store:
         assert store.embed_actions(store.get_box_by_name(BOX).id) == []
+
+
+# -- what the Actions list and the conversation history read (FLOTTA-297) ----------
+
+
+def _ran(store, action, conversation, status, *, at, test=False, error=None):
+    """One run of `action` in `conversation` (or a test), ended as `status`."""
+    import uuid
+
+    run, started = store.begin_embed_action_run(
+        action,
+        idempotency_key=f"eak-{uuid.uuid4().hex}",
+        request={"fields": {"passed": True, "summary": "ok"}, "test": test, "url": HOOK},
+        conversation_id=conversation.id if conversation is not None else None,
+        turn_id=None,
+        test=test,
+        now=at,
+    )
+    assert started == "new"
+    if status != "running":
+        store.finish_embed_action_run(
+            run.id,
+            status,
+            attempts=1,
+            result="HTTP 200" if status == "succeeded" else None,
+            error=error or ("HTTP 500" if status == "failed" else None),
+            now=at,
+        )
+    return run
+
+
+def test_the_actions_list_says_each_ones_last_run_and_its_day(api, fleet):  # noqa: F811
+    from datetime import UTC, datetime, timedelta
+
+    _create(api)
+    _create(api, {**ACTION, "name": "send_quote", "title": "Send a quote"})
+    _create(api, {**ACTION, "name": "never_used", "title": "Never used"})
+    now = datetime.now(UTC)
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name(BOX)
+        handoff = store.embed_action(box.id, "handoff_candidate")
+        quote = store.embed_action(box.id, "send_quote")
+        c = store.open_embed_conversation(
+            box.id, visitor_id="visitor-0000000000000001", origin="https://shop.example"
+        )
+        _ran(store, handoff, c, "succeeded", at=now - timedelta(days=2))
+        _ran(store, handoff, c, "succeeded", at=now - timedelta(minutes=5))
+        _ran(store, handoff, None, "succeeded", at=now - timedelta(minutes=4), test=True)
+        _ran(store, quote, c, "failed", at=now - timedelta(minutes=3))
+        # A refusal at a cap sent nothing: it is no call the day cap counts.
+        _ran(store, quote, c, "failed", at=now - timedelta(minutes=2), error="capped: at most 1")
+
+    listed = api.get(ROUTE, headers=OWNER).json()
+    by_name = {a["name"]: a for a in listed["actions"]}
+    assert listed["calls_24h"] == 2
+    assert listed["calls_day"] == 200 and listed["calls_conversation"] == 20
+    assert by_name["handoff_candidate"]["calls_24h"] == 1
+    # The newest run, a test included.
+    assert by_name["handoff_candidate"]["last_run"]["test"] is True
+    assert by_name["send_quote"]["calls_24h"] == 1
+    assert by_name["send_quote"]["last_run"]["error"] == "capped: at most 1"
+    assert by_name["never_used"] == {**by_name["never_used"], "calls_24h": 0, "last_run": None}
+    assert "whsec_" not in json.dumps(listed)
+
+    # One action's own runs, tests included, newest first.
+    runs = api.get(
+        f"/api/boxes/{BOX}/embed/action-runs?action=handoff_candidate", headers=OWNER
+    ).json()["runs"]
+    assert [r["test"] for r in runs] == [True, False, False]
+    assert {r["action"] for r in runs} == {"handoff_candidate"}
+    gone = api.get(f"/api/boxes/{BOX}/embed/action-runs?action=nothing_here", headers=OWNER)
+    assert gone.status_code == 404
+
+
+def test_conversations_filter_count_and_say_their_actions(api, fleet):  # noqa: F811
+    from datetime import UTC, datetime, timedelta
+
+    from flotta.control.test_embeds_api import _limit, _turn
+
+    _limit(api, 1)
+    api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    _create(api)
+    now = datetime.now(UTC)
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name(BOX)
+        handoff = store.embed_action(box.id, "handoff_candidate")
+
+        def conversation(i):
+            return store.open_embed_conversation(
+                box.id, visitor_id=f"visitor-{i:016d}", origin="https://shop.example"
+            )
+
+        acted = conversation(1)
+        _turn(store, acted, "Can I book?", "done")
+        _ran(store, handoff, acted, "succeeded", at=now)
+        _ran(store, handoff, acted, "failed", at=now)
+        quiet = conversation(2)
+        _turn(store, quiet, "Hours?", "done")
+        cut = conversation(3)
+        _turn(store, cut, "Parking?", "interrupted")
+        live = conversation(4)
+        _turn(store, live, "Hello?", "running")
+        # Last active long ago.
+        old = conversation(5)
+        _turn(store, old, "Old?", "done")
+        store._conn.execute(
+            "UPDATE embed_conversations SET last_at = ? WHERE id = ?",
+            ((now - timedelta(days=40)).isoformat(), old.id),
+        )
+
+    def listed(query=""):
+        answer = api.get(f"/api/boxes/{BOX}/embed/conversations{query}", headers=OWNER)
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    every = listed()
+    assert every["total"] == 5
+    rows = {c["id"]: c for c in every["conversations"]}
+    assert rows[acted.id]["actions"] == {"succeeded": 1, "failed": 1, "running": 0}
+    assert rows[quiet.id]["actions"] == {"succeeded": 0, "failed": 0, "running": 0}
+
+    with_actions = listed("?actions=true")
+    assert with_actions["total"] == 1
+    assert [c["id"] for c in with_actions["conversations"]] == [acted.id]
+    since = (now - timedelta(days=30)).isoformat().replace("+00:00", "Z")
+    recent = listed(f"?since={since}")
+    assert recent["total"] == 4 and old.id not in {c["id"] for c in recent["conversations"]}
+    assert listed(f"?until={since}")["total"] == 1
+    assert {c["id"] for c in listed("?status=answered")["conversations"]} == {
+        acted.id,
+        quiet.id,
+        old.id,
+    }
+    assert [c["id"] for c in listed("?status=cut_short")["conversations"]] == [cut.id]
+    assert [c["id"] for c in listed("?status=in_progress")["conversations"]] == [live.id]
+    # Pages hold the filter, and so does the total.
+    first = listed("?status=answered&limit=2")
+    assert first["total"] == 3 and len(first["conversations"]) == 2
+    rest = listed(f"?status=answered&limit=2&before={first['next']}")
+    assert len(rest["conversations"]) == 1 and rest["total"] == 3
+    for bad in ("status=lost", "since=yesterday"):
+        refused = api.get(f"/api/boxes/{BOX}/embed/conversations?{bad}", headers=OWNER)
+        assert refused.status_code == 422
+
+    # The conversation itself carries its action runs, oldest first, no secret.
+    one = api.get(f"/api/boxes/{BOX}/embed/conversations/{acted.id}", headers=OWNER).json()
+    assert [r["status"] for r in one["action_runs"]] == ["succeeded", "failed"]
+    assert one["action_runs"][0]["request"]["fields"] == {"passed": True, "summary": "ok"}
+    assert (
+        api.get(f"/api/boxes/{BOX}/embed/conversations/{quiet.id}", headers=OWNER).json()[
+            "action_runs"
+        ]
+        == []
+    )
+    # Deleting a conversation takes its runs with it.
+    api.delete(f"/api/boxes/{BOX}/embed/conversations/{acted.id}", headers=OWNER)
+    left = api.get(f"/api/boxes/{BOX}/embed/action-runs", headers=OWNER).json()["runs"]
+    assert acted.id not in {r["conversation_id"] for r in left}

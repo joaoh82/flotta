@@ -357,6 +357,7 @@ def test_summaries_give_questions_status_and_cost_of_this_agents_conversations(s
         "last_question": None,
         "status": "in_progress",
         "cost_eur_nano": 0,
+        "actions": {"succeeded": 0, "failed": 0, "running": 0},
     }
     # Another agent's conversation says nothing, even asked for by id.
     assert said[c.id]["first_question"] is None and said[c.id]["status"] is None
@@ -367,6 +368,7 @@ def test_summaries_give_questions_status_and_cost_of_this_agents_conversations(s
         "last_question": None,
         "status": "busy",
         "cost_eur_nano": 0,
+        "actions": {"succeeded": 0, "failed": 0, "running": 0},
     }
     assert store.embed_conversation_summaries(box.id, []) == {}
 
@@ -511,3 +513,62 @@ def test_caps_are_merged_and_null_takes_the_default(store):
     assert (caps["daily_turns"], caps["badge_locked"], caps["kb_chunks"]) == (1000, True, 1500)
     with pytest.raises(UnknownEntityError):
         store.set_org_embed_caps("nobody", {"daily_turns": 1})
+
+
+def test_a_list_of_conversations_is_filtered_and_counted_on_both_engines(store):
+    """FLOTTA-297: by when last active, by status from the latest turn, and by
+    having called an action, in the same SQL on SQLite and Postgres."""
+    box = store.create_box("eng-a")
+    now = datetime.now(UTC).replace(microsecond=0)
+    answered = _conversation(store, box, visitor="visitor-aaaaaaaaaaaa")
+    _ended(store, answered, "first", "failed", at=now - timedelta(minutes=3))
+    _ended(store, answered, "again", "done", at=now - timedelta(minutes=2))
+    cut = _conversation(store, box, visitor="visitor-bbbbbbbbbbbb")
+    _ended(store, cut, "cut", "interrupted", at=now)
+    live = _conversation(store, box, visitor="visitor-cccccccccccc")
+    _ended(store, live, "live", "running", at=now)
+    action = store.create_embed_action(
+        box.id,
+        action_id="ea-000000000000000000000001",
+        secret=None,
+        name="book_visit",
+        title="Book a visit",
+        description="When the visitor has picked a time, book it.",
+        schema={"type": "object", "properties": {}, "additionalProperties": False},
+        target_kind="webhook",
+        url="https://hooks.example/book",
+        server=None,
+        tool=None,
+        enabled=True,
+        limit=15,
+    )
+    run, _ = store.begin_embed_action_run(
+        action,
+        idempotency_key="eak-1",
+        request={"fields": {}, "test": False},
+        conversation_id=cut.id,
+        now=now,
+    )
+    store.finish_embed_action_run(run.id, "succeeded", attempts=1, now=now)
+
+    def ids(**filters):
+        found = {c.id for c in store.embed_conversations(box.id, **filters)}
+        assert store.count_embed_conversations(box.id, **filters) == len(found)
+        return found
+
+    assert ids() == {answered.id, cut.id, live.id}
+    assert ids(status="answered") == {answered.id}
+    assert ids(status="cut_short") == {cut.id}
+    assert ids(status="in_progress") == {live.id}
+    assert ids(status="failed") == set()
+    assert ids(with_actions=True) == {cut.id}
+    assert ids(since=now + timedelta(minutes=1)) == set()
+    assert ids(until=now - timedelta(minutes=1)) == {answered.id}
+    assert store.embed_conversation_summaries(box.id, [cut.id])[cut.id]["actions"] == {
+        "succeeded": 1,
+        "failed": 0,
+        "running": 0,
+    }
+    calls, each = store.embed_action_activity(box.id)
+    assert calls == 1 and each[action.id]["calls_24h"] == 1
+    assert each[action.id]["last_run"].id == run.id
