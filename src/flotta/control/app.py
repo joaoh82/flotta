@@ -42,6 +42,7 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -5377,14 +5378,23 @@ def create_app(
             store.close()
 
     def _when(name: str, raw: str | None) -> datetime | None:
-        """An ISO 8601 instant from a query, with its zone (UTC if none)."""
+        """An ISO 8601 instant from a query, in UTC (UTC if it names no zone).
+
+        A `+` sent unencoded arrives as a space, so a space before an offset
+        is read as the `+` it was. A time whose offset carries it past the
+        first or last representable instant is refused like any bad time,
+        rather than failing later in the store.
+        """
         if raw is None or raw == "":
             return None
+        text = re.sub(r" (\d{2}:?\d{2})$", r"+\1", raw)
         try:
-            parsed = datetime.fromisoformat(raw)
-        except ValueError as exc:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
+        except (ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"{name} is an ISO 8601 time") from exc
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
     @app.get("/api/boxes/{box_id}/embed/conversations")
     def list_box_embed_conversations(

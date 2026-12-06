@@ -346,7 +346,16 @@ def test_conversations_filter_count_and_say_their_actions(api, fleet):  # noqa: 
     assert first["total"] == 3 and len(first["conversations"]) == 2
     rest = listed(f"?status=answered&limit=2&before={first['next']}")
     assert len(rest["conversations"]) == 1 and rest["total"] == 3
-    for bad in ("status=lost", "since=yesterday"):
+    # A `+` sent unencoded arrives as a space, and is read as the `+` it was.
+    bare = (now - timedelta(days=30)).isoformat()
+    assert "+00:00" in bare and listed(f"?since={bare}")["total"] == 4
+    # Past the first or last instant once its offset is applied: refused, not a 500.
+    for bad in (
+        "status=lost",
+        "since=yesterday",
+        "since=0001-01-01T00:00:00%2B05:00",
+        "until=9999-12-31T23:59:59-05:00",
+    ):
         refused = api.get(f"/api/boxes/{BOX}/embed/conversations?{bad}", headers=OWNER)
         assert refused.status_code == 422
 
