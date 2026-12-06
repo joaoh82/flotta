@@ -229,6 +229,153 @@ def test_conversations_are_listed_read_and_deleted(api, fleet):
     assert other.status_code == 404
 
 
+def _turn(store, conversation, question, status, *, cost_key=None):
+    """One visitor turn that ended as `status`, with one priced call if `cost_key`."""
+    from decimal import Decimal
+
+    from flotta.gateway.fake import FAKE_MODEL
+
+    turn = store.enqueue_embed_turn(conversation, stale_after_s=90)
+    store.add_embed_message(conversation, "visitor", question, turn_id=turn.id)
+    if status == "busy":
+        store.finish_embed_turn(turn.id, "busy", error_code="busy")
+        return turn
+    store.try_start_embed_turn(turn.id, cap=5)
+    if cost_key:
+        store.record_usage(
+            conversation.box_id,
+            model=FAKE_MODEL,
+            upstream="custom",
+            tokens_in=1_000_000,
+            tokens_out=0,
+            idempotency_key=cost_key,
+            eur_per_usd=Decimal("1"),
+            embed_turn_id=turn.id,
+        )
+    if status in ("queued", "running"):
+        return turn
+    store.add_embed_message(conversation, "assistant", f"re: {question}", turn_id=turn.id)
+    store.finish_embed_turn(turn.id, status, error_code=None if status == "done" else status)
+    return turn
+
+
+def test_the_list_says_each_conversations_questions_status_and_cost(api, fleet):
+    """FLOTTA-293: the Embed tab's table, without opening each conversation."""
+    from flotta.gateway.fake import FAKE_PRICE
+
+    _limit(api, 1)
+    api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    with FleetStore(fleet) as store:
+        store.refresh_prices([FAKE_PRICE])
+        box = store.get_box_by_name(BOX)
+
+        def conversation(i):
+            return store.open_embed_conversation(
+                box.id, visitor_id=f"visitor-{i:016d}", origin="https://shop.example"
+            )
+
+        answered = conversation(1)
+        _turn(store, answered, "How much is whitening?", "done", cost_key="a")
+        _turn(store, answered, "x" * 300, "done", cost_key="b")
+        cut = conversation(2)
+        _turn(store, cut, "Saturday?", "done")
+        _turn(store, cut, "And Sunday?", "interrupted")
+        failed = conversation(3)
+        _turn(store, failed, "Parking?", "interrupted")
+        _turn(store, failed, "Parking, again?", "failed")
+        away = conversation(4)
+        _turn(store, away, "Anyone?", "busy")
+        live = conversation(5)
+        _turn(store, live, "Still there?", "failed")
+        _turn(store, live, "Hello?", "running")
+        quiet = conversation(6)
+
+    listed = api.get(f"/api/boxes/{BOX}/embed/conversations", headers=OWNER).json()
+    by_id = {c["id"]: c for c in listed["conversations"]}
+    one = by_id[answered.id]
+    assert one["first_question"] == "How much is whitening?"
+    assert one["last_question"] == "x" * 200
+    assert one["status"] == "answered" and one["cost_eur_nano"] > 0
+    assert by_id[cut.id]["status"] == "cut_short" and by_id[cut.id]["cost_eur_nano"] == 0
+    assert by_id[failed.id]["status"] == "failed"
+    assert by_id[away.id]["status"] == "busy" and by_id[away.id]["last_question"] is None
+    assert by_id[live.id]["status"] == "in_progress"
+    assert by_id[quiet.id]["status"] is None and by_id[quiet.id]["first_question"] is None
+    # Each one's own: the most a conversation can cost is its own calls.
+    assert (
+        by_id[answered.id]["cost_eur_nano"]
+        == (
+            api.get(f"/api/boxes/{BOX}/embed/conversations/{answered.id}", headers=OWNER).json()[
+                "cost_eur_nano"
+            ]
+        )
+    )
+
+
+def test_the_embed_says_today_and_what_it_keeps(api, fleet):
+    """FLOTTA-293: today since midnight UTC, as the daily cap counts it, and
+    the rules and retention the agency is told."""
+    from flotta.embed.runtime import rules_said
+    from flotta.gateway.fake import FAKE_PRICE
+
+    _limit(api, 1)
+    api.put(f"/api/boxes/{BOX}/embed", json={"enabled": True}, headers=OWNER)
+    empty = api.get(f"/api/boxes/{BOX}/embed", headers=OWNER).json()["embed"]
+    assert {k: empty["today"][k] for k in ("turns", "conversations", "cut_short", "busy")} == {
+        "turns": 0,
+        "conversations": 0,
+        "cut_short": 0,
+        "busy": 0,
+    }
+    assert empty["today"]["cost_eur_nano"] == 0
+    assert empty["today"]["resets_at"].endswith("T00:00:00+00:00")
+    assert empty["retention_days"] == 90
+    assert empty["rules"] == rules_said(actions=False)
+    assert "Take no actions" in " ".join(empty["rules"])
+
+    with FleetStore(fleet) as store:
+        store.refresh_prices([FAKE_PRICE])
+        box = store.get_box_by_name(BOX)
+        a = store.open_embed_conversation(
+            box.id, visitor_id="visitor-0000000000000001", origin="https://shop.example"
+        )
+        _turn(store, a, "one", "done", cost_key="a")
+        _turn(store, a, "two", "cancelled")
+        b = store.open_embed_conversation(
+            box.id, visitor_id="visitor-0000000000000002", origin="https://shop.example"
+        )
+        _turn(store, b, "three", "busy")
+        # Another agent's visitors are not this one's.
+        other = store.get_box_by_name("sales--acme--agency-x")
+        store.put_embed(other.id, {"enabled": False}, default_prompt="")
+        c = store.open_embed_conversation(
+            other.id, visitor_id="visitor-0000000000000003", origin="https://shop.example"
+        )
+        _turn(store, c, "elsewhere", "done")
+
+    today = api.get(f"/api/boxes/{BOX}/embed", headers=OWNER).json()["embed"]["today"]
+    assert {k: today[k] for k in ("turns", "conversations", "cut_short", "busy")} == {
+        "turns": 3,
+        "conversations": 2,
+        "cut_short": 1,
+        "busy": 1,
+    }
+    assert today["cost_eur_nano"] > 0
+
+
+def test_the_rules_the_agency_reads_are_the_guardrails_one_for_one():
+    """A rule added to the guardrail must be said on the Embed tab too."""
+    from flotta.embed.runtime import GUARDRAIL, GUARDRAIL_WITH_ACTIONS, rules_said
+
+    def bullets(text):
+        return [line for line in text.splitlines() if line.startswith("- ")]
+
+    assert len(rules_said(actions=False)) == len(bullets(GUARDRAIL))
+    assert len(rules_said(actions=True)) == len(bullets(GUARDRAIL_WITH_ACTIONS))
+    for said in (rules_said(actions=False), rules_said(actions=True)):
+        assert not any("—" in s or "–" in s for s in said)
+
+
 def test_a_conversation_shows_each_turn_and_what_it_cost(api, fleet):
     """FLOTTA-289: every model call of a turn is on it, read live from the
     ledger, and an answer cut short says so."""

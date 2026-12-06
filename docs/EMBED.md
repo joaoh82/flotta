@@ -18,11 +18,11 @@ All routes take an agency token or session for the agent's org. Reads need `flee
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/boxes/<agent>/embed` | The embed: settings, key, sites, `serving`, `paused_by_plan`, the caps it runs under, and the badge (`badge` the agency's choice, `badge_locked` the plan's, `badge_shown` what visitors see). Before it exists, what it would start with. |
+| `GET /api/boxes/<agent>/embed` | The embed: settings, key, sites, `serving`, `paused_by_plan`, the caps it runs under, and the badge (`badge` the agency's choice, `badge_locked` the plan's, `badge_shown` what visitors see). Before it exists, what it would start with. Also, for the agency's Embed tab: `today` since midnight UTC (`turns` as the daily cap counts them, `conversations` active, `cost_eur_nano`, `cut_short` and `busy` turns, and `resets_at`), `retention_days`, and `rules`, Flotta's rules a sentence each (see [Skills and memory](#skills-and-memory)). |
 | `PUT /api/boxes/<agent>/embed` | Change it. Fields: `enabled`, `public_prompt`, `greeting`, `starters` (up to 4), `title`, `accent` (`#rrggbb`), `position` (`left` or `right`), `badge`. A field left out is kept. |
 | `POST /api/boxes/<agent>/embed/keys` | A new public key. The old one names nothing from that moment: every snippet still carrying it is refused. |
 | `PUT /api/boxes/<agent>/embed/origins` | Replace the list of sites: `{"origins": ["https://www.example.com"]}`. |
-| `GET /api/boxes/<agent>/embed/conversations` | Visitor conversations, most recently active first. `?limit=` 1 to 100 (25), `?before=<id>` for the next page; `next` names it. |
+| `GET /api/boxes/<agent>/embed/conversations` | Visitor conversations, most recently active first. `?limit=` 1 to 100 (25), `?before=<id>` for the next page; `next` names it. Each says its visitor's `first_question` and `last_question` (200 characters, `null` for one question), its `status` (`in_progress`, else `failed`, `cut_short`, `busy` or `answered` by the turn that matters most, `null` before any turn) and `cost_eur_nano`. |
 | `GET /api/boxes/<agent>/embed/conversations/<id>` | One conversation and its messages, with citations and `interrupted` on an answer cut short. `turns` lists each turn with its status, `error_code`, `calls`, tokens and `cost_eur_nano`, and `cost_eur_nano` is the conversation's total (`null` when a call had no price). |
 | `GET /api/boxes/<agent>/embed/skills` | The skills visitors' turns are given (see [Skills and memory](#skills-and-memory)). |
 | `POST /api/boxes/<agent>/embed/skills/import` | Read the agent's skills off its machine (this wakes it) and keep the instruction-only ones. Answers `{skills, imported, excluded}`, each excluded skill with why. |

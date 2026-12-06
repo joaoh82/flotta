@@ -5164,7 +5164,9 @@ def create_app(
         return box
 
     def _embed_view(store: Any, box: Any) -> dict[str, Any]:
-        from flotta.embed.config import DEFAULT_ACCENT, effective_caps
+        from flotta.embed.config import DEFAULT_ACCENT, effective_caps, resolve_retention_days
+        from flotta.embed.runtime import rules_said
+        from flotta.settings import layered
 
         embed = store.embed_for_box(box.id)
         org = store.get_org(box.org)
@@ -5203,6 +5205,23 @@ def create_app(
             "caps": caps,
             "created_at": embed.created_at if embed is not None else None,
             "updated_at": embed.updated_at if embed is not None else None,
+            # The Embed tab's (FLOTTA-293): today since midnight UTC, when the
+            # daily cap resets; how long conversations are kept; and Flotta's
+            # rules as the agency reads them, with actions if it has any on.
+            "today": _embed_today(store, box.id),
+            "retention_days": resolve_retention_days(layered(store)),
+            "rules": rules_said(
+                actions=embed is not None and bool(store.embed_actions(box.id, enabled_only=True))
+            ),
+        }
+
+    def _embed_today(store: Any, box_id: str) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return {
+            **store.embed_day(box_id, midnight),
+            "since": midnight.isoformat(),
+            "resets_at": (midnight + timedelta(days=1)).isoformat(),
         }
 
     def _embed_title(box: Any, meta: Any) -> str:
@@ -5350,8 +5369,13 @@ def create_app(
         try:
             box = _embed_box(store, token, box_id)
             found = store.embed_conversations(box.id, limit=limit, before=before)
+            # What the list shows of each (FLOTTA-293): the visitor's first and
+            # latest question, a status from its turns, and what it cost.
+            said = store.embed_conversation_summaries(box.id, [c.id for c in found])
             return {
-                "conversations": [_embed_conversation_view(c) for c in found],
+                "conversations": [
+                    {**_embed_conversation_view(c), **said.get(c.id, {})} for c in found
+                ],
                 "next": found[-1].id if len(found) == limit else None,
             }
         finally:

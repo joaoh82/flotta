@@ -243,6 +243,97 @@ def test_turns_are_counted_by_visitor_and_by_embed(store):
     assert store.embed_visitor_turns(box.id, now - timedelta(days=1))[0] == 3
 
 
+def _ended(store, c, question, status, *, at, priced=None):
+    """A turn of `c` begun at `at` that ended as `status`, with one call if `priced`."""
+    from decimal import Decimal
+
+    from flotta.gateway.fake import FAKE_MODEL
+
+    turn = store.enqueue_embed_turn(c, stale_after_s=90, now=at)
+    store.add_embed_message(c, "visitor", question, turn_id=turn.id, now=at)
+    if priced is not None:
+        store.record_usage(
+            c.box_id,
+            model=FAKE_MODEL if priced else "no-such/model",
+            upstream="custom",
+            tokens_in=1_000_000,
+            tokens_out=0,
+            idempotency_key=f"{turn.id}-call",
+            eur_per_usd=Decimal("1"),
+            embed_turn_id=turn.id,
+        )
+    if status != "queued":
+        store.finish_embed_turn(turn.id, status, now=at)
+    return turn
+
+
+def test_a_day_counts_turns_conversations_cost_and_endings(store):
+    """FLOTTA-293: the Embed tab's "Today", in the same SQL on both engines."""
+    from flotta.gateway.fake import FAKE_PRICE
+
+    store.refresh_prices([FAKE_PRICE])
+    box = store.create_box("eng-a")
+    now = datetime.now(UTC).replace(microsecond=0)
+    midnight = now.replace(hour=0, minute=0, second=0)
+    early = midnight + timedelta(seconds=1)
+    yesterday = midnight - timedelta(hours=1)
+    a = _conversation(store, box, visitor="visitor-aaaaaaaaaaaa")
+    _ended(store, a, "old", "done", at=yesterday, priced=True)
+    _ended(store, a, "one", "done", at=early, priced=True)
+    _ended(store, a, "two", "interrupted", at=early)
+    b = _conversation(store, box, visitor="visitor-bbbbbbbbbbbb")
+    _ended(store, b, "three", "busy", at=early)
+    _ended(store, b, "four", "cancelled", at=early)
+
+    day = store.embed_day(box.id, midnight)
+    assert day["turns"] == 4 and day["conversations"] == 2
+    assert day["cut_short"] == 2 and day["busy"] == 1
+    assert day["cost_eur_nano"] > 0
+    assert day["cost_eur_nano"] < store.embed_day(box.id, yesterday)["cost_eur_nano"]
+    # A call with no price makes the sum unknown, never short.
+    _ended(store, b, "five", "done", at=early, priced=False)
+    assert store.embed_day(box.id, midnight)["cost_eur_nano"] is None
+    assert store.embed_day(store.create_box("eng-b").id, midnight) == {
+        "turns": 0,
+        "conversations": 0,
+        "cost_eur_nano": 0,
+        "cut_short": 0,
+        "busy": 0,
+    }
+
+
+def test_summaries_give_questions_status_and_cost_of_this_agents_conversations(store):
+    from flotta.gateway.fake import FAKE_PRICE
+
+    store.refresh_prices([FAKE_PRICE])
+    box = store.create_box("eng-a")
+    other = store.create_box("eng-b")
+    now = datetime.now(UTC)
+    a = _conversation(store, box, visitor="visitor-aaaaaaaaaaaa")
+    _ended(store, a, "first?", "done", at=now - timedelta(minutes=3), priced=True)
+    _ended(store, a, "middle?", "done", at=now - timedelta(minutes=2))
+    _ended(store, a, "last?", "interrupted", at=now - timedelta(minutes=1))
+    b = _conversation(store, box, visitor="visitor-bbbbbbbbbbbb")
+    _ended(store, b, "only?", "queued", at=now)
+    c = _conversation(store, other, visitor="visitor-cccccccccccc")
+    _ended(store, c, "not yours", "done", at=now)
+    empty = _conversation(store, box, visitor="visitor-dddddddddddd")
+
+    said = store.embed_conversation_summaries(box.id, [a.id, b.id, c.id, empty.id])
+    assert said[a.id]["first_question"] == "first?" and said[a.id]["last_question"] == "last?"
+    assert said[a.id]["status"] == "cut_short" and said[a.id]["cost_eur_nano"] > 0
+    assert said[b.id] == {
+        "first_question": "only?",
+        "last_question": None,
+        "status": "in_progress",
+        "cost_eur_nano": 0,
+    }
+    # Another agent's conversation says nothing, even asked for by id.
+    assert said[c.id]["first_question"] is None and said[c.id]["status"] is None
+    assert said[empty.id]["status"] is None
+    assert store.embed_conversation_summaries(box.id, []) == {}
+
+
 # -- the shared rate counter ----------------------------------------------------------------
 
 
