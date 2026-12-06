@@ -63,6 +63,9 @@ CAP_KINDS = (
     "kb_sources",
     "crawl_pages",
     "kb_file_mb",
+    "actions",
+    "action_calls_conversation",
+    "action_calls_day",
 )
 DAILY_TURNS_ENV = "FLOTTA_EMBED_DAILY_TURNS"
 VISITOR_TURNS_HOUR_ENV = "FLOTTA_EMBED_VISITOR_TURNS_HOUR"
@@ -72,6 +75,14 @@ VISITOR_TURNS_HOUR_ENV = "FLOTTA_EMBED_VISITOR_TURNS_HOUR"
 DEFAULT_DAILY_TURNS = 1_000
 DEFAULT_VISITOR_TURNS_HOUR = 30
 DEFAULT_CONCURRENT_TURNS = 5
+#: Actions (FLOTTA-296): how many an embed may have, and how often visitors'
+#: turns may call them. The hosted plans set `actions` (Studio 3, Agency 15).
+ACTIONS_ENV = "FLOTTA_EMBED_ACTIONS"
+ACTION_CALLS_CONVERSATION_ENV = "FLOTTA_EMBED_ACTION_CALLS_CONVERSATION"
+ACTION_CALLS_DAY_ENV = "FLOTTA_EMBED_ACTION_CALLS_DAY"
+DEFAULT_ACTIONS = 15
+DEFAULT_ACTION_CALLS_CONVERSATION = 20
+DEFAULT_ACTION_CALLS_DAY = 200
 #: The knowledge-base caps are the knowledge base's to default (FLOTTA-290):
 #: unset here is "its own default", not "no limit".
 
@@ -302,6 +313,11 @@ def effective_caps(raw: str | None, env: Mapping[str, str] | None = None) -> dic
         "kb_sources": None,
         "crawl_pages": None,
         "kb_file_mb": None,
+        "actions": _env_int(env, ACTIONS_ENV, DEFAULT_ACTIONS),
+        "action_calls_conversation": _env_int(
+            env, ACTION_CALLS_CONVERSATION_ENV, DEFAULT_ACTION_CALLS_CONVERSATION
+        ),
+        "action_calls_day": _env_int(env, ACTION_CALLS_DAY_ENV, DEFAULT_ACTION_CALLS_DAY),
     }
     caps.update(stored_caps(raw))
     return caps

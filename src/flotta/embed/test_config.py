@@ -121,7 +121,13 @@ def test_caps_are_whole_numbers_or_null_and_badge_locked_a_flag():
         "badge_locked": True,
         "kb_chunks": None,
     }
-    for bad in ({"daily_turns": -1}, {"daily_turns": True}, {"badge_locked": 1}, {"actions": 3}):
+    for bad in (
+        {"daily_turns": -1},
+        {"daily_turns": True},
+        {"badge_locked": 1},
+        {"actions": -3},
+        {"voice_minutes": 3},
+    ):
         with pytest.raises(InvalidEmbed):
             checked_caps(bad)
 

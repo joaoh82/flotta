@@ -156,6 +156,11 @@ projects:
               # The visitor's address, past the embed host's proxy.
               - key: FLOTTA_TRUSTED_PROXY_HOPS
                 sync: false
+              # The control plane's, if it has one: an embed action's webhook
+              # secret is sealed with it (FLOTTA-296). Leave it unset where the
+              # control plane has none, so both derive it from the signing key.
+              - key: FLOTTA_SECRETS_KEY
+                sync: false
               # Optional: questions embedded for the knowledge base's vector
               # search, as the control plane embeds passages (FLOTTA-290).
               # Unset, search uses words alone.

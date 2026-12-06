@@ -32,7 +32,7 @@ from flotta.caller import resolve_trusted_proxy_hops
 from flotta.embed.admission import BAD_REQUEST
 from flotta.embed.cache import ConfigCache
 from flotta.embed.public import EmbedRefused, host_check, public_router, refusal_response
-from flotta.embed.runtime import QUEUED_REAP_S, Runtime, Search
+from flotta.embed.runtime import POLL_S, QUEUE_WAIT_S, QUEUED_REAP_S, Runtime, Search
 from flotta.embed.turns import turn_router
 from flotta.store import FleetStore, postgres_target
 
@@ -74,6 +74,8 @@ def create_embed_app(
     transport: httpx.AsyncBaseTransport | None = None,
     embedder_transport: httpx.AsyncBaseTransport | None = None,
     search: Search | None = None,
+    action_transport: httpx.AsyncBaseTransport | None = None,
+    resolve: Any = None,
     reap_every_s: float | None = REAP_EVERY_S,
     queue_wait_s: float | None = None,
     poll_s: float | None = None,
@@ -82,7 +84,9 @@ def create_embed_app(
 
     `transport` reaches the gateway and `embedder_transport` the model
     endpoint a visitor's question is embedded at; `search` stands in for the
-    knowledge base. They are for tests and `just local`. `reap_every_s=None` runs no reaper.
+    knowledge base; `action_transport` and `resolve` are where actions go out
+    and how a webhook's host resolves (FLOTTA-296). They are for tests and
+    `just local`. `reap_every_s=None` runs no reaper.
     """
     key = signing_key if signing_key is not None else resolve_signing_key()
     if not key:
@@ -102,8 +106,11 @@ def create_embed_app(
         transport=transport,
         embedder_transport=embedder_transport,
         search=search,
+        action_transport=action_transport,
+        resolve=resolve,
         clock=clock,
-        **tuning,
+        queue_wait_s=tuning.get("queue_wait_s", QUEUE_WAIT_S),
+        poll_s=tuning.get("poll_s", POLL_S),
     )
     cache = ConfigCache(store_factory, env=env, clock=clock)
 
@@ -187,6 +194,11 @@ def reap(store: Any, runtime: Runtime, *, now: datetime | None = None) -> dict[s
     )
     if settled:
         counts["settled"] = settled
+    # Past the longest a turn may run, an action run still `running` has nobody
+    # to finish it.
+    interrupted = store.reap_embed_action_runs(after_s=runtime.stale_after_s, now=moment)
+    if interrupted:
+        counts["actions_interrupted"] = interrupted
     return counts
 
 
@@ -201,7 +213,7 @@ async def reap_loop(store_factory: Callable[[], Any], runtime: Runtime, *, every
     while True:
         try:
             counts = await asyncio.to_thread(once)
-            if counts.get("failed") or counts.get("busy"):
+            if counts.get("failed") or counts.get("busy") or counts.get("actions_interrupted"):
                 _log.info("embed turns ended by the reaper: %s", counts)
         except Exception:
             _log.exception("the embed turn reaper failed")

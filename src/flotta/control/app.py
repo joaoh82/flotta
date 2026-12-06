@@ -805,6 +805,11 @@ def create_app(
     #: Injected for the reason `reachable` is: an `httpx.AsyncBaseTransport`;
     #: `None` is the network. Nothing is sent without `$FLOTTA_GATEWAY_URL`.
     next_steps_transport: Any = None,
+    #: Where an embed action's test call goes (FLOTTA-296), and how a webhook's
+    #: host resolves: an `httpx.AsyncBaseTransport` and an async resolver.
+    #: Injected for the reason `reachable` is; `None` is the network.
+    embed_action_transport: Any = None,
+    embed_action_resolve: Any = None,
 ) -> Any:
     """Build the control-plane app.
 
@@ -5545,6 +5550,308 @@ def create_app(
                 {"by": token.subject if token else "operator", "name": name},
             )
             return {"deleted": name}
+        finally:
+            store.close()
+
+    # An embed's actions (FLOTTA-296, `flotta.embed.actions`): what the agent
+    # may do for a visitor, a signed webhook or a connector's write tool. Run
+    # by the embed service during a turn; here, only set up and tested.
+
+    def _actions_allow_local() -> bool:
+        from flotta.alerts import allow_local_webhooks
+
+        return allow_local_webhooks(keyless=not key, env=dict(os.environ))
+
+    def _action(store: Any, box: Any, name: str) -> Any:
+        found = store.embed_action(box.id, name)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"no action {name!r}")
+        return found
+
+    def _check_connector(store: Any, box: Any, server: str | None, tool: str | None) -> None:
+        from flotta.embed.actions import connector_problem
+        from flotta.settings import layered
+
+        problem = connector_problem(store, box, server or "", tool or "", layered(store))
+        if problem is not None:
+            raise HTTPException(status_code=422, detail=problem)
+
+    @app.get("/api/boxes/{box_id}/embed/actions")
+    def list_box_embed_actions(box_id: str, token: Token | None = needs_read) -> Any:
+        """An embed's actions, and how many its plan allows."""
+        from flotta.embed.actions import action_json
+        from flotta.embed.config import effective_caps
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            org = store.get_org(box.org)
+            caps = effective_caps(org.embed_caps if org is not None else None)
+            return {
+                "actions": [action_json(a) for a in store.embed_actions(box.id)],
+                "max": caps["actions"],
+            }
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/embed/actions", status_code=201)
+    def create_box_embed_action(
+        box_id: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """A new action: `{name, title?, description, schema, target, enabled?}`,
+        `target` being `{kind: webhook, url}` or `{kind: connector, server,
+        tool}`. A webhook's signing `secret` is in this answer and no other,
+        but `rotate-secret`'s."""
+        from flotta.embed.actions import (
+            InvalidAction,
+            action_json,
+            checked_action,
+            new_secret,
+            secret_context,
+        )
+        from flotta.embed.config import effective_caps
+        from flotta.store import EmbedActionExists, ToolLimitError, new_embed_action_id
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if is_terminal("box", box.status):
+                raise HTTPException(status_code=409, detail=f"box {box.name!r} is {box.status}")
+            try:
+                given = checked_action(body, allow_local=_actions_allow_local())
+            except InvalidAction as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if given.target_kind == "connector":
+                _check_connector(store, box, given.server, given.tool)
+            org = store.get_org(box.org)
+            caps = effective_caps(org.embed_caps if org is not None else None)
+            # A webhook's secret is sealed under the action's id before the
+            # action is stored, and stored with it: a visitor's turn never
+            # finds the action without one.
+            action_id = new_embed_action_id()
+            secret = sealed = None
+            if given.target_kind == "webhook":
+                secret = new_secret()
+                sealed = _seal(secret, secret_context(box.id, action_id))
+            try:
+                action = store.create_embed_action(
+                    box.id,
+                    action_id=action_id,
+                    secret=sealed,
+                    name=given.name,
+                    title=given.title,
+                    description=given.description,
+                    schema=given.schema,
+                    target_kind=given.target_kind,
+                    url=given.url,
+                    server=given.server,
+                    tool=given.tool,
+                    enabled=given.enabled,
+                    limit=int(caps["actions"]),
+                )
+            except EmbedActionExists as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ToolLimitError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            answer = action_json(action)
+            if secret is not None:
+                answer = {**answer, "secret": secret}
+            store.add_event(
+                "box",
+                box.id,
+                "embed_action_created",
+                {
+                    "by": token.subject if token else "operator",
+                    "name": action.name,
+                    "kind": action.target_kind,
+                },
+            )
+            return answer
+        finally:
+            store.close()
+
+    @app.get("/api/boxes/{box_id}/embed/actions/{name}")
+    def get_box_embed_action(box_id: str, name: str, token: Token | None = needs_read) -> Any:
+        from flotta.embed.actions import action_json
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            return action_json(_action(store, box, name))
+        finally:
+            store.close()
+
+    @app.put("/api/boxes/{box_id}/embed/actions/{name}")
+    def put_box_embed_action(
+        box_id: str, name: str, body: dict[str, Any], token: Token | None = needs_write
+    ) -> Any:
+        """Change an action's title, description, fields, target or `enabled`.
+        Its name and kind stay; a disabled one is kept and offered to nobody."""
+        from flotta.embed.actions import InvalidAction, action_json, checked_changes
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            current = _action(store, box, name)
+            try:
+                changes = checked_changes(body, current, allow_local=_actions_allow_local())
+            except InvalidAction as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if current.target_kind == "connector" and (
+                "server" in changes or "tool" in changes or changes.get("enabled")
+            ):
+                _check_connector(
+                    store,
+                    box,
+                    changes.get("server", current.server),
+                    changes.get("tool", current.tool),
+                )
+            updated = store.update_embed_action(box.id, name, changes) if changes else current
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"no action {name!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "embed_action_changed",
+                {
+                    "by": token.subject if token else "operator",
+                    "name": name,
+                    "fields": sorted(changes),
+                },
+            )
+            return action_json(updated)
+        finally:
+            store.close()
+
+    @app.delete("/api/boxes/{box_id}/embed/actions/{name}")
+    def delete_box_embed_action(box_id: str, name: str, token: Token | None = needs_write) -> Any:
+        """Remove an action. What it did stays in the runs."""
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            if not store.delete_embed_action(box.id, name):
+                raise HTTPException(status_code=404, detail=f"no action {name!r}")
+            store.add_event(
+                "box",
+                box.id,
+                "embed_action_removed",
+                {"by": token.subject if token else "operator", "name": name},
+            )
+            return {"deleted": name}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/embed/actions/{name}/rotate-secret")
+    def rotate_box_embed_action_secret(
+        box_id: str, name: str, token: Token | None = needs_write
+    ) -> Any:
+        """A webhook action's new signing secret, shown this once. The old one
+        signs nothing from now on."""
+        from flotta.embed.actions import new_secret, secret_context
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            action = _action(store, box, name)
+            if action.target_kind != "webhook":
+                raise HTTPException(status_code=409, detail="only a webhook action has a secret")
+            secret = new_secret()
+            store.set_embed_action_secret(
+                box.id, name, _seal(secret, secret_context(box.id, action.id))
+            )
+            store.add_event(
+                "box",
+                box.id,
+                "embed_action_secret_rotated",
+                {"by": token.subject if token else "operator", "name": name},
+            )
+            return {"name": name, "secret": secret}
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/embed/actions/{name}/test")
+    async def test_box_embed_action(
+        box_id: str,
+        name: str,
+        body: dict[str, Any] | None = None,
+        token: Token | None = needs_write,
+    ) -> Any:
+        """Send the action once, marked `test: true`, with `{fields}` or made-up
+        ones that fit. No visitor and no caps; the run is recorded with no
+        conversation. Answers `{status, run}`."""
+        import uuid
+
+        from flotta.embed.actions import (
+            InvalidArguments,
+            checked_arguments,
+            run_json,
+            sample_fields,
+        )
+        from flotta.embed.runtime import run_action
+
+        def setup() -> Any:
+            store = store_factory()
+            try:
+                box = _embed_box(store, token, box_id)
+                return _action(store, box, name)
+            finally:
+                store.close()
+
+        action = await asyncio.to_thread(setup)
+        given = (body or {}).get("fields")
+        try:
+            fields = checked_arguments(
+                action.schema, given if given is not None else sample_fields(action.schema)
+            )
+        except InvalidArguments as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        async def in_store(work: Any) -> Any:
+            def run() -> Any:
+                inner = store_factory()
+                try:
+                    return work(inner)
+                finally:
+                    inner.close()
+
+            return await asyncio.to_thread(run)
+
+        outcome, run = await run_action(
+            in_store,
+            action,
+            fields,
+            key=f"eak-test-{uuid.uuid4().hex[:24]}",
+            conversation_id=None,
+            turn_id=None,
+            messages=[],
+            test=True,
+            per_conversation=None,
+            per_day=None,
+            signing_key=key or "",
+            env=None,
+            transport=embed_action_transport,
+            resolve=embed_action_resolve,
+        )
+        return {"status": outcome, "run": run_json(run)}
+
+    @app.get("/api/boxes/{box_id}/embed/action-runs")
+    def list_box_embed_action_runs(
+        box_id: str,
+        conversation_id: str | None = None,
+        limit: int = 100,
+        token: Token | None = needs_read,
+    ) -> Any:
+        """What an embed's actions did, newest first: the audit log. Never a
+        secret: a webhook's URL, the fields, and what came back."""
+        from flotta.embed.actions import run_json
+
+        store = store_factory()
+        try:
+            box = _embed_box(store, token, box_id)
+            runs = store.embed_action_runs(
+                box.id, conversation_id=conversation_id, limit=max(1, min(limit, 500))
+            )
+            return {"runs": [run_json(r) for r in runs]}
         finally:
             store.close()
 

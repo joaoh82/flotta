@@ -494,6 +494,29 @@ def gateway_token(
     )
 
 
+def mcp_call_token(
+    box_id: str,
+    *,
+    org: str | None = None,
+    client: str | None = None,
+    ttl_s: int,
+    key: str | None = None,
+) -> str:
+    """A short `mcp:call` token naming this agent, for a connector call made on
+    its behalf by code that is not the agent (an embed action, FLOTTA-296):
+    the gateway checks its grant and puts its connection on, as for the
+    agent's own calls. Raises `AuthError`."""
+    from flotta.auth import SCOPE_MCP_CALL, box_subject, mint
+
+    return mint(
+        subject=box_subject(box_id),
+        scopes={SCOPE_MCP_CALL},
+        ttl_s=ttl_s,
+        key=key,
+        **_tenant_claims(org, client),
+    )
+
+
 def _tenant_claims(org: str | None, client: str | None) -> dict[str, str]:
     """A token's tenancy, absent for the default org's default client (M11.5)."""
     if (org or DEFAULT_ORG, client or DEFAULT_CLIENT) == (DEFAULT_ORG, DEFAULT_CLIENT):
