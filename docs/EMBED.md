@@ -73,6 +73,14 @@ The session is signed, lasts 15 minutes, and is bound to one agent, conversation
 
 **`GET /api/embed/conversations/<id>/messages`**, with the session in `X-Flotta-Embed-Session`, reads that session's conversation back, so a reload resumes it. Any other conversation is a 404. It is the current conversation only, never a memory of the visitor across conversations.
 
+**`GET /api/embed/keys/<key>`** tells the host what it needs before any visitor has a session (FLOTTA-292): the sites that may show the embed, for the chat page's `frame-ancestors`, the same `config` a session gets, for the launcher's accent and corner, and why it serves nobody now, if it does not:
+
+```json
+{"origins": ["https://shop.example"], "config": {"title": "...", "accent": "#111827", "position": "right", "badge": true, "greeting": "...", "starters": []}, "refusal": null}
+```
+
+`refusal` is `null` or `{"code", "detail"}` (`disabled`, `plan_limit`, `unavailable`). A key that is unknown, rotated away or malformed is `unknown_key` (404). It is read through the turns' config cache, so a change reaches it within the same 30 seconds as it reaches a turn. Only the host's `embed:ticket` token may ask, and the host tells a browser the config or the refusal only for a site on the list, as the session route would.
+
 ### Refusals
 
 A refusal is `{"code", "detail"}` with its status, and `Retry-After` (and `retry_after`) where waiting helps. The codes are the contract with the widget; the widget shows its own words for each.
@@ -201,7 +209,7 @@ What this does and does not protect, honestly:
 - **The public key is not a secret.** It is in the client's page source. Anyone can copy it and ask for a session.
 - **The list of sites is enforced by the browser, and checked on the server only on the host's word.** The embed host sends `frame-ancestors` with the embed's sites (FLOTTA-292), so a browser will not show the chat on another site. The `origin` the host sends to the embed service is what the host could tell (the frame request's `Referer`, or what the loader passed), and a script outside a browser can claim any origin. The server's check stops honest mistakes and casual copying, not a determined caller.
 - **What really bounds abuse is the caps, the rate limits and the budgets.** Every session and turn is counted in the store, so every instance of the embed service shares one count. Each turn is metered against the agent's budgets and the org's spend ceiling, and a stopped budget refuses new sessions.
-- **The embed host's token** can open sessions on every agency's embeds, which are public anyway, under their caps. It can read nothing about any agent, org or conversation beyond the sessions it opened, and it changes nothing. Like every token, it is revoked by rotating the fleet's signing key.
+- **The embed host's token** can open sessions on every agency's embeds, which are public anyway, under their caps. It can read an embed's sites and look, and whether it serves now, by its public key (`GET /api/embed/keys/<key>`). It can read nothing else about any agent, org or conversation beyond the sessions it opened, and it changes nothing. Like every token, it is revoked by rotating the fleet's signing key.
 - **A visitor never reaches the agent's machine.** Turns run on the embed service with the embed's public prompt, instruction-only skills and the knowledge base (FLOTTA-289, FLOTTA-290). A visitor cannot run code, use the agent's tools, or write to its memory.
 - **An action is the agency's, and only runs through the model.** No route runs one, and a visitor can neither add nor change one. Prompt injection can still ask the model to call an action the agency set up, which is why each call's fields must fit the agency's schema, every call is capped and recorded, and a webhook URL is checked for SSRF on every attempt. See [EMBED_ACTIONS.md](EMBED_ACTIONS.md#threat-model).
 - **Visitor traffic is served by the embed service, not the control plane.** A spike on a client's site cannot slow the console.
