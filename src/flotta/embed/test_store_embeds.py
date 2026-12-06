@@ -243,14 +243,19 @@ def test_turns_are_counted_by_visitor_and_by_embed(store):
     assert store.embed_visitor_turns(box.id, now - timedelta(days=1))[0] == 3
 
 
-def _ended(store, c, question, status, *, at, priced=None):
-    """A turn of `c` begun at `at` that ended as `status`, with one call if `priced`."""
+def _ended(store, c, question, status, *, at, priced=None, error_code=None):
+    """A turn of `c` queued at `at` that ended as `status`, with one call if
+    `priced`, built as the embed service builds one: the visitor's message is
+    written only once the turn runs, so a turn turned away (`busy`) or
+    cancelled in the queue, or still `queued`, has none."""
     from decimal import Decimal
 
     from flotta.gateway.fake import FAKE_MODEL
 
     turn = store.enqueue_embed_turn(c, stale_after_s=90, now=at)
-    store.add_embed_message(c, "visitor", question, turn_id=turn.id, now=at)
+    if status in ("done", "interrupted", "failed", "running"):
+        assert store.try_start_embed_turn(turn.id, cap=100, now=at)[0] == "running"
+        assert store.add_embed_turn_message(c, turn.id, question, now=at) is not None
     if priced is not None:
         store.record_usage(
             c.box_id,
@@ -262,8 +267,8 @@ def _ended(store, c, question, status, *, at, priced=None):
             eur_per_usd=Decimal("1"),
             embed_turn_id=turn.id,
         )
-    if status != "queued":
-        store.finish_embed_turn(turn.id, status, now=at)
+    if status not in ("queued", "running"):
+        assert store.finish_embed_turn(turn.id, status, error_code=error_code, now=at)
     return turn
 
 
@@ -284,15 +289,21 @@ def test_a_day_counts_turns_conversations_cost_and_endings(store):
     b = _conversation(store, box, visitor="visitor-bbbbbbbbbbbb")
     _ended(store, b, "three", "busy", at=early)
     _ended(store, b, "four", "cancelled", at=early)
+    # A queued turn the reaper gave up on turned no visitor away.
+    _ended(store, b, "five", "busy", at=early, error_code="timeout")
+    # A visitor who opened the chat and wrote nothing is not a conversation.
+    _conversation(store, box, visitor="visitor-eeeeeeeeeeee")
 
     day = store.embed_day(box.id, midnight)
-    assert day["turns"] == 4 and day["conversations"] == 2
+    # Only turns that ran wrote a visitor's message: `b`'s three never did.
+    assert day["turns"] == 2 and day["conversations"] == 1
     assert day["cut_short"] == 2 and day["busy"] == 1
     assert day["cost_eur_nano"] > 0
     assert day["cost_eur_nano"] < store.embed_day(box.id, yesterday)["cost_eur_nano"]
     # A call with no price makes the sum unknown, never short.
-    _ended(store, b, "five", "done", at=early, priced=False)
-    assert store.embed_day(box.id, midnight)["cost_eur_nano"] is None
+    _ended(store, b, "six", "done", at=early, priced=False)
+    day = store.embed_day(box.id, midnight)
+    assert day["cost_eur_nano"] is None and day["conversations"] == 2
     assert store.embed_day(store.create_box("eng-b").id, midnight) == {
         "turns": 0,
         "conversations": 0,
@@ -314,12 +325,21 @@ def test_summaries_give_questions_status_and_cost_of_this_agents_conversations(s
     _ended(store, a, "middle?", "done", at=now - timedelta(minutes=2))
     _ended(store, a, "last?", "interrupted", at=now - timedelta(minutes=1))
     b = _conversation(store, box, visitor="visitor-bbbbbbbbbbbb")
-    _ended(store, b, "only?", "queued", at=now)
+    _ended(store, b, "only?", "running", at=now)
+    # A turn that failed and was then answered: the conversation is fine now.
+    recovered = _conversation(store, box, visitor="visitor-ffffffffffff")
+    _ended(store, recovered, "first try", "failed", at=now - timedelta(minutes=2))
+    _ended(store, recovered, "again", "done", at=now - timedelta(minutes=1))
+    # Turned away before it ran: no question was written.
+    away = _conversation(store, box, visitor="visitor-gggggggggggg")
+    _ended(store, away, "never written", "busy", at=now)
     c = _conversation(store, other, visitor="visitor-cccccccccccc")
     _ended(store, c, "not yours", "done", at=now)
     empty = _conversation(store, box, visitor="visitor-dddddddddddd")
 
-    said = store.embed_conversation_summaries(box.id, [a.id, b.id, c.id, empty.id])
+    said = store.embed_conversation_summaries(
+        box.id, [a.id, b.id, c.id, empty.id, recovered.id, away.id]
+    )
     assert said[a.id]["first_question"] == "first?" and said[a.id]["last_question"] == "last?"
     assert said[a.id]["status"] == "cut_short" and said[a.id]["cost_eur_nano"] > 0
     assert said[b.id] == {
@@ -331,7 +351,26 @@ def test_summaries_give_questions_status_and_cost_of_this_agents_conversations(s
     # Another agent's conversation says nothing, even asked for by id.
     assert said[c.id]["first_question"] is None and said[c.id]["status"] is None
     assert said[empty.id]["status"] is None
+    assert said[recovered.id]["status"] == "answered"
+    assert said[away.id] == {
+        "first_question": None,
+        "last_question": None,
+        "status": "busy",
+        "cost_eur_nano": 0,
+    }
     assert store.embed_conversation_summaries(box.id, []) == {}
+
+
+def test_summaries_answer_for_every_id_however_many(store):
+    """Read 500 at a time, so the 501st is answered like the first."""
+    box = store.create_box("eng-a")
+    now = datetime.now(UTC)
+    late = _conversation(store, box, visitor="visitor-aaaaaaaaaaaa")
+    _ended(store, late, "the last one?", "done", at=now)
+    ids = [f"ec-{n:024x}" for n in range(600)] + [late.id]
+    said = store.embed_conversation_summaries(box.id, ids)
+    assert len(said) == 601
+    assert said[late.id]["first_question"] == "the last one?"
 
 
 # -- the shared rate counter ----------------------------------------------------------------
