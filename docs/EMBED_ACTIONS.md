@@ -41,12 +41,12 @@ A client's people get `403`, and another org gets the tenant `404`.
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/boxes/{id}/embed/actions` | Lists the actions, and `max`, the plan's cap. |
+| `GET /api/boxes/{id}/embed/actions` | Lists the actions, and `max`, the plan's cap. Each action also says its `last_run` (a test included, `null` before any) and `calls_24h`, its visitor calls in the last 24 hours as the day cap counts them; the answer says the embed's `calls_24h` against `calls_day` and `calls_conversation`, its caps (FLOTTA-297). |
 | `POST /api/boxes/{id}/embed/actions` | Makes an action. For a webhook, the answer includes `secret`. That is the only time it is shown. |
 | `GET`, `PUT`, `DELETE /api/boxes/{id}/embed/actions/{name}` | Reads, changes or removes one. A `PUT` may change `title`, `description`, `schema`, `enabled` and the target's URL, or its server and tool. Removing an action keeps its runs. |
 | `POST .../actions/{name}/rotate-secret` | Makes a new webhook secret and shows it once. The old secret signs nothing from then on. |
 | `POST .../actions/{name}/test` | Sends the action once, marked `test: true`. It uses `{"fields": {...}}` if you send them, otherwise made-up values that fit the schema. There is no conversation, and the caps don't apply. Answers `{status, run}`. |
-| `GET /api/boxes/{id}/embed/action-runs?conversation_id=` | The audit log, newest first. |
+| `GET /api/boxes/{id}/embed/action-runs?conversation_id=` | The audit log, newest first. `?action=<name>` is one action's runs, tests included; an action that doesn't exist is a 404. |
 
 ## Webhooks
 

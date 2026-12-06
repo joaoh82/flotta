@@ -42,6 +42,7 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -5376,21 +5377,57 @@ def create_app(
         finally:
             store.close()
 
+    def _when(name: str, raw: str | None) -> datetime | None:
+        """An ISO 8601 instant from a query, in UTC (UTC if it names no zone).
+
+        A `+` sent unencoded arrives as a space, so a space before an offset
+        is read as the `+` it was. A time whose offset carries it past the
+        first or last representable instant is refused like any bad time,
+        rather than failing later in the store.
+        """
+        if raw is None or raw == "":
+            return None
+        text = re.sub(r" (\d{2}:?\d{2})$", r"+\1", raw)
+        try:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=f"{name} is an ISO 8601 time") from exc
+
     @app.get("/api/boxes/{box_id}/embed/conversations")
     def list_box_embed_conversations(
         box_id: str,
         limit: int = 25,
         before: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        status: str | None = None,
+        actions: bool = False,
         token: Token | None = needs_read,
     ) -> Any:
         """What visitors said to an agent's embed, most recently active first.
-        `before` is the last id of the page shown; `next` is the next page's."""
+        `before` is the last id of the page shown; `next` is the next page's.
+
+        Filtered (FLOTTA-297) by when it was last active (`since` inclusive,
+        `until` exclusive, ISO 8601), its `status`, and `actions=true` for
+        only those that called an action; `total` is how many the filters hold."""
+        from flotta.store import EMBED_CONVERSATION_STATUSES
+
         if not 1 <= limit <= 100:
             raise HTTPException(status_code=422, detail="limit is 1 to 100")
+        if status is not None and status not in EMBED_CONVERSATION_STATUSES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"status is one of {', '.join(EMBED_CONVERSATION_STATUSES)}",
+            )
+        start, end = _when("since", since), _when("until", until)
         store = store_factory()
         try:
             box = _embed_box(store, token, box_id)
-            found = store.embed_conversations(box.id, limit=limit, before=before)
+            filters = {"since": start, "until": end, "status": status, "with_actions": actions}
+            found = store.embed_conversations(box.id, limit=limit, before=before, **filters)
             # What the list shows of each (FLOTTA-293): the visitor's first and
             # latest question, a status from its turns, and what it cost.
             said = store.embed_conversation_summaries(box.id, [c.id for c in found])
@@ -5399,6 +5436,7 @@ def create_app(
                     {**_embed_conversation_view(c), **said.get(c.id, {})} for c in found
                 ],
                 "next": found[-1].id if len(found) == limit else None,
+                "total": store.count_embed_conversations(box.id, **filters),
             }
         finally:
             store.close()
@@ -5408,6 +5446,8 @@ def create_app(
         box_id: str, conversation_id: str, token: Token | None = needs_read
     ) -> Any:
         """One visitor conversation and its messages. Another agent's is a 404."""
+        from flotta.embed.actions import run_json
+
         store = store_factory()
         try:
             box = _embed_box(store, token, box_id)
@@ -5451,6 +5491,14 @@ def create_app(
                 "turns": turn_views,
                 # `None` when a call had no price, so a sum is never short.
                 "cost_eur_nano": None if None in costs else sum(costs),
+                # What its actions did, oldest first, as the audit log keeps
+                # it: never a secret (FLOTTA-297).
+                "action_runs": [
+                    run_json(r)
+                    for r in reversed(
+                        store.embed_action_runs(box.id, conversation_id=conversation.id, limit=500)
+                    )
+                ],
             }
         finally:
             store.close()
@@ -5624,8 +5672,11 @@ def create_app(
 
     @app.get("/api/boxes/{box_id}/embed/actions")
     def list_box_embed_actions(box_id: str, token: Token | None = needs_read) -> Any:
-        """An embed's actions, and how many its plan allows."""
-        from flotta.embed.actions import action_json
+        """An embed's actions, and how many its plan allows. For the Actions
+        list (FLOTTA-297): each one's visitor `calls_24h` and `last_run`, and
+        the embed's `calls_24h` against its `calls_day` and `calls_conversation`
+        caps."""
+        from flotta.embed.actions import action_json, run_json
         from flotta.embed.config import effective_caps
 
         store = store_factory()
@@ -5633,9 +5684,23 @@ def create_app(
             box = _embed_box(store, token, box_id)
             org = store.get_org(box.org)
             caps = effective_caps(org.embed_caps if org is not None else None)
+            total, each = store.embed_action_activity(box.id)
+
+            def listed(a: Any) -> dict[str, Any]:
+                seen = each.get(a.id, {})
+                last = seen.get("last_run")
+                return {
+                    **action_json(a),
+                    "calls_24h": seen.get("calls_24h", 0),
+                    "last_run": run_json(last) if last is not None else None,
+                }
+
             return {
-                "actions": [action_json(a) for a in store.embed_actions(box.id)],
+                "actions": [listed(a) for a in store.embed_actions(box.id)],
                 "max": caps["actions"],
+                "calls_24h": total,
+                "calls_day": caps["action_calls_day"],
+                "calls_conversation": caps["action_calls_conversation"],
             }
         finally:
             store.close()
@@ -5884,18 +5949,24 @@ def create_app(
     def list_box_embed_action_runs(
         box_id: str,
         conversation_id: str | None = None,
+        action: str | None = None,
         limit: int = 100,
         token: Token | None = needs_read,
     ) -> Any:
         """What an embed's actions did, newest first: the audit log. Never a
-        secret: a webhook's URL, the fields, and what came back."""
+        secret: a webhook's URL, the fields, and what came back. `action`, a
+        name, is that action's runs, tests included (FLOTTA-297)."""
         from flotta.embed.actions import run_json
 
         store = store_factory()
         try:
             box = _embed_box(store, token, box_id)
+            action_id = _action(store, box, action).id if action is not None else None
             runs = store.embed_action_runs(
-                box.id, conversation_id=conversation_id, limit=max(1, min(limit, 500))
+                box.id,
+                conversation_id=conversation_id,
+                action_id=action_id,
+                limit=max(1, min(limit, 500)),
             )
             return {"runs": [run_json(r) for r in runs]}
         finally:

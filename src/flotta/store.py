@@ -1818,6 +1818,9 @@ EMBED_TURN_ENDS = ("done", "interrupted", "cancelled", "busy", "failed")
 QUESTION_SAID_MAX = 200
 
 
+#: A conversation's status in a list, which a list may be filtered by (FLOTTA-297).
+EMBED_CONVERSATION_STATUSES = ("in_progress", "answered", "failed", "cut_short", "busy")
+
 _STATUS_OF_TURN = {
     "done": "answered",
     "failed": "failed",
@@ -6537,22 +6540,95 @@ class FleetStore:
         ).fetchone()
         return _embed_conversation_from_row(row) if row else None
 
+    def _embed_conversation_filter(
+        self,
+        box_id: str,
+        *,
+        since: datetime | None,
+        until: datetime | None,
+        status: str | None,
+        with_actions: bool,
+    ) -> tuple[str, list[Any]]:
+        """The `WHERE` of a filtered list of conversations (FLOTTA-297), on
+        `embed_conversations c`: last active in `[since, until)`, with a
+        `status` as `embed_conversation_summaries` says it, and with at least
+        one action run."""
+        where = "c.box_id = ?"
+        args: list[Any] = [box_id]
+        if since is not None:
+            where += " AND c.last_at >= ?"
+            args.append(_instant(since.astimezone(UTC)))
+        if until is not None:
+            where += " AND c.last_at < ?"
+            args.append(_instant(until.astimezone(UTC)))
+        if with_actions:
+            where += (
+                " AND EXISTS (SELECT 1 FROM embed_action_runs r "
+                "WHERE r.box_id = c.box_id AND r.conversation_id = c.id)"
+            )
+        if status is not None:
+            if status not in EMBED_CONVERSATION_STATUSES:
+                raise ValueError(f"a status is one of {', '.join(EMBED_CONVERSATION_STATUSES)}")
+            flying = (
+                "EXISTS (SELECT 1 FROM embed_turns t WHERE t.box_id = c.box_id "
+                "AND t.conversation_id = c.id AND t.status IN ('queued', 'running'))"
+            )
+            if status == "in_progress":
+                where += f" AND {flying}"
+            else:
+                ends = [k for k, v in _STATUS_OF_TURN.items() if v == status]
+                marks = ",".join("?" * len(ends))
+                where += (
+                    f" AND NOT {flying} AND (SELECT t.status FROM embed_turns t "
+                    "WHERE t.box_id = c.box_id AND t.conversation_id = c.id "
+                    f"ORDER BY t.enqueued_at DESC, t.id DESC LIMIT 1) IN ({marks})"
+                )
+                args += ends
+        return where, args
+
+    def count_embed_conversations(
+        self,
+        box_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        status: str | None = None,
+        with_actions: bool = False,
+    ) -> int:
+        """How many of `box_id`'s conversations a filtered list holds (FLOTTA-297)."""
+        where, args = self._embed_conversation_filter(
+            box_id, since=since, until=until, status=status, with_actions=with_actions
+        )
+        return self._count_of(
+            f"SELECT COUNT(*) AS n FROM embed_conversations c WHERE {where}", tuple(args)
+        )
+
     def embed_conversations(
-        self, box_id: str, *, limit: int = 50, before: str | None = None
+        self,
+        box_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        status: str | None = None,
+        with_actions: bool = False,
     ) -> list[EmbedConversation]:
         """`box_id`'s conversations, most recently active first. `before` is the
-        id of the last one a page showed: the next page starts after it."""
-        args: list[Any] = [box_id]
-        where = "box_id = ?"
+        id of the last one a page showed: the next page starts after it. The
+        filters are `count_embed_conversations`'s (FLOTTA-297)."""
+        where, args = self._embed_conversation_filter(
+            box_id, since=since, until=until, status=status, with_actions=with_actions
+        )
         if before is not None:
             anchor = self.embed_conversation(box_id, before)
             if anchor is None:
                 return []
-            where += " AND (last_at < ? OR (last_at = ? AND id < ?))"
+            where += " AND (c.last_at < ? OR (c.last_at = ? AND c.id < ?))"
             args += [anchor.last_at, anchor.last_at, anchor.id]
         rows = self._conn.execute(
-            f"SELECT * FROM embed_conversations WHERE {where} "
-            "ORDER BY last_at DESC, id DESC LIMIT ?",
+            f"SELECT c.* FROM embed_conversations c WHERE {where} "
+            "ORDER BY c.last_at DESC, c.id DESC LIMIT ?",
             (*args, limit),
         ).fetchall()
         return [_embed_conversation_from_row(r) for r in rows]
@@ -7163,6 +7239,7 @@ class FleetStore:
                 "last_question": None,
                 "status": None,
                 "cost_eur_nano": 0,
+                "actions": {"succeeded": 0, "failed": 0, "running": 0},
             }
             for cid in ids
         }
@@ -7208,6 +7285,16 @@ class FleetStore:
             out[str(r["conversation_id"])]["cost_eur_nano"] = (
                 int(r["cost"] or 0) if int(r["priced"]) == calls else None
             )
+        # Its action runs, by how they went (FLOTTA-297). A refusal at a cap
+        # sent nothing and is `failed`, as the audit log says.
+        for r in self._conn.execute(
+            "SELECT conversation_id, status, COUNT(*) AS n FROM embed_action_runs "
+            f"WHERE box_id = ? AND conversation_id IN ({marks}) GROUP BY conversation_id, status",
+            (box_id, *ids),
+        ).fetchall():
+            kind = str(r["status"])
+            key = kind if kind in ("succeeded", "failed") else "running"
+            out[str(r["conversation_id"])]["actions"][key] += int(r["n"])
         return out
 
     def settle_embed_turns(
@@ -7518,18 +7605,56 @@ class FleetStore:
         return self._embed_action_run(row) if row is not None else None
 
     def embed_action_runs(
-        self, box_id: str, *, conversation_id: str | None = None, limit: int = 100
+        self,
+        box_id: str,
+        *,
+        conversation_id: str | None = None,
+        action_id: str | None = None,
+        limit: int = 100,
     ) -> list[EmbedActionRun]:
-        """Newest first: an embed's, or one conversation's."""
+        """Newest first: an embed's, one conversation's, or one action's."""
         sql = "SELECT * FROM embed_action_runs WHERE box_id = ?"
         args: list[Any] = [box_id]
         if conversation_id is not None:
             sql += " AND conversation_id = ?"
             args.append(conversation_id)
+        if action_id is not None:
+            sql += " AND action_id = ?"
+            args.append(action_id)
         rows = self._conn.execute(
             sql + " ORDER BY created_at DESC, id DESC LIMIT ?", (*args, limit)
         ).fetchall()
         return [self._embed_action_run(r) for r in rows]
+
+    def embed_action_activity(
+        self, box_id: str, *, now: datetime | None = None
+    ) -> tuple[int, dict[str, dict[str, Any]]]:
+        """What the Actions list says of an embed (FLOTTA-297): its visitors'
+        action calls in the last 24 hours as the day cap counts them, and for
+        each action by id, its own such `calls_24h` and its `last_run` (a test
+        or not, `None` before any)."""
+        since = _instant((now or datetime.now(UTC)).astimezone(UTC) - timedelta(days=1))
+        each: dict[str, dict[str, Any]] = {}
+        total = 0
+        for r in self._conn.execute(
+            "SELECT action_id, COUNT(*) AS n FROM embed_action_runs WHERE box_id = ? "
+            f"AND test = 0 AND created_at > ? AND {_WENT_OUT} GROUP BY action_id",
+            (box_id, since),
+        ).fetchall():
+            each.setdefault(str(r["action_id"]), {"calls_24h": 0, "last_run": None})
+            each[str(r["action_id"])]["calls_24h"] = int(r["n"])
+            total += int(r["n"])
+        for r in self._conn.execute(
+            "SELECT r.* FROM embed_action_runs r JOIN (SELECT action_id, MAX(created_at) AS at "
+            "FROM embed_action_runs WHERE box_id = ? GROUP BY action_id) m "
+            "ON r.action_id = m.action_id AND r.created_at = m.at WHERE r.box_id = ? "
+            "ORDER BY r.created_at, r.id",
+            (box_id, box_id),
+        ).fetchall():
+            run = self._embed_action_run(r)
+            each.setdefault(run.action_id, {"calls_24h": 0, "last_run": None})
+            each[run.action_id]["last_run"] = run
+        return total, each
 
     def begin_embed_action_run(
         self,
