@@ -879,6 +879,8 @@ def test_the_embed_service_serves_only_public_embed_routes(tmp_path):
         "/api/embed/conversations/{conversation_id}/messages",
         "/api/embed/turn",
         "/api/embed/turn/{turn_id}/cancel",
+        # FLOTTA-292: an embed's sites and look, for the host, by its public key.
+        "/api/embed/keys/{public_key}",
     }
 
 

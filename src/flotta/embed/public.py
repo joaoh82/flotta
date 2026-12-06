@@ -9,6 +9,8 @@ the session this module minted for them, in `X-Flotta-Embed-Session`.
 - `POST /api/embed/session` opens a visitor's session with one embed.
 - `GET /api/embed/conversations/{cid}/messages` reads that session's
   conversation back, so a reload resumes it.
+- `GET /api/embed/keys/{key}` tells the host, before any visitor has a
+  session, which sites may show an embed and how it looks (FLOTTA-292).
 
 What a host sends about a visitor (the site, the page, the address) is the
 host's word: see `docs/EMBED.md` for what that does and does not protect.
@@ -16,6 +18,7 @@ host's word: see `docs/EMBED.md` for what that does and does not protect.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -295,5 +298,71 @@ def public_router(
             }
         finally:
             store.close()
+
+    return router
+
+
+def key_router(
+    *,
+    store_factory: Callable[[], Any],
+    cache: Any,
+    host: Callable[..., None],
+) -> APIRouter:
+    """What the embed host needs about an embed before any visitor has a
+    session (FLOTTA-292), for the embed service to mount.
+
+    The host frames the chat page with `frame-ancestors` set to the embed's
+    sites, so a browser shows it on those sites and no other, and its loader
+    draws the launcher in the embed's accent and corner. Opening a session for
+    that would start a conversation for every page view, and needs the
+    visitor's id, which only the chat page has.
+
+    Read through the turns' config cache, so a disable, a rotated key or a
+    removed site reaches it within the same seconds as it reaches a turn.
+    """
+    router = APIRouter()
+    needs_host = Depends(host)
+    unknown = Refusal(admission.UNKNOWN_KEY, "no embed has this key")
+
+    def found_key(public_key: str) -> Any:
+        store = store_factory()
+        try:
+            return store.embed_key_by_public(public_key)
+        finally:
+            store.close()
+
+    @router.get("/api/embed/keys/{public_key}")
+    async def embed_key(public_key: str, _host: None = needs_host) -> Any:
+        """`{origins, config, refusal}` for a live key, or `unknown_key`.
+
+        `origins` are the sites that may show it, `config` is what a session
+        would be told, and `refusal` is why it serves nobody now (`disabled`,
+        `plan_limit`, `unavailable`), or `null`. These go to the host alone,
+        which holds `embed:ticket`: the sites are public in the frame's own
+        header anyway, and the host tells a browser the rest only for a site
+        on the list, as the session route does.
+        """
+        if not is_public_key(public_key):
+            return refusal_response(unknown)
+        key = await asyncio.to_thread(found_key, public_key)
+        if key is None or key.revoked_at is not None:
+            return refusal_response(unknown)
+        config = await cache.get(key.box_id)
+        if config is None or config.key_id != key.id:
+            # The store says this key is live, so the cache is behind it: a
+            # key rotated or an embed made since it was read. Read it again
+            # once, rather than call the new key unknown for the cache's TTL.
+            cache.forget(key.box_id)
+            config = await cache.get(key.box_id)
+        if config is None or config.key_id != key.id:
+            return refusal_response(unknown)
+        refused = config.refusal
+        if refused is not None and refused.code == admission.UNKNOWN_KEY:
+            return refusal_response(unknown)
+        return {
+            "origins": sorted(config.origins),
+            "config": public_config(config.embed, config.caps),
+            "refusal": refused.body() if refused is not None else None,
+        }
 
     return router

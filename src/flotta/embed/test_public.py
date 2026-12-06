@@ -460,3 +460,59 @@ def test_the_environment_caps_a_self_hosted_fleet(fleet):
 def test_every_refusal_code_has_a_status():
     codes = {v for k, v in vars(admission).items() if k.isupper() and isinstance(v, str)}
     assert codes == set(admission.STATUS)
+
+
+# -- what the host needs before a session (FLOTTA-292) --------------------------------
+
+
+def test_a_key_tells_the_host_its_sites_and_look(api, fleet):
+    answer = api.get(f"/api/embed/keys/{_key(fleet)}", headers=HOST)
+    assert answer.status_code == 200, answer.text
+    assert answer.json() == {
+        "origins": ["http://localhost:3000", SITE],
+        "config": {
+            "title": "Acme help",
+            "greeting": "Hi!",
+            "starters": ["Hours?"],
+            "accent": "#111827",
+            "position": "right",
+            "badge": True,
+        },
+        "refusal": None,
+    }
+
+
+def test_a_key_that_serves_nobody_says_why(api, fleet):
+    with FleetStore(fleet) as store:
+        store.put_embed(_box(fleet).id, {"enabled": False})
+    body = api.get(f"/api/embed/keys/{_key(fleet)}", headers=HOST).json()
+    assert body["refusal"]["code"] == "disabled"
+    # The sites still frame its "turned off" page.
+    assert SITE in body["origins"]
+
+
+def test_a_rotated_or_unknown_key_is_no_embed(api, fleet):
+    old = _key(fleet)
+    with FleetStore(fleet) as store:
+        store.rotate_embed_key(_box(fleet).id)
+    for key in (old, "fle_" + "0" * 32, "not-a-key"):
+        _refused(api.get(f"/api/embed/keys/{key}", headers=HOST), "unknown_key", 404)
+    assert api.get(f"/api/embed/keys/{_key(fleet)}", headers=HOST).status_code == 200
+
+
+def test_only_the_embed_host_may_ask_about_a_key(api, fleet):
+    path = f"/api/embed/keys/{_key(fleet)}"
+    assert api.get(path).status_code == 401
+    person = mint(subject="someone", scopes={SCOPE_FLEET_READ, SCOPE_FLEET_WRITE}, key=KEY)
+    assert api.get(path, headers={"Authorization": f"Bearer {person}"}).status_code == 403
+
+
+def test_a_new_key_answers_at_once_after_a_rotation(api, fleet):
+    # The cache holds the old key's config for its whole TTL: a lookup for the
+    # new one must not be a 404 until it runs out.
+    old = _key(fleet)
+    assert api.get(f"/api/embed/keys/{old}", headers=HOST).status_code == 200
+    with FleetStore(fleet) as store:
+        store.rotate_embed_key(_box(fleet).id)
+    assert api.get(f"/api/embed/keys/{_key(fleet)}", headers=HOST).status_code == 200
+    _refused(api.get(f"/api/embed/keys/{old}", headers=HOST), "unknown_key", 404)
