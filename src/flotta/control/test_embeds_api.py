@@ -187,6 +187,29 @@ def test_rotating_the_key_and_setting_sites(api):
         headers=OWNER,
     )
     assert refused.status_code == 422 and "https" in refused.json()["detail"]
+    # Two people each remove a site from the same list they read: the second
+    # is refused with the list as it is, never writing the first's site back.
+    read = ["http://localhost:3000", "https://shop.example"]
+    first = api.put(
+        f"/api/boxes/{BOX}/embed/origins",
+        json={"origins": ["https://shop.example"], "expected": read},
+        headers=OWNER,
+    )
+    assert first.json() == {"origins": ["https://shop.example"]}
+    second = api.put(
+        f"/api/boxes/{BOX}/embed/origins",
+        json={"origins": ["http://localhost:3000"], "expected": read},
+        headers=OWNER,
+    )
+    assert second.status_code == 409
+    assert second.json()["code"] == "origins_changed"
+    assert second.json()["origins"] == ["https://shop.example"]
+    bad = api.put(
+        f"/api/boxes/{BOX}/embed/origins",
+        json={"origins": [], "expected": "https://shop.example"},
+        headers=OWNER,
+    )
+    assert bad.status_code == 422
     events = [
         e["type"] for e in api.get(f"/api/boxes/{BOX}/events", headers=OWNER).json()["events"]
     ]

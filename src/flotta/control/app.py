@@ -5326,8 +5326,16 @@ def create_app(
     ) -> Any:
         """Replace the sites an agent's embed may be shown on:
         `{"origins": ["https://www.example.com"]}`. Exact scheme, host and
-        port; https, except http://localhost and http://127.0.0.1."""
+        port; https, except http://localhost and http://127.0.0.1.
+
+        `"expected"`, optional, is the list the caller read: if the sites are
+        no longer those, nothing changes and the answer is 409 with
+        `origins` as they are now (FLOTTA-293), so two people changing the
+        list at once never write back what the other removed."""
+        from fastapi.responses import JSONResponse
+
         from flotta.embed.config import InvalidEmbed, checked_origins
+        from flotta.store import EmbedOriginsChanged
 
         store = store_factory()
         try:
@@ -5338,12 +5346,26 @@ def create_app(
                 origins = checked_origins(body.get("origins"))
             except InvalidEmbed as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            expected = body.get("expected")
+            if expected is not None and not (
+                isinstance(expected, list) and all(isinstance(o, str) for o in expected)
+            ):
+                raise HTTPException(status_code=422, detail="expected is a list of sites")
             try:
-                kept = store.set_embed_origins(box.id, origins)
+                kept = store.set_embed_origins(box.id, origins, expected=expected)
             except UnknownEntityError as exc:
                 raise HTTPException(
                     status_code=409, detail="this agent has no embed yet; turn it on first"
                 ) from exc
+            except EmbedOriginsChanged as exc:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": "the sites changed since they were read",
+                        "code": "origins_changed",
+                        "origins": exc.origins,
+                    },
+                )
             store.add_event(
                 "box",
                 box.id,

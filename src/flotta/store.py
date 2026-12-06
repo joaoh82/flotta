@@ -409,6 +409,15 @@ class UnknownEntityError(StoreError):
     """Raised when an operation references an id that does not exist."""
 
 
+class EmbedOriginsChanged(StoreError):
+    """An embed's sites were not what the caller read before changing them
+    (FLOTTA-293): another change came first. `origins` is the list now."""
+
+    def __init__(self, origins: list[str]) -> None:
+        super().__init__("the sites changed since they were read")
+        self.origins = origins
+
+
 class InvalidTransitionError(StoreError):
     """Raised when a status change violates the transition table."""
 
@@ -6406,13 +6415,24 @@ class FleetStore:
         ).fetchone()
         return _embed_key_from_row(row) if row else None
 
-    def set_embed_origins(self, box_id: str, origins: Sequence[str]) -> list[str]:
+    def set_embed_origins(
+        self, box_id: str, origins: Sequence[str], *, expected: Sequence[str] | None = None
+    ) -> list[str]:
         """Replace the sites an agent's embed may be shown on, as
-        `flotta.embed.config.checked_origins` left them."""
+        `flotta.embed.config.checked_origins` left them.
+
+        With `expected`, the sites the caller read before changing them, only
+        if they are still those (FLOTTA-293): two people removing a site each
+        at once would otherwise each write back the other's. Else
+        `EmbedOriginsChanged`, with the list as it is now."""
         now = _utcnow()
         with self._conn.transaction(guard="embed_origins"):
             if self.embed_for_box(box_id) is None:
                 raise UnknownEntityError(f"box {box_id!r} has no embed")
+            if expected is not None:
+                current = self.embed_origins(box_id)
+                if set(current) != set(expected):
+                    raise EmbedOriginsChanged(current)
             self._conn.execute("DELETE FROM embed_origins WHERE box_id = ?", (box_id,))
             for origin in origins:
                 self._conn.execute(

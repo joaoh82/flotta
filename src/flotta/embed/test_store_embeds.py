@@ -156,6 +156,16 @@ def test_sites_are_replaced_whole(store):
         "https://b.example",
     ]
     assert store.set_embed_origins(box.id, ["https://c.example"]) == ["https://c.example"]
+    # Read, then changed by someone else first: refused, with the list as it is.
+    from flotta.store import EmbedOriginsChanged
+
+    with pytest.raises(EmbedOriginsChanged) as refused:
+        store.set_embed_origins(box.id, [], expected=["https://a.example"])
+    assert refused.value.origins == ["https://c.example"]
+    assert store.embed_origins(box.id) == ["https://c.example"]
+    assert store.set_embed_origins(
+        box.id, ["https://c.example"], expected=["https://c.example"]
+    ) == ["https://c.example"]
     assert store.embed_origins(box.id) == ["https://c.example"]
 
 
