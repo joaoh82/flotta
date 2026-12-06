@@ -31,7 +31,13 @@ from flotta.auth import resolve_signing_key
 from flotta.caller import resolve_trusted_proxy_hops
 from flotta.embed.admission import BAD_REQUEST
 from flotta.embed.cache import ConfigCache
-from flotta.embed.public import EmbedRefused, host_check, public_router, refusal_response
+from flotta.embed.public import (
+    EmbedRefused,
+    host_check,
+    key_router,
+    public_router,
+    refusal_response,
+)
 from flotta.embed.runtime import POLL_S, QUEUE_WAIT_S, QUEUED_REAP_S, Runtime, Search
 from flotta.embed.turns import turn_router
 from flotta.store import FleetStore, postgres_target
@@ -162,6 +168,10 @@ def create_embed_app(
             env=env,
             clock=clock,
         )
+    )
+
+    app.include_router(
+        key_router(store_factory=store_factory, cache=cache, host=host_check(key))
     )
 
     @app.exception_handler(EmbedRefused)
