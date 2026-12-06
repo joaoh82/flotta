@@ -409,6 +409,15 @@ class UnknownEntityError(StoreError):
     """Raised when an operation references an id that does not exist."""
 
 
+class EmbedOriginsChanged(StoreError):
+    """An embed's sites were not what the caller read before changing them
+    (FLOTTA-293): another change came first. `origins` is the list now."""
+
+    def __init__(self, origins: list[str]) -> None:
+        super().__init__("the sites changed since they were read")
+        self.origins = origins
+
+
 class InvalidTransitionError(StoreError):
     """Raised when a status change violates the transition table."""
 
@@ -1804,6 +1813,28 @@ EMBED_ROLES = ("visitor", "assistant")
 #: given up on in the queue (`busy`) or failed (`error_code` says why).
 EMBED_TURN_IN_FLIGHT = ("queued", "running")
 EMBED_TURN_ENDS = ("done", "interrupted", "cancelled", "busy", "failed")
+
+#: How much of a visitor's question a list of conversations shows (FLOTTA-293).
+QUESTION_SAID_MAX = 200
+
+
+_STATUS_OF_TURN = {
+    "done": "answered",
+    "failed": "failed",
+    "interrupted": "cut_short",
+    "cancelled": "cut_short",
+    "busy": "busy",
+}
+
+
+def _conversation_status(statuses: Sequence[str]) -> str | None:
+    """A conversation's status in a list (FLOTTA-293), from its turns'
+    statuses oldest first: `in_progress` while one is queued or running,
+    else how its latest turn ended. A turn that failed and was followed by
+    answers is history, not the conversation's state."""
+    if any(st in EMBED_TURN_IN_FLIGHT for st in statuses):
+        return "in_progress"
+    return _STATUS_OF_TURN.get(statuses[-1]) if statuses else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -6384,13 +6415,24 @@ class FleetStore:
         ).fetchone()
         return _embed_key_from_row(row) if row else None
 
-    def set_embed_origins(self, box_id: str, origins: Sequence[str]) -> list[str]:
+    def set_embed_origins(
+        self, box_id: str, origins: Sequence[str], *, expected: Sequence[str] | None = None
+    ) -> list[str]:
         """Replace the sites an agent's embed may be shown on, as
-        `flotta.embed.config.checked_origins` left them."""
+        `flotta.embed.config.checked_origins` left them.
+
+        With `expected`, the sites the caller read before changing them, only
+        if they are still those (FLOTTA-293): two people removing a site each
+        at once would otherwise each write back the other's. Else
+        `EmbedOriginsChanged`, with the list as it is now."""
         now = _utcnow()
         with self._conn.transaction(guard="embed_origins"):
             if self.embed_for_box(box_id) is None:
                 raise UnknownEntityError(f"box {box_id!r} has no embed")
+            if expected is not None:
+                current = self.embed_origins(box_id)
+                if set(current) != set(expected):
+                    raise EmbedOriginsChanged(current)
             self._conn.execute("DELETE FROM embed_origins WHERE box_id = ?", (box_id,))
             for origin in origins:
                 self._conn.execute(
@@ -7047,6 +7089,125 @@ class FleetStore:
                         int(row["cost"] or 0) if int(row["priced"]) == calls else None
                     ),
                 }
+        return out
+
+    def embed_day(self, box_id: str, since: datetime) -> dict[str, Any]:
+        """What `box_id`'s embed did since `since`, for the agency's Embed tab
+        (FLOTTA-293): `turns`, visitors' turns as the daily cap counts them;
+        `conversations` in which a visitor wrote; `cost_eur_nano` of its
+        turns' model calls (`None` if a call had no price); `cut_short`
+        (interrupted or cancelled) and `busy` (turned away, the queue full)
+        turns.
+
+        Two clocks, on purpose: `turns` and `conversations` count visitors'
+        messages by when they were written, as the daily cap does; the rest
+        count turns by when they were queued, since a turn turned away never
+        has a message. A turn queued just before midnight is in one day's
+        cost and the next day's turns. A queued turn the reaper gave up on
+        (`error_code` `timeout`) is not `busy`: no visitor was turned away."""
+        at = _instant(since)
+        turns, _ = self.embed_visitor_turns(box_id, since)
+        row = self._conn.execute(
+            "SELECT COUNT(DISTINCT conversation_id) AS n FROM embed_messages "
+            "WHERE box_id = ? AND role = 'visitor' AND created_at >= ?",
+            (box_id, at),
+        ).fetchone()
+        ends: dict[str, int] = {}
+        for r in self._conn.execute(
+            "SELECT status, COUNT(*) AS n FROM embed_turns "
+            "WHERE box_id = ? AND enqueued_at >= ? "
+            "AND NOT (status = 'busy' AND COALESCE(error_code, '') = 'timeout') GROUP BY status",
+            (box_id, at),
+        ).fetchall():
+            ends[str(r["status"])] = int(r["n"])
+        used = self._conn.execute(
+            "SELECT COUNT(*) AS calls, SUM(u.cost_eur_nano) AS cost, "
+            "COUNT(u.cost_eur_nano) AS priced FROM usage u "
+            "JOIN embed_turns t ON t.id = u.embed_turn_id "
+            "WHERE t.box_id = ? AND t.enqueued_at >= ?",
+            (box_id, at),
+        ).fetchone()
+        calls = int(used["calls"])
+        return {
+            "turns": turns,
+            "conversations": int(row["n"]),
+            "cost_eur_nano": int(used["cost"] or 0) if int(used["priced"]) == calls else None,
+            "cut_short": ends.get("interrupted", 0) + ends.get("cancelled", 0),
+            "busy": ends.get("busy", 0),
+        }
+
+    def embed_conversation_summaries(
+        self, box_id: str, conversation_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        """For each of `box_id`'s conversations named, what a list of them
+        shows (FLOTTA-293): its visitor's `first_question` and `last_question`,
+        a `status` from its turns, and `cost_eur_nano` (`None` if a call had
+        no price). Another agent's conversation is not in the answer.
+
+        The status is `in_progress` while a turn is queued or running, else
+        how the latest turn ended (`answered`, `failed`, `cut_short`,
+        `busy`); `None` before any turn. Any number of ids, read 500 at a time.
+        """
+        ids = list(dict.fromkeys(conversation_ids))
+        out: dict[str, dict[str, Any]] = {}
+        for at in range(0, len(ids), 500):
+            out.update(self._embed_conversation_summaries(box_id, ids[at : at + 500]))
+        return out
+
+    def _embed_conversation_summaries(
+        self, box_id: str, ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {
+            cid: {
+                "first_question": None,
+                "last_question": None,
+                "status": None,
+                "cost_eur_nano": 0,
+            }
+            for cid in ids
+        }
+        if not ids:
+            return out
+        marks = ",".join("?" * len(ids))
+        asked: dict[str, list[tuple[str, str, str]]] = {}
+        for r in self._conn.execute(
+            "SELECT m.conversation_id, m.text, m.created_at, m.id FROM embed_messages m "
+            "JOIN (SELECT conversation_id, MIN(created_at) AS a, MAX(created_at) AS b "
+            "FROM embed_messages WHERE box_id = ? AND role = 'visitor' "
+            f"AND conversation_id IN ({marks}) GROUP BY conversation_id) e "
+            "ON m.conversation_id = e.conversation_id "
+            "AND (m.created_at = e.a OR m.created_at = e.b) "
+            "WHERE m.box_id = ? AND m.role = 'visitor'",
+            (box_id, *ids, box_id),
+        ).fetchall():
+            asked.setdefault(str(r["conversation_id"]), []).append(
+                (str(r["created_at"]), str(r["id"]), str(r["text"]))
+            )
+        for cid, found in asked.items():
+            found.sort()
+            out[cid]["first_question"] = found[0][2][:QUESTION_SAID_MAX]
+            if len(found) > 1:
+                out[cid]["last_question"] = found[-1][2][:QUESTION_SAID_MAX]
+        statuses: dict[str, list[str]] = {}
+        for r in self._conn.execute(
+            "SELECT conversation_id, status FROM embed_turns "
+            f"WHERE box_id = ? AND conversation_id IN ({marks}) ORDER BY enqueued_at, id",
+            (box_id, *ids),
+        ).fetchall():
+            statuses.setdefault(str(r["conversation_id"]), []).append(str(r["status"]))
+        for cid, seen in statuses.items():
+            out[cid]["status"] = _conversation_status(seen)
+        for r in self._conn.execute(
+            "SELECT t.conversation_id, COUNT(*) AS calls, SUM(u.cost_eur_nano) AS cost, "
+            "COUNT(u.cost_eur_nano) AS priced FROM usage u "
+            "JOIN embed_turns t ON t.id = u.embed_turn_id "
+            f"WHERE t.box_id = ? AND t.conversation_id IN ({marks}) GROUP BY t.conversation_id",
+            (box_id, *ids),
+        ).fetchall():
+            calls = int(r["calls"])
+            out[str(r["conversation_id"])]["cost_eur_nano"] = (
+                int(r["cost"] or 0) if int(r["priced"]) == calls else None
+            )
         return out
 
     def settle_embed_turns(
