@@ -73,6 +73,12 @@ AUDIENCES: tuple[str, ...] = ("agency", "owners")
 _ROLES = {"agency": frozenset({"owner", "member"}), "owners": frozenset({"owner"})}
 
 
+def _after(seconds: int) -> str:
+    """`600` as `10 minutes`, `60` as `a minute`: a delay as the page says it."""
+    minutes = max(1, round(seconds / 60))
+    return "a minute" if minutes == 1 else f"{minutes} minutes"
+
+
 @dataclass(frozen=True, slots=True)
 class Event:
     key: str
@@ -88,14 +94,15 @@ EVENTS: tuple[Event, ...] = (
     Event(
         "pull_request.waiting",
         "A pull request is waiting for review",
-        "An agent opened a pull request and nobody has reviewed it after 10 minutes. "
-        "Once per pull request.",
+        "An agent opened a pull request and nobody has reviewed it after "
+        f"{_after(PULL_GRACE_S)}. Once per pull request.",
     ),
     Event(
         "request.waiting",
         "A request is waiting for your decision",
         "A client asked an agent for work bigger than it may start on its own, "
-        "and nobody has approved or declined it after a minute. Once per request.",
+        f"and nobody has approved or declined it after {_after(REQUEST_GRACE_S)}. "
+        "Once per request.",
     ),
     Event(
         "approval.waiting",
@@ -190,10 +197,7 @@ def apply(store: FleetStore, org: str, body: Any, *, by: str | None) -> None:
             if audience not in AUDIENCES:
                 raise SettingRefused(f"audience is one of {', '.join(AUDIENCES)}")
             changes.append((event, channel, enabled, audience))
-    for event, channel, enabled, audience in changes:
-        store.set_notification_setting(
-            org, event, channel, enabled=enabled, audience=audience, by=by
-        )
+    store.set_notification_settings(org, changes, by=by)
 
 
 def agency_emails(store: FleetStore, org: str, audience: str) -> list[str]:
@@ -310,21 +314,24 @@ def _tell(
     org: str,
     event: str,
     mailer: Mailer,
-    build: Callable[[str], Message],
+    build: Callable[[str, str, str], Message],
+    names: Callable[[], tuple[str, str]],
     release: Callable[[str], None],
 ) -> bool:
     """Send one claimed notice to `org`'s audience for `event`. True when somebody was told.
 
-    Nobody told because of an error releases the claim, so the next sweep tries
-    again; an event turned off, or nobody to tell, keeps it.
+    Everything after the claim is in here, so a failure anywhere (the setting,
+    the names, the send) with nobody told releases it for the next sweep. An
+    event turned off, or nobody to tell, keeps it.
     """
-    wanted = choice(store, org, event)
-    if not wanted.enabled:
-        return False
     sent = 0
     try:
+        wanted = choice(store, org, event)
+        if not wanted.enabled:
+            return False
+        agent, client_name = names()
         for email in agency_emails(store, org, wanted.audience):
-            mailer(build(email))
+            mailer(build(email, agent, client_name))
             sent += 1
     except Exception as exc:  # noqa: BLE001 - one can't stop the others
         # The type only: a mailer's message can carry a URL or a key.
@@ -350,7 +357,6 @@ def notify_pulls(
     for pr in store.pulls_to_notify(older_than=moment - timedelta(seconds=grace_s)):
         if not store.claim_pull_notice(pr.id, now=moment):
             continue
-        agent, client_name = _names(store, pr.box_id, pr.org, pr.client)
         if _tell(
             store,
             what="pull request",
@@ -358,9 +364,10 @@ def notify_pulls(
             org=pr.org,
             event="pull_request.waiting",
             mailer=mailer,
-            build=lambda to, pr=pr, agent=agent, client_name=client_name: pull_message(
-                to, pr, agent=agent, client_name=client_name, app_url=app_url
+            build=lambda to, agent, client, pr=pr: pull_message(
+                to, pr, agent=agent, client_name=client, app_url=app_url
             ),
+            names=lambda pr=pr: _names(store, pr.box_id, pr.org, pr.client),
             release=store.release_pull_notice,
         ):
             told += 1
@@ -383,7 +390,6 @@ def notify_requests(
     for request in store.requests_to_notify(older_than=moment - timedelta(seconds=grace_s)):
         if not store.claim_request_notice(request.id, now=moment):
             continue
-        agent, client_name = _names(store, request.box_id, request.org, request.client)
         if _tell(
             store,
             what="request",
@@ -391,9 +397,10 @@ def notify_requests(
             org=request.org,
             event="request.waiting",
             mailer=mailer,
-            build=lambda to, r=request, agent=agent, client_name=client_name: request_message(
-                to, r, agent=agent, client_name=client_name, app_url=app_url
+            build=lambda to, agent, client, r=request: request_message(
+                to, r, agent=agent, client_name=client, app_url=app_url
             ),
+            names=lambda r=request: _names(store, r.box_id, r.org, r.client),
             release=store.release_request_notice,
         ):
             told += 1

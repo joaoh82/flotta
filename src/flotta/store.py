@@ -9480,28 +9480,21 @@ class FleetStore:
         ).fetchone()
         return _notification_setting_from_row(row) if row is not None else None
 
-    def set_notification_setting(
-        self,
-        org: str,
-        event: str,
-        channel: str,
-        *,
-        enabled: bool,
-        audience: str,
-        by: str | None,
-    ) -> NotificationSetting:
-        """Record an owner's choice for `event` on `channel`. The caller checks the names."""
-        self._conn.execute(
-            "INSERT INTO notification_settings "
-            "(org_id, event, channel, enabled, audience, updated_at, updated_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, event, channel) DO UPDATE SET "
-            "enabled = excluded.enabled, audience = excluded.audience, "
-            "updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-            (org, event, channel, 1 if enabled else 0, audience, _utcnow(), by),
-        )
-        found = self.notification_setting(org, event, channel)
-        assert found is not None
-        return found
+    def set_notification_settings(
+        self, org: str, changes: list[tuple[str, str, bool, str]], *, by: str | None
+    ) -> None:
+        """Record several `(event, channel, enabled, audience)` choices, all or none."""
+        now = _utcnow()
+        with self._conn.transaction(guard="notification_settings"):
+            for event, channel, enabled, audience in changes:
+                self._conn.execute(
+                    "INSERT INTO notification_settings "
+                    "(org_id, event, channel, enabled, audience, updated_at, updated_by) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, event, channel) "
+                    "DO UPDATE SET enabled = excluded.enabled, audience = excluded.audience, "
+                    "updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    (org, event, channel, 1 if enabled else 0, audience, now, by),
+                )
 
     def pulls_to_notify(self, *, older_than: datetime) -> list[PullRequest]:
         """Agents' pull requests open, ready (not drafts) and unreviewed since
@@ -9541,8 +9534,7 @@ class FleetStore:
     def claim_request_notice(self, request_id: str, *, now: datetime) -> bool:
         """Mark `request_id` as emailed, if nobody has: True for the one caller who sends."""
         taken = self._conn.execute(
-            "UPDATE requests SET notified_at = ? WHERE id = ? AND notified_at IS NULL "
-            "RETURNING id",
+            "UPDATE requests SET notified_at = ? WHERE id = ? AND notified_at IS NULL RETURNING id",
             (_instant(now), request_id),
         ).fetchone()
         return taken is not None

@@ -323,3 +323,88 @@ def test_a_refused_change_writes_none_of_its_other_parts(agency):  # noqa: F811
     with pytest.raises(SettingRefused):
         apply(agency, "studio-nord", body, by="Josh")
     assert agency.notification_settings("studio-nord") == []
+
+
+# -- what the review found ---------------------------------------------------
+
+
+def _backfill(store: FleetStore) -> None:
+    """Migration 56's marking of what was already there, run again on this store."""
+    from flotta.migrations import MIGRATIONS
+
+    (step,) = [m for m in MIGRATIONS if m.version == 56][0].steps[
+        2:3
+    ]  # the pull requests' backfill
+    assert step.startswith("UPDATE pull_requests")
+    store._conn.execute("UPDATE pull_requests SET notified_at = NULL")
+    store._conn.execute(step)
+
+
+def test_a_draft_open_at_the_migration_is_still_emailed_once_ready(agency):  # noqa: F811
+    draft = _pull(agency, number=1, draft=True)
+    _pull(agency, number=2)
+    _backfill(agency)
+    agency.update_pull_request(draft.id, draft=False)
+    outbox = Outbox()
+
+    assert _pulls(agency, outbox, PULL_DUE) == 1
+    assert {m.subject for m in outbox.sent} == {
+        "Front desk opened a pull request for Acme Dental: Remove the Podcasts button"
+    }
+    assert len(agency.pulls_to_notify(older_than=PULL_DUE + timedelta(days=1))) == 0
+
+
+def test_a_name_that_cannot_be_read_is_tried_again_not_lost(agency, monkeypatch):  # noqa: F811
+    _pull(agency)
+    real = agency.meta_for_box
+    calls = {"n": 0}
+
+    def flaky(box_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("blip")
+        return real(box_id)
+
+    monkeypatch.setattr(agency, "meta_for_box", flaky)
+    outbox = Outbox()
+
+    assert _pulls(agency, outbox, PULL_DUE) == 0
+    assert _pulls(agency, outbox, PULL_DUE + timedelta(seconds=30)) == 1
+
+
+def test_a_setting_that_cannot_be_read_does_not_lose_an_approval(agency, monkeypatch):  # noqa: F811
+    approval = _ask(agency)
+    after = T0 + timedelta(seconds=APPROVAL_GRACE_S + 1)
+    _hold(agency, approval, after)
+    real = agency.notification_setting
+    calls = {"n": 0}
+
+    def flaky(*args):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("blip")
+        return real(*args)
+
+    monkeypatch.setattr(agency, "notification_setting", flaky)
+    outbox = Outbox()
+
+    assert notify_waiting(agency, mailer=outbox, app_url=APP, now=after) == 0
+    assert notify_waiting(agency, mailer=outbox, app_url=APP, now=after) == 1
+
+
+def test_only_the_agencys_people_are_pointed_at_the_settings_page(agency):  # noqa: F811
+    from flotta.approval_mail import Recipient, approval_message
+
+    approval = _ask(agency)
+    say = dict(agent="Front desk", client_name="Acme Dental", app_url=APP)
+    theirs = approval_message(Recipient("ana@acme.test", True), approval, **say)
+    ours = approval_message(Recipient("owner@nord.test", False), approval, **say)
+
+    assert "Notifications page" in ours.text
+    assert "Notifications page" not in theirs.text
+
+
+def test_the_page_says_the_grace_the_sweep_uses():
+    by_key = {e.key: e for e in notifications.EVENTS}
+    assert f"after {PULL_GRACE_S // 60} minutes" in by_key["pull_request.waiting"].description
+    assert "after a minute" in by_key["request.waiting"].description

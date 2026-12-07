@@ -1910,7 +1910,8 @@ MIGRATIONS: tuple[Migration, ...] = (
         # `notified_at` on pull requests and requests is the claim of the sweep
         # that emails about one waiting (as `run_approvals.notified_at` is).
         # What is already there counts as told: turning this on must not mail
-        # an agency every pull request its agents ever left open.
+        # an agency every pull request its agents ever left open. A draft
+        # still open is the exception, since it was never ready to tell.
         (
             """
             CREATE TABLE notification_settings (
@@ -1925,7 +1926,9 @@ MIGRATIONS: tuple[Migration, ...] = (
             )
             """,
             "ALTER TABLE pull_requests ADD COLUMN notified_at TEXT",
-            "UPDATE pull_requests SET notified_at = reported_at",
+            # A draft still open is not counted: it is due once it is made ready.
+            "UPDATE pull_requests SET notified_at = reported_at "
+            "WHERE NOT (state = 'open' AND draft = 1)",
             "ALTER TABLE requests ADD COLUMN notified_at TEXT",
             "UPDATE requests SET notified_at = created_at",
         ),
