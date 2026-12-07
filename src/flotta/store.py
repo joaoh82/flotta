@@ -1037,6 +1037,7 @@ PURGED_BY: dict[str, str] = {
             "mcp_connections",
             "mcp_oauth_flows",
             "memberships",
+            "notification_settings",
             "org_alerts",
             "org_branding",
             "org_topic_runs",
@@ -1631,6 +1632,20 @@ class OrgAlerts:
     webhook_url: str | None
     webhook_nonce: str | None
     updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationSetting:
+    """An owner's choice for one event on one channel. See `flotta.notifications`."""
+
+    org: str
+    event: str
+    channel: str
+    enabled: bool
+    #: `agency` (owners and members) or `owners`.
+    audience: str
+    updated_at: str
+    updated_by: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -9446,6 +9461,88 @@ class FleetStore:
         assert org is not None
         return org
 
+    # -- notification settings (FLOTTA-300) ----------------------------------
+
+    def notification_settings(self, org: str) -> list[NotificationSetting]:
+        """Every choice an owner of `org` made; an event with none keeps its default."""
+        rows = self._conn.execute(
+            "SELECT * FROM notification_settings WHERE org_id = ? ORDER BY event, channel",
+            (org,),
+        ).fetchall()
+        return [_notification_setting_from_row(r) for r in rows]
+
+    def notification_setting(
+        self, org: str, event: str, channel: str
+    ) -> NotificationSetting | None:
+        row = self._conn.execute(
+            "SELECT * FROM notification_settings WHERE org_id = ? AND event = ? AND channel = ?",
+            (org, event, channel),
+        ).fetchone()
+        return _notification_setting_from_row(row) if row is not None else None
+
+    def set_notification_settings(
+        self, org: str, changes: list[tuple[str, str, bool, str]], *, by: str | None
+    ) -> None:
+        """Record several `(event, channel, enabled, audience)` choices, all or none."""
+        now = _utcnow()
+        with self._conn.transaction(guard="notification_settings"):
+            for event, channel, enabled, audience in changes:
+                self._conn.execute(
+                    "INSERT INTO notification_settings "
+                    "(org_id, event, channel, enabled, audience, updated_at, updated_by) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, event, channel) "
+                    "DO UPDATE SET enabled = excluded.enabled, audience = excluded.audience, "
+                    "updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    (org, event, channel, 1 if enabled else 0, audience, now, by),
+                )
+
+    def pulls_to_notify(self, *, older_than: datetime) -> list[PullRequest]:
+        """Agents' pull requests open, ready (not drafts) and unreviewed since
+        before `older_than`, whose agency has not been emailed, oldest first, in
+        every org (FLOTTA-300)."""
+        rows = self._conn.execute(
+            "SELECT * FROM pull_requests WHERE state = 'open' AND draft = 0 "
+            "AND review_state IS NULL AND notified_at IS NULL AND reported_at <= ? "
+            "ORDER BY reported_at, id",
+            (_instant(older_than),),
+        ).fetchall()
+        return [_pull_from_row(r) for r in rows]
+
+    def claim_pull_notice(self, pull_id: str, *, now: datetime) -> bool:
+        """Mark `pull_id` as emailed, if nobody has: True for the one caller who sends."""
+        taken = self._conn.execute(
+            "UPDATE pull_requests SET notified_at = ? WHERE id = ? AND notified_at IS NULL "
+            "RETURNING id",
+            (_instant(now), pull_id),
+        ).fetchone()
+        return taken is not None
+
+    def release_pull_notice(self, pull_id: str) -> None:
+        """The email could not be sent: the next sweep may try again."""
+        self._conn.execute("UPDATE pull_requests SET notified_at = NULL WHERE id = ?", (pull_id,))
+
+    def requests_to_notify(self, *, older_than: datetime) -> list[WorkRequest]:
+        """Requests waiting for the agency's decision since before `older_than`,
+        whose agency has not been emailed, oldest first, in every org (FLOTTA-300)."""
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE status = 'waiting' AND notified_at IS NULL "
+            "AND created_at <= ? ORDER BY created_at, id",
+            (_instant(older_than),),
+        ).fetchall()
+        return [_request_from_row(r) for r in rows]
+
+    def claim_request_notice(self, request_id: str, *, now: datetime) -> bool:
+        """Mark `request_id` as emailed, if nobody has: True for the one caller who sends."""
+        taken = self._conn.execute(
+            "UPDATE requests SET notified_at = ? WHERE id = ? AND notified_at IS NULL RETURNING id",
+            (_instant(now), request_id),
+        ).fetchone()
+        return taken is not None
+
+    def release_request_notice(self, request_id: str) -> None:
+        """The email could not be sent: the next sweep may try again."""
+        self._conn.execute("UPDATE requests SET notified_at = NULL WHERE id = ?", (request_id,))
+
     def org_alerts(self, org: str) -> OrgAlerts | None:
         row = self._conn.execute("SELECT * FROM org_alerts WHERE org_id = ?", (org,)).fetchone()
         return _org_alerts_from_row(row) if row is not None else None
@@ -12825,6 +12922,18 @@ def _api_key_from_row(row: db.Row) -> ApiKey:
         created_at=row["created_at"],
         last_used_at=row["last_used_at"],
         revoked_at=row["revoked_at"],
+    )
+
+
+def _notification_setting_from_row(row: db.Row) -> NotificationSetting:
+    return NotificationSetting(
+        org=row["org_id"],
+        event=row["event"],
+        channel=row["channel"],
+        enabled=bool(row["enabled"]),
+        audience=row["audience"],
+        updated_at=row["updated_at"],
+        updated_by=row["updated_by"],
     )
 
 

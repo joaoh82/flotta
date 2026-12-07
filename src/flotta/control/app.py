@@ -1379,6 +1379,7 @@ def create_app(
         alerts: asyncio.Task | None = None
         notices: asyncio.Task | None = None
         handoff_notices: asyncio.Task | None = None
+        notify_task: asyncio.Task | None = None
         runs: asyncio.Task | None = None
         pulls_task: asyncio.Task | None = None
         asks_task: asyncio.Task | None = None
@@ -1416,6 +1417,13 @@ def create_app(
 
             handoff_notices = asyncio.create_task(
                 run_handoff_mail_loop(store_factory, mailer=deliver_link, app_url=link_base)
+            )
+            # Pull requests and requests waiting on the agency, emailed as its
+            # owners chose (FLOTTA-300).
+            from flotta.notifications import run_notification_loop
+
+            notify_task = asyncio.create_task(
+                run_notification_loop(store_factory, mailer=deliver_link, app_url=link_base)
             )
             # Pull requests agents opened, read again from GitHub (FLOTTA-171/172).
             pulls_task = asyncio.create_task(
@@ -1469,6 +1477,10 @@ def create_app(
                 handoff_notices.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await handoff_notices
+            if notify_task is not None:
+                notify_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await notify_task
             if pulls_task is not None:
                 pulls_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -3380,6 +3392,62 @@ def create_app(
             if minted:
                 answer["webhook_secret"] = webhook_secret(key, org_id, nonce)
             return answer
+        finally:
+            store.close()
+
+    # -- notification settings (FLOTTA-300) ----------------------------------
+    #
+    # What the agency is emailed about, and to whom of it (`flotta.notifications`).
+    # Read by the agency's people; changed by an owner. A client's people are
+    # not shown it: what the agency is told is the agency's business.
+
+    def _agency_reader(token: Token | None, org_id: str) -> None:
+        if _is_operator(token):
+            return
+        assert token is not None
+        if (token.org or DEFAULT_ORG) != org_id or subject_box(token.subject) is not None:
+            raise HTTPException(status_code=404, detail=f"no org {org_id!r}")
+        if token.client is not None:
+            raise HTTPException(
+                status_code=403, detail="notification settings are the agency's to see"
+            )
+
+    @app.get("/api/orgs/{org_id}/notifications")
+    def get_notifications(org_id: str, token: Token | None = needs_read) -> Any:
+        """Every event the agency can be emailed about, and what its owners chose."""
+        from flotta import notifications
+
+        _agency_reader(token, org_id)
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            return notifications.view(store, org_id)
+        finally:
+            store.close()
+
+    @app.put("/api/orgs/{org_id}/notifications")
+    def put_notifications(
+        org_id: str, body: dict[str, Any], token: Token | None = needs_admin
+    ) -> Any:
+        """Change what the body names, an owner's or the operator's:
+        `{"events": {"pull_request.waiting": {"email": {"enabled": false, "audience": "owners"}}}}`.
+        Answers with every event, as GET does."""
+        from flotta import notifications
+
+        _admin_of(token, org_id)
+        store = store_factory()
+        try:
+            _org_or_404(store, org_id)
+            try:
+                notifications.apply(
+                    store,
+                    org_id,
+                    body,
+                    by=_person(store, token.subject if token is not None else None),
+                )
+            except notifications.SettingRefused as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return notifications.view(store, org_id)
         finally:
             store.close()
 

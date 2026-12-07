@@ -57,6 +57,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flotta.mail import Mailer, Message, esc, layout, paragraph
+from flotta.notifications import agency_roles, choice
 from flotta.store import FleetStore, Handoff
 
 _log = logging.getLogger(__name__)
@@ -135,13 +136,21 @@ class Recipient:
     client: bool
 
 
-def recipients(store: FleetStore, handoff: Handoff) -> list[Recipient]:
-    """Everyone who may drive the agent's screen, each address once, the agency first."""
+def recipients(
+    store: FleetStore, handoff: Handoff, *, roles: frozenset[str] = AGENCY_DRIVERS
+) -> list[Recipient]:
+    """Everyone who may drive the agent's screen, each address once, the agency first.
+
+    `roles` narrows the agency's side to the audience its owners chose
+    (`flotta.notifications`); a client's people are told as before.
+    """
     clients_drive = store.clients_control_screen(handoff.box_id)
     agency: list[str] = []
     theirs: list[str] = []
     for membership in store.members_of(handoff.org):
         if membership.role in AGENCY_DRIVERS:
+            if membership.role not in roles:
+                continue
             into = agency
         elif (
             clients_drive
@@ -199,6 +208,9 @@ def handoff_message(
         "Flotta sends this when an agent asks for a person on its screen and nobody has "
         "taken it within a minute, to everyone who may drive that screen."
     )
+    if not to.client:
+        # A client's people can't open that page, and its choice doesn't reach them.
+        footer += " Your agency's owners choose what Flotta emails about on the Notifications page."
     text = "\n\n".join([*lines, footer])
     body = [
         paragraph(esc(lines[0])),
@@ -258,7 +270,11 @@ def notify_open(
             continue
         sent = 0
         try:
-            people = recipients(store, handoff)
+            wanted = choice(store, handoff.org, "handoff.open")
+            if not wanted.enabled:
+                # Off: claimed and not sent, so it stays told (`flotta.notifications`).
+                continue
+            people = recipients(store, handoff, roles=agency_roles(wanted.audience))
             box = store.get_box(handoff.box_id)
             meta = store.meta_for_box(handoff.box_id)
             box_name = box.name if box else handoff.box_id
