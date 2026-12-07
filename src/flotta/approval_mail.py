@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flotta.mail import Mailer, Message, code, esc, layout, paragraph
+from flotta.notifications import agency_roles, choice
 from flotta.store import FleetStore, RunApproval
 
 _log = logging.getLogger(__name__)
@@ -61,13 +62,21 @@ class Recipient:
     client: bool
 
 
-def recipients(store: FleetStore, approval: RunApproval) -> list[Recipient]:
-    """Everyone who may answer `approval`, each address once, the agency first."""
+def recipients(
+    store: FleetStore, approval: RunApproval, *, agency_roles: frozenset[str] = AGENCY_ANSWERERS
+) -> list[Recipient]:
+    """Everyone who may answer `approval`, each address once, the agency first.
+
+    `agency_roles` narrows the agency's side to the audience its owners chose
+    (`flotta.notifications`); a client's people are told as before.
+    """
     clients_answer = store.clients_answer_approvals(approval.box_id)
     agency: list[str] = []
     theirs: list[str] = []
     for membership in store.members_of(approval.org):
         if membership.role in AGENCY_ANSWERERS:
+            if membership.role not in agency_roles:
+                continue
             into = agency
         elif (
             clients_answer
@@ -122,7 +131,8 @@ def approval_message(
     lines.append(f"Answer it on {where}: {link}")
     footer = (
         "Flotta sends this for every approval nobody has answered within a minute, "
-        "to everyone who can answer it. Once someone has, the rest have nothing to do."
+        "to everyone who can answer it. Once someone has, the rest have nothing to do. "
+        "Your agency's owners choose what Flotta emails about on the Notifications page."
     )
     text = "\n\n".join([*lines, footer])
     body = [paragraph(esc(lines[0]))]
@@ -183,9 +193,13 @@ def notify_waiting(
     ):
         if not store.claim_approval_notice(approval.id, now=moment):
             continue
+        wanted = choice(store, approval.org, "approval.waiting")
+        if not wanted.enabled:
+            # Off: claimed and not sent, so it stays told (`flotta.notifications`).
+            continue
         sent = 0
         try:
-            people = recipients(store, approval)
+            people = recipients(store, approval, agency_roles=agency_roles(wanted.audience))
             agent, client_name = _names(store, approval)
             for person in people:
                 mailer(

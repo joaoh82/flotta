@@ -57,6 +57,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flotta.mail import Mailer, Message, esc, layout, paragraph
+from flotta.notifications import agency_roles, choice
 from flotta.store import FleetStore, Handoff
 
 _log = logging.getLogger(__name__)
@@ -135,13 +136,21 @@ class Recipient:
     client: bool
 
 
-def recipients(store: FleetStore, handoff: Handoff) -> list[Recipient]:
-    """Everyone who may drive the agent's screen, each address once, the agency first."""
+def recipients(
+    store: FleetStore, handoff: Handoff, *, agency_roles: frozenset[str] = AGENCY_DRIVERS
+) -> list[Recipient]:
+    """Everyone who may drive the agent's screen, each address once, the agency first.
+
+    `agency_roles` narrows the agency's side to the audience its owners chose
+    (`flotta.notifications`); a client's people are told as before.
+    """
     clients_drive = store.clients_control_screen(handoff.box_id)
     agency: list[str] = []
     theirs: list[str] = []
     for membership in store.members_of(handoff.org):
         if membership.role in AGENCY_DRIVERS:
+            if membership.role not in agency_roles:
+                continue
             into = agency
         elif (
             clients_drive
@@ -256,9 +265,13 @@ def notify_open(
         before = store.claim_handoff_notice(handoff.id, now=moment, quiet_since=quiet_since)
         if before is None:
             continue
+        wanted = choice(store, handoff.org, "handoff.open")
+        if not wanted.enabled:
+            # Off: claimed and not sent, so it stays told (`flotta.notifications`).
+            continue
         sent = 0
         try:
-            people = recipients(store, handoff)
+            people = recipients(store, handoff, agency_roles=agency_roles(wanted.audience))
             box = store.get_box(handoff.box_id)
             meta = store.meta_for_box(handoff.box_id)
             box_name = box.name if box else handoff.box_id

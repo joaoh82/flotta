@@ -1899,6 +1899,37 @@ MIGRATIONS: tuple[Migration, ...] = (
             "(box_id, idempotency_key) WHERE status IN ('queued', 'running', 'succeeded')",
         ),
     ),
+    Migration(
+        56,
+        "notification settings: what an agency is emailed about, and PRs and requests told",
+        # FLOTTA-300 (`flotta.notifications`). A row in
+        # `notification_settings` is an owner's choice for one event on one
+        # channel; no row is the event's default. `audience` is who of the
+        # agency hears it: `agency` (owners and members) or `owners`.
+        #
+        # `notified_at` on pull requests and requests is the claim of the sweep
+        # that emails about one waiting (as `run_approvals.notified_at` is).
+        # What is already there counts as told: turning this on must not mail
+        # an agency every pull request its agents ever left open.
+        (
+            """
+            CREATE TABLE notification_settings (
+                org_id      TEXT NOT NULL,
+                event       TEXT NOT NULL,
+                channel     TEXT NOT NULL,
+                enabled     INTEGER NOT NULL,
+                audience    TEXT NOT NULL,
+                updated_at  TEXT NOT NULL,
+                updated_by  TEXT,
+                PRIMARY KEY (org_id, event, channel)
+            )
+            """,
+            "ALTER TABLE pull_requests ADD COLUMN notified_at TEXT",
+            "UPDATE pull_requests SET notified_at = reported_at",
+            "ALTER TABLE requests ADD COLUMN notified_at TEXT",
+            "UPDATE requests SET notified_at = created_at",
+        ),
+    ),
 )
 
 
