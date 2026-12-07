@@ -13,6 +13,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -20,7 +21,7 @@ import pytest
 
 from flotta.auth import SCOPE_EMBED_TICKET, mint, mint_embed_session
 from flotta.embed.app import create_embed_app
-from flotta.embed.runtime import GUARDRAIL, Runtime, sse, system_prompt
+from flotta.embed.runtime import GUARDRAIL, Runtime, history, sse, system_prompt
 from flotta.gateway.app import create_gateway
 from flotta.gateway.fake import FAKE_MODEL, FAKE_PRICE, FAKE_UPSTREAM_URL, FakeUpstream
 from flotta.store import EmbedSkill, FleetStore
@@ -951,3 +952,60 @@ def test_a_session_from_another_signing_key_is_refused(tmp_path):
     answer, _ = _go(go())
     assert answer.status_code == 401
     assert answer.json()["code"] == "session_expired"
+
+
+# -- the history a turn sends ------------------------------------------------------------
+
+
+def _said(role, text, turn):
+    return SimpleNamespace(role=role, text=text, turn_id=turn)
+
+
+def _ran(name, status, turn, at, *, test=False):
+    return SimpleNamespace(
+        action_name=name, status=status, turn_id=turn, created_at=at, id=at, test=test
+    )
+
+
+def test_history_ends_each_turns_last_reply_with_what_its_actions_did():
+    messages = [
+        _said("visitor", "Book me in.", "t1"),
+        _said("agent", "One moment.", "t1"),
+        _said("agent", "Booked for Saturday.", "t1"),
+        _said("visitor", "And a callback?", "t2"),
+        _said("visitor", "Thanks.", "t3"),
+    ]
+    runs = [  # newest first, as the store gives them
+        _ran("request_callback", "failed", "t2", "3"),
+        _ran("book_visit", "succeeded", "t1", "2"),
+        _ran("book_visit", "succeeded", None, "1", test=True),
+    ]
+    said = history(messages, budget_tokens=10_000, runs=runs)
+    assert said == [
+        {"role": "user", "content": "Book me in."},
+        {"role": "assistant", "content": "One moment."},
+        {
+            "role": "assistant",
+            "content": "Booked for Saturday.\n\n"
+            "[Flotta's record of this turn's actions: book_visit went through.]",
+        },
+        {"role": "user", "content": "And a callback?"},
+        # A turn that ran an action and failed before replying still says what it did.
+        {
+            "role": "assistant",
+            "content": "[Flotta's record of this turn's actions: "
+            "request_callback did not go through.]",
+        },
+        {"role": "user", "content": "Thanks."},
+    ]
+
+
+def test_history_without_actions_is_the_conversation_and_the_budget_keeps_the_newest():
+    messages = [_said("visitor", "x" * 400, "t1"), _said("agent", "y" * 400, "t1")]
+    messages.append(_said("visitor", "Hi", "t2"))
+    assert history(messages, budget_tokens=10_000) == [
+        {"role": "user", "content": "x" * 400},
+        {"role": "assistant", "content": "y" * 400},
+        {"role": "user", "content": "Hi"},
+    ]
+    assert history(messages, budget_tokens=50) == [{"role": "user", "content": "Hi"}]
