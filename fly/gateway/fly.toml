@@ -1,6 +1,6 @@
 # The model gateway — one always-on machine, reached by agents over 6PN at
 # http://<app>.internal:8080/v1, and by the embed service at
-# https://gateway.flotta.dev/v1. See fly/gateway/Dockerfile for why it left
+# https://flotta-gateway.fly.dev/v1. See fly/gateway/Dockerfile for why it left
 # Render, and docs/DEPLOY.md step 10.
 #
 # Overridden by `--app` in `just gateway-deploy`, which reads
@@ -18,7 +18,7 @@ primary_region = "iad"
 # **A public address, for the embed service only** (FLOTTA-289's website
 # chat). Agents still call it over 6PN at `http://<app>.internal:8080`; the
 # embed service runs on Render, which cannot resolve `.internal`, so it calls
-# `https://gateway.flotta.dev`. Every route but `/health` needs an agent's own
+# `https://flotta-gateway.fly.dev`. Every route but `/health` needs an agent's own
 # signed token, which is the same check either way, so a public address admits
 # nobody new.
 #

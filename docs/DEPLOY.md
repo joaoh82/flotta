@@ -1081,6 +1081,12 @@ edge and no proxy hop.
    too. Each boot clears stored conversation routes to a gateway address Flotta no
    longer gives, so open conversations follow the agent.
 6. Delete the Render service once no agent's timeline shows a call through it.
+7. The embed service (website chat) runs on Render and cannot resolve `.internal`,
+   so the gateway also has a public HTTPS service (`[http_service]` in
+   `fly/gateway/fly.toml`, auto-stop off). Give the app public IPs once
+   (`flyctl ips allocate-v4 --shared` and `flyctl ips allocate-v6`) and set
+   `FLOTTA_GATEWAY_URL=https://<app>.fly.dev` on the **embed service only**.
+   Agents keep the 6PN address. Every route but `/health` needs an agent's token.
 
 Plain HTTP is enough here: 6PN is WireGuard between Fly machines, and the gateway has
 no public address. A self-hoster off Fly runs the same image anywhere their agents can
