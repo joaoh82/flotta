@@ -300,7 +300,9 @@ def test_conversations_filter_count_and_say_their_actions(api, fleet):  # noqa: 
 
         acted = conversation(1)
         _turn(store, acted, "Can I book?", "done")
-        _ran(store, handoff, acted, "succeeded", at=now)
+        # A second apart: at the same instant their order would fall to their
+        # random ids, and the detail below reads them oldest first.
+        _ran(store, handoff, acted, "succeeded", at=now - timedelta(seconds=1))
         _ran(store, handoff, acted, "failed", at=now)
         quiet = conversation(2)
         _turn(store, quiet, "Hours?", "done")
