@@ -1,5 +1,6 @@
 # The model gateway — one always-on machine, reached by agents over 6PN at
-# http://<app>.internal:8080/v1. See fly/gateway/Dockerfile for why it left
+# http://<app>.internal:8080/v1, and by the embed service at
+# https://flotta-gateway.fly.dev/v1. See fly/gateway/Dockerfile for why it left
 # Render, and docs/DEPLOY.md step 10.
 #
 # Overridden by `--app` in `just gateway-deploy`, which reads
@@ -14,10 +15,21 @@ primary_region = "iad"
 [build]
   dockerfile = "Dockerfile"
 
-# **No `[http_service]`, on purpose.** Nothing public: an agent's model calls
-# are the only traffic, and they arrive over 6PN. Without a service there is no
-# Fly proxy, so nothing auto-stops it either — the gateway must not sleep while
-# any agent might think.
+# **A public address, for the embed service only** (FLOTTA-289's website
+# chat). Agents still call it over 6PN at `http://<app>.internal:8080`; the
+# embed service runs on Render, which cannot resolve `.internal`, so it calls
+# `https://flotta-gateway.fly.dev`. Every route but `/health` needs an agent's own
+# signed token, which is the same check either way, so a public address admits
+# nobody new.
+#
+# **It must never sleep** while any agent might think, so the proxy's
+# auto-stop is off and one machine always runs.
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
 #
 # **Exactly one machine.** Usage rows that could not be written wait in the
 # gateway's memory, and budgets are checked against them, so a second instance
