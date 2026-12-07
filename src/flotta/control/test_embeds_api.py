@@ -412,6 +412,7 @@ def test_the_rules_the_agency_reads_are_the_guardrails_one_for_one():
     with_actions = [
         ("the only things you can do are the actions", "Use only this embed's actions"),
         ("Say that something was done only when", "Say something was done only when"),
+        ("Flotta's record of the actions that", "Never repeat an action that already went through"),
     ]
     for guardrail, said, pairs in (
         (GUARDRAIL, rules_said(actions=False), before + without + after),

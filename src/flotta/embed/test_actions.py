@@ -17,7 +17,7 @@ import pytest
 
 from flotta import alerts
 from flotta.embed import actions as act
-from flotta.embed.runtime import GUARDRAIL_WITH_ACTIONS, run_action
+from flotta.embed.runtime import GUARDRAIL_WITH_ACTIONS, rules_said, run_action
 from flotta.embed.test_runtime import ENV, SITE, Harness, Search, _fleet, _go, _key
 from flotta.gateway.fake import FakeUpstream
 from flotta.sealed import seal
@@ -330,6 +330,29 @@ def test_a_screened_candidate_is_handed_off_once_with_the_conversation(tmp_path,
     everything = json.dumps([r.request for r in runs]) + json.dumps(sent) + caplog.text
     everything += json.dumps(events) + json.dumps(again)
     assert SECRET not in everything
+
+
+def test_a_later_turn_reads_what_an_earlier_turn_did(tmp_path):
+    """Found live: the agent booked a visit, and on the visitor's "yes,
+    please" a turn later it read only its own words, trusted nothing but a
+    tool's answer, and booked it again. Each past turn's reply now ends with
+    Flotta's record of the actions it ran."""
+    path = tmp_path / "fleet.db"
+    ids = _fleet(path)
+    _webhook_action(path, ids["support"])
+    hook = Hook(200)
+    sent: list[dict[str, Any]] = []
+    _turns(
+        path, ids["support"], ["I have five years of SQL.", "Yes, please."], sent=sent, hook=hook
+    )
+    # The second turn's first model call: the first turn's reply, with its record.
+    replies = [m["content"] for m in sent[2]["messages"] if m["role"] == "assistant"]
+    assert replies == [
+        "Thanks, all done here.\n\n"
+        "[Flotta's record of this turn's actions: handoff_candidate went through.]"
+    ]
+    assert sent[2]["messages"][-1] == {"role": "user", "content": "Yes, please."}
+    assert "Never repeat an action" in " ".join(rules_said(actions=True))
 
 
 def _action(path, box_id, name="handoff_candidate"):
