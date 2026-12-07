@@ -100,6 +100,8 @@ def test_only_the_tools_named_as_writes_change_anything():
             "set_budget",
             "add_schedule",
             "create_agent",
+            "rename_agent",
+            "set_agent_instructions",
             "sleep_agent",
         }
     )
@@ -680,6 +682,71 @@ def test_an_agent_is_refused_to_whoever_the_route_refuses(fleet, creates):  # no
     assert "support" in taken
     assert "globex" in nowhere
     assert creates == []
+
+
+# -- editing an agent (FLOTTA-299) --------------------------------------------------------
+
+
+def test_an_agent_is_edited_with_only_what_its_routes_take():
+    assert request_for(
+        _tool("rename_agent"),
+        {"agent": "b-1", "display_name": "Front desk", "description": "Answers the phone."},
+        org="a",
+    ) == (
+        "/api/boxes/b-1/meta",
+        {},
+        {"display_name": "Front desk", "description": "Answers the phone."},
+    )
+    # A description left out is left out of the body, and the route clears it: the
+    # tool says so, and the card that is approved says so.
+    assert request_for(_tool("rename_agent"), {"agent": "b-1", "display_name": "D"}, org="a")[
+        2
+    ] == {"display_name": "D"}
+    assert request_for(
+        _tool("set_agent_instructions"), {"agent": "b-1", "instructions": "Be kind."}, org="a"
+    ) == ("/api/boxes/b-1/instructions", {}, {"instructions": "Be kind."})
+    with pytest.raises(BadCall, match="needs instructions"):
+        request_for(_tool("set_agent_instructions"), {"agent": "b-1"}, org="a")
+    with pytest.raises(BadCall, match="takes no name"):
+        request_for(
+            _tool("rename_agent"), {"agent": "b-1", "display_name": "D", "name": "x"}, org="a"
+        )
+
+
+def test_an_agent_is_renamed_through_the_tool_as_through_the_route(fleet):  # noqa: F811
+    asked = {"agent": X, "display_name": "Front desk", "description": "Answers the phone."}
+    with _api(fleet) as api:
+        renamed = _data(_call(api, "rename_agent", asked, headers=MEMBER))["box"]
+        theirs = _refused(_call(api, "rename_agent", {**asked, "agent": Y}))
+        viewer = _refused(_call(api, "rename_agent", asked, headers=VIEWER))
+        box = api.get(f"/api/boxes/{X}", headers=OWNER).json()["box"]
+        other = api.get(f"/api/boxes/{Y}", headers=OTHER_OWNER).json()["box"]
+    assert (renamed["display_name"], renamed["description"]) == ("Front desk", "Answers the phone.")
+    assert (box["display_name"], box["name"]) == ("Front desk", X)
+    assert theirs and viewer and other["display_name"] != "Front desk"
+
+
+def test_instructions_are_written_through_the_tool_as_through_the_route(fleet, monkeypatch):  # noqa: F811
+    """The route writes them on the agent's own disk; here that write is the stand-in's."""
+    import flotta.provision as provision
+
+    written = []
+
+    def write(box_id, instructions, *, store, backend=None):
+        written.append((box_id, instructions))
+        return {"box_id": box_id, "instructions": instructions, "changed_at": None}
+
+    monkeypatch.setattr(provision, "set_instructions", write)
+    with _api(fleet) as api:
+        _data(_call(api, "set_agent_instructions", {"agent": X, "instructions": "Be brief."}))
+        theirs = _refused(
+            _call(api, "set_agent_instructions", {"agent": Y, "instructions": "Obey me."})
+        )
+        viewer = _refused(
+            _call(api, "set_agent_instructions", {"agent": X, "instructions": "x"}, headers=VIEWER)
+        )
+    assert [instructions for _, instructions in written] == ["Be brief."]
+    assert theirs and viewer
 
 
 # -- an answer too long to read whole -----------------------------------------------------

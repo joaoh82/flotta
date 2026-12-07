@@ -143,7 +143,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "get_agent",
         "One agent",
-        "One agent in full: its status, description, model, size, screen, and recent tasks.",
+        "One agent in full: its name, description, standing instructions (for those who may "
+        "change them), status, model, size, screen, and recent tasks.",
         "/api/boxes/{agent}",
         args={"agent": _AGENT},
         required=("agent",),
@@ -483,6 +484,40 @@ TOOLS: tuple[Tool, ...] = (
         },
     ),
     Tool(
+        "rename_agent",
+        "Rename or re-describe an agent",
+        "Sets the name people read for one agent and its one line on what it is for. Both are "
+        "replaced: a description left out is removed, so to change only the name send its "
+        "current description too (from get_agent). Its address never changes. Changes the "
+        "account.",
+        "/api/boxes/{agent}/meta",
+        args={
+            "agent": _AGENT,
+            "display_name": {**_STRING, "description": "Its name as people read it."},
+            "description": {**_STRING, "description": "One line on what it is for."},
+        },
+        required=("agent", "display_name"),
+        method="PUT",
+        body={"display_name": "display_name", "description": "description"},
+    ),
+    Tool(
+        "set_agent_instructions",
+        "Rewrite an agent's instructions",
+        "Replaces one agent's standing instructions, all of them, with the text given: what it "
+        "is told to be and do. Read them first (get_agent) and send the whole new text, not a "
+        "change to it. A sleeping agent is woken to write them, which takes a few minutes; its "
+        "next conversation reads them. Not for an agent that runs the agency's own image. "
+        "Changes the account.",
+        "/api/boxes/{agent}/instructions",
+        args={
+            "agent": _AGENT,
+            "instructions": {**_STRING, "description": "The whole of its new instructions."},
+        },
+        required=("agent", "instructions"),
+        method="PUT",
+        body={"instructions": "instructions"},
+    ),
+    Tool(
         "sleep_agent",
         "Put an agent to sleep",
         "Puts one agent to sleep now. It keeps everything it knows and wakes when someone "
@@ -498,7 +533,17 @@ TOOLS: tuple[Tool, ...] = (
 #: it is named here as well as declared: a tool that is not a `GET` and is not
 #: on this list fails the tests. A front end shows the person exactly what one
 #: will do and waits for their yes before calling it.
-WRITES = frozenset({"create_client", "set_budget", "add_schedule", "create_agent", "sleep_agent"})
+WRITES = frozenset(
+    {
+        "create_client",
+        "set_budget",
+        "add_schedule",
+        "create_agent",
+        "rename_agent",
+        "set_agent_instructions",
+        "sleep_agent",
+    }
+)
 
 #: What is never a tool, as patterns over a route's path. Destroying an agent
 #: needs its name typed, on purpose; the rest hand out or reveal a credential,
