@@ -14,8 +14,9 @@ route's own, and there is no second copy of those rules here to drift. This
 module reads no store and imports none; a test holds that
 (`test_fleet_mcp.py`).
 
-**Read tools only, so far.** Changing something is a later slice, and waits
-for a person's approval there. Some things are never tools at all, by decision:
+**Reads, and a few changes.** A tool that changes something is named in
+`WRITES`, and a front end calls it only after a person has seen exactly what
+it will do and agreed. Some things are never tools at all, by decision:
 destroying an agent, minting a token or a key, anything that reads or sets a
 secret, billing, and whatever only the operator may do. `NEVER` names them and
 a test refuses a tool that reaches one.
@@ -448,6 +449,40 @@ TOOLS: tuple[Tool, ...] = (
         fixed={"kind": "schedule"},
     ),
     Tool(
+        "create_agent",
+        "Create an agent",
+        "Creates a new agent for one client: its own machine and memory, reached at an "
+        "address made from its name and the client's. It costs while it is awake, and takes a "
+        "few minutes to start. It is made at the fleet's usual size and model; a size, a "
+        "screen, a template or the agency's own image are chosen on the Agents page. Changes "
+        "the account.",
+        "/api/boxes",
+        args={
+            "client": {**_CLIENT, "description": "The client it works for, from list_clients."},
+            "name": {
+                **_STRING,
+                "description": "Its address name: lower case letters, digits and single "
+                "hyphens, like support or invoice-bot. It cannot be changed later.",
+            },
+            "display_name": {**_STRING, "description": "Its name as people read it."},
+            "description": {**_STRING, "description": "One line on what it is for."},
+            "instructions": {
+                **_STRING,
+                "description": "What it is told to be and do, in the person's words: its "
+                "standing instructions. Leave out for none.",
+            },
+        },
+        required=("client", "name"),
+        method="POST",
+        body={
+            "client": "client",
+            "name": "name",
+            "display_name": "display_name",
+            "description": "description",
+            "instructions": "instructions",
+        },
+    ),
+    Tool(
         "sleep_agent",
         "Put an agent to sleep",
         "Puts one agent to sleep now. It keeps everything it knows and wakes when someone "
@@ -463,7 +498,7 @@ TOOLS: tuple[Tool, ...] = (
 #: it is named here as well as declared: a tool that is not a `GET` and is not
 #: on this list fails the tests. A front end shows the person exactly what one
 #: will do and waits for their yes before calling it.
-WRITES = frozenset({"create_client", "set_budget", "add_schedule", "sleep_agent"})
+WRITES = frozenset({"create_client", "set_budget", "add_schedule", "create_agent", "sleep_agent"})
 
 #: What is never a tool, as patterns over a route's path. Destroying an agent
 #: needs its name typed, on purpose; the rest hand out or reveal a credential,

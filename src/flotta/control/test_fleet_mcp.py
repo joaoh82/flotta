@@ -92,7 +92,17 @@ def test_only_the_tools_named_as_writes_change_anything():
     """A tool that changes the account is a decision a reviewer must see: it is
     declared, and named in `WRITES`. Every other is a `GET` and says it only reads."""
     changing = {tool.name for tool in TOOLS if tool.method != "GET"}
-    assert changing == WRITES == {"create_client", "set_budget", "add_schedule", "sleep_agent"}
+    assert (
+        changing
+        == WRITES
+        == {
+            "create_client",
+            "set_budget",
+            "add_schedule",
+            "create_agent",
+            "sleep_agent",
+        }
+    )
     for tool in TOOLS:
         assert tool.listed()["annotations"]["readOnlyHint"] is (tool.name not in WRITES)
         assert (tool.body or tool.fixed) == {} or tool.name in WRITES, "a read sends no body"
@@ -489,6 +499,18 @@ def test_a_schedule_is_only_ever_a_schedule():
         ("set_budget", {"period": "day", "limit_eur": "5", "action": True}, "action is string"),
         ("sleep_agent", {"agent": "b-1", "force": True}, "takes no force"),
         ("add_schedule", {"agent": "b-1", "cron": "0 9 * * 1", "tz": "UTC"}, "needs prompt"),
+        ("create_agent", {"name": "helper"}, "needs client"),
+        (
+            "create_agent",
+            {"client": "acme", "name": "big", "memory_mb": 8192},
+            "takes no memory_mb",
+        ),
+        (
+            "create_agent",
+            {"client": "acme", "name": "x", "image": "ghcr.io/a/b:1"},
+            "takes no image",
+        ),
+        ("create_agent", {"client": "acme", "name": "x", "org": "agency-y"}, "takes no org"),
     ],
 )
 def test_a_change_that_is_not_what_the_tool_takes_is_refused_before_any_route(
@@ -573,6 +595,91 @@ def test_what_a_route_refuses_in_a_change_is_said_by_the_tool(fleet):  # noqa: F
     assert "acme" in twice and bad_id
     assert "minute" in often
     assert "not an amount in euros" in amount
+
+
+# -- creating an agent (FLOTTA-299) -------------------------------------------------------
+
+
+def test_an_agent_is_asked_for_with_only_what_the_tool_takes():
+    """Who it is and what it is told. A size, a model, an image, a screen and the
+    org are not the tool's to send: the route's own defaults stand."""
+    asked = {
+        "client": "acme",
+        "name": "helper",
+        "display_name": "Helper",
+        "description": "Answers the phone.",
+        "instructions": "Be kind.",
+    }
+    assert request_for(_tool("create_agent"), asked, org="agency-x") == ("/api/boxes", {}, asked)
+    assert request_for(_tool("create_agent"), {"client": "acme", "name": "helper"}, org="a")[2] == {
+        "client": "acme",
+        "name": "helper",
+    }
+
+
+@pytest.fixture
+def creates(monkeypatch):
+    """A substrate that makes a machine at once, with no `flyctl`."""
+    import flotta.provision as provision
+    from flotta.backend import BoxHandle
+
+    made = []
+
+    class Creates:
+        scheme = "fly"
+        takes_image = False
+
+        def create(self, spec):
+            made.append(spec)
+            return BoxHandle(id="m9", endpoint=f"fly://flotta-{len(made)}/m9")
+
+        def start(self, endpoint):
+            pass
+
+        def state(self, endpoint):
+            return "started"
+
+        def existing_endpoint(self, name=None):
+            return None
+
+    monkeypatch.setattr(provision, "_default_backend", lambda: Creates())
+    return made
+
+
+def test_a_member_creates_an_agent_through_the_tool_as_through_the_route(fleet, creates):  # noqa: F811
+    asked = {
+        "client": "acme",
+        "name": "helper",
+        "display_name": "Helper",
+        "instructions": "Answer Acme's support mail.",
+    }
+    with _api(fleet, background=False) as api:
+        made = _data(_call(api, "create_agent", asked, headers=MEMBER))
+        box = api.get(f"/api/boxes/{made['box']['id']}", headers=OWNER).json()["box"]
+    assert (box["name"], box["org"], box["client"]) == (
+        "helper--acme--agency-x",
+        "agency-x",
+        "acme",
+    )
+    assert box["display_name"] == "Helper"
+    assert len(creates) == 1
+
+
+def test_an_agent_is_refused_to_whoever_the_route_refuses(fleet, creates):  # noqa: F811
+    """A client's people make no agent, a name that cannot be an address is said
+    why, a name taken is said so, and nothing is provisioned for any of them."""
+    with _api(fleet, background=False) as api:
+        viewer = _refused(
+            _call(api, "create_agent", {"client": "acme", "name": "helper"}, headers=VIEWER)
+        )
+        bad = _refused(_call(api, "create_agent", {"client": "acme", "name": "Helper Bot"}))
+        taken = _refused(_call(api, "create_agent", {"client": "acme", "name": "support"}))
+        nowhere = _refused(_call(api, "create_agent", {"client": "globex", "name": "helper"}))
+    assert viewer
+    assert "cannot be an address" in bad and "helper-bot" in bad
+    assert "support" in taken
+    assert "globex" in nowhere
+    assert creates == []
 
 
 # -- an answer too long to read whole -----------------------------------------------------
