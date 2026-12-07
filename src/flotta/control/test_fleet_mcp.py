@@ -102,6 +102,12 @@ def test_only_the_tools_named_as_writes_change_anything():
             "create_agent",
             "rename_agent",
             "set_agent_instructions",
+            "set_agent_model",
+            "set_agent_size",
+            "set_agent_screen",
+            "set_agent_rules",
+            "set_agent_tools",
+            "set_agent_image",
             "sleep_agent",
         }
     )
@@ -505,13 +511,20 @@ def test_a_schedule_is_only_ever_a_schedule():
         (
             "create_agent",
             {"client": "acme", "name": "big", "memory_mb": 8192},
-            "takes no memory_mb",
+            "memory_mb is one of",
         ),
         (
             "create_agent",
-            {"client": "acme", "name": "x", "image": "ghcr.io/a/b:1"},
-            "takes no image",
+            {"client": "acme", "name": "big", "memory_mb": "4096"},
+            "memory_mb is integer",
         ),
+        ("create_agent", {"client": "acme", "name": "x", "volume_gb": 50}, "takes no volume_gb"),
+        ("create_agent", {"client": "acme", "name": "x", "screen": "yes"}, "screen is boolean"),
+        ("create_agent", {"client": "acme", "name": "x", "runtime": "docker"}, "runtime is one of"),
+        ("create_agent", {"client": "acme", "name": "x", "rules": ["never"]}, "rules is object"),
+        ("set_agent_rules", {"agent": "b-1", "never": "Push."}, "never is array"),
+        ("set_agent_tools", {"agent": "b-1", "servers": {"server": "x"}}, "servers is array"),
+        ("set_agent_size", {"agent": "b-1", "memory_mb": 512}, "memory_mb is one of"),
         ("create_agent", {"client": "acme", "name": "x", "org": "agency-y"}, "takes no org"),
     ],
 )
@@ -747,6 +760,116 @@ def test_instructions_are_written_through_the_tool_as_through_the_route(fleet, m
         )
     assert [instructions for _, instructions in written] == ["Be brief."]
     assert theirs and viewer
+
+
+def test_the_sizes_a_tool_offers_are_the_fleets():
+    from flotta.backend import MEMORY_SIZES_MB
+
+    assert fleet_mcp._SIZES == MEMORY_SIZES_MB
+
+
+def test_an_agent_is_asked_for_with_everything_the_new_agent_sheet_can_choose():
+    rules = {"never": ["Push to main."], "careful": [], "private_conversations": True}
+    asked = {
+        "client": "acme",
+        "name": "helper",
+        "template": "support",
+        "screen": True,
+        "memory_mb": 4096,
+        "model": "anthropic/claude-sonnet-5.5",
+        "rules": rules,
+    }
+    assert request_for(_tool("create_agent"), asked, org="a")[2] == asked
+    custom = {"client": "acme", "name": "mine", "runtime": "custom", "image": "ghcr.io/a/b:1"}
+    assert request_for(_tool("create_agent"), custom, org="a")[2] == custom
+
+
+def test_the_fleets_model_is_asked_for_by_word_and_sent_as_null():
+    model = _tool("set_agent_model")
+    assert request_for(model, {"agent": "b-1", "model": "default"}, org="a") == (
+        "/api/boxes/b-1/model",
+        {},
+        {"model": None},
+    )
+    assert request_for(model, {"agent": "b-1", "model": "x/y"}, org="a")[2] == {"model": "x/y"}
+
+
+def test_an_agents_rules_tools_size_screen_and_image_are_sent_as_their_routes_take_them():
+    rules = {
+        "agent": "b-1",
+        "never": ["Push to main."],
+        "disabled_tools": [],
+        "careful": ["Deploys."],
+    }
+    assert request_for(_tool("set_agent_rules"), rules, org="a") == (
+        "/api/boxes/b-1/rules",
+        {},
+        {"never": ["Push to main."], "disabled_tools": [], "careful": ["Deploys."]},
+    )
+    servers = [{"server": "github", "tools": ["search"], "ask_first": True}]
+    assert request_for(_tool("set_agent_tools"), {"agent": "b-1", "servers": servers}, org="a") == (
+        "/api/boxes/b-1/mcp",
+        {},
+        {"servers": servers},
+    )
+    # Taking every tool away is an empty list, and is sent as one.
+    assert request_for(_tool("set_agent_tools"), {"agent": "b-1", "servers": []}, org="a")[2] == {
+        "servers": []
+    }
+    assert request_for(_tool("set_agent_size"), {"agent": "b-1", "memory_mb": 4096}, org="a")[
+        2
+    ] == {"memory_mb": 4096}
+    assert request_for(_tool("set_agent_screen"), {"agent": "b-1", "screen": False}, org="a") == (
+        "/api/boxes/b-1/screen",
+        {},
+        {"screen": False},
+    )
+    assert request_for(
+        _tool("set_agent_image"), {"agent": "b-1", "image": "ghcr.io/a/b:2"}, org="a"
+    )[2] == {"image": "ghcr.io/a/b:2"}
+
+
+def test_an_owner_creates_an_agent_of_a_size_and_a_builder_is_refused_one(fleet, creates):  # noqa: F811
+    with _api(fleet, background=False) as api:
+        made = _data(
+            _call(api, "create_agent", {"client": "acme", "name": "big", "memory_mb": 4096})
+        )
+        member = _refused(
+            _call(
+                api,
+                "create_agent",
+                {"client": "acme", "name": "bigger", "memory_mb": 4096},
+                headers=MEMBER,
+            )
+        )
+    assert made["box"]["name"] == "big--acme--agency-x"
+    assert [spec.memory_mb for spec in creates] == [4096]
+    assert "owner" in member.lower()
+
+
+def test_the_models_are_one_tool_away(fleet):  # noqa: F811
+    with _api(fleet) as api:
+        listed = _data(_call(api, "list_models", headers=MEMBER))
+    assert "models" in listed and "default" in listed
+
+
+def test_what_an_agent_may_be_changed_to_is_the_routes_to_refuse(fleet):  # noqa: F811
+    """No rule copied here: a builder resizes nothing, a tool the fleet does not
+    offer is not granted, and a tool group that is not one is not switched off."""
+    with _api(fleet) as api:
+        size = _refused(
+            _call(api, "set_agent_size", {"agent": X, "memory_mb": 4096}, headers=MEMBER)
+        )
+        tools = _refused(
+            _call(api, "set_agent_tools", {"agent": X, "servers": [{"server": "nowhere"}]})
+        )
+        rules = _refused(_call(api, "set_agent_rules", {"agent": X, "disabled_tools": ["nukes"]}))
+        model = _refused(_call(api, "set_agent_model", {"agent": X, "model": "not a model!"}))
+        theirs = _refused(_call(api, "set_agent_screen", {"agent": Y, "screen": True}))
+    assert "owner" in size.lower()
+    assert "nowhere" in tools
+    assert "nukes" in rules
+    assert model and theirs
 
 
 # -- an answer too long to read whole -----------------------------------------------------

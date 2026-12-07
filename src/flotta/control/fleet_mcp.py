@@ -66,6 +66,39 @@ _LAST_DAY = (
     "Leave it out for a window that runs up to now."
 )
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 200, "description": "How many, newest first."}
+#: The sizes a machine may be, as `flotta.backend.MEMORY_SIZES_MB` has them (a
+#: test holds the two the same: this module imports nothing of Flotta's).
+_SIZES = (1024, 2048, 4096)
+_SIZE = {
+    "type": "integer",
+    "enum": list(_SIZES),
+    "description": "Its memory in MB: 1024, 2048 (the usual) or 4096. A bigger machine costs "
+    "more while it is awake. An owner's choice.",
+}
+_LINES = {"type": "array", "items": {"type": "string"}}
+#: An agent's rules, as `PUT /api/boxes/{agent}/rules` and `POST /api/boxes` take them.
+_RULES_FIELDS: dict[str, dict[str, Any]] = {
+    "always": {**_LINES, "description": "What it must always do, one a line."},
+    "never": {**_LINES, "description": "What it must never do, one a line."},
+    "careful": {
+        **_LINES,
+        "description": "What it asks a person before doing, one a line, such as a database change.",
+    },
+    "denied_commands": {
+        **_LINES,
+        "description": "Terminal commands it is refused outright, as patterns, like "
+        "git push --force*.",
+    },
+    "disabled_tools": {
+        **_LINES,
+        "description": "Its own tool groups switched off: terminal, code_execution, file, web, "
+        "browser, delegation, cronjob, memory, session_search.",
+    },
+    "private_conversations": {
+        "type": "boolean",
+        "description": "Whether it keeps each conversation from everyone not in it.",
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -98,6 +131,9 @@ class Tool:
     #: read, and the end of it that is kept: `("entries", "last")` for a record
     #: kept oldest first, whose latest entries are the ones asked about.
     trim: tuple[str, str] | None = None
+    #: An argument's word that is sent as `null`: `{"model": "default"}` puts an
+    #: agent back on the fleet's model, which no model id means.
+    nulls: dict[str, str] = field(default_factory=dict)
 
     @property
     def read_only(self) -> bool:
@@ -326,6 +362,12 @@ TOOLS: tuple[Tool, ...] = (
         "/api/handoffs",
     ),
     Tool(
+        "list_models",
+        "Models",
+        "The models an agent may be given, and which is the fleet's default.",
+        "/api/models",
+    ),
+    Tool(
         "list_tool_connections",
         "Tools the agency can give",
         "The outside tools this Flotta offers and whether the agency has connected each.",
@@ -454,9 +496,10 @@ TOOLS: tuple[Tool, ...] = (
         "Create an agent",
         "Creates a new agent for one client: its own machine and memory, reached at an "
         "address made from its name and the client's. It costs while it is awake, and takes a "
-        "few minutes to start. It is made at the fleet's usual size and model; a size, a "
-        "screen, a template or the agency's own image are chosen on the Agents page. Changes "
-        "the account.",
+        "few minutes to start. Everything but the client and the name has a default: the "
+        "fleet's model and usual size, no screen, no rules. Flotta's own agent unless "
+        "runtime is custom, which runs the agency's own image instead and takes no "
+        "instructions, screen, model or rules. Changes the account.",
         "/api/boxes",
         args={
             "client": {**_CLIENT, "description": "The client it works for, from list_clients."},
@@ -472,6 +515,35 @@ TOOLS: tuple[Tool, ...] = (
                 "description": "What it is told to be and do, in the person's words: its "
                 "standing instructions. Leave out for none.",
             },
+            "template": {
+                **_STRING,
+                "description": "The id of the template it is made from, kept so it can say "
+                "what it is.",
+            },
+            "screen": {
+                "type": "boolean",
+                "description": "Whether it has a screen of its own to browse and work on, which "
+                "people can watch. A screen agent is at least 4096 MB.",
+            },
+            "memory_mb": _SIZE,
+            "model": {**_STRING, "description": "Which model it thinks with, from list_models."},
+            "runtime": {
+                **_STRING,
+                "enum": ["hermes", "custom"],
+                "description": "hermes (Flotta's own agent, the usual) or custom (the agency's "
+                "own image, which the operator must have allowed).",
+            },
+            "image": {
+                **_STRING,
+                "description": "For a custom agent: its public image, like "
+                "ghcr.io/agency/agent:1.0.",
+            },
+            "rules": {
+                "type": "object",
+                "properties": _RULES_FIELDS,
+                "additionalProperties": False,
+                "description": "The rules it starts with.",
+            },
         },
         required=("client", "name"),
         method="POST",
@@ -481,6 +553,13 @@ TOOLS: tuple[Tool, ...] = (
             "display_name": "display_name",
             "description": "description",
             "instructions": "instructions",
+            "template": "template",
+            "screen": "screen",
+            "memory_mb": "memory_mb",
+            "model": "model",
+            "runtime": "runtime",
+            "image": "image",
+            "rules": "rules",
         },
     ),
     Tool(
@@ -518,6 +597,113 @@ TOOLS: tuple[Tool, ...] = (
         body={"instructions": "instructions"},
     ),
     Tool(
+        "set_agent_model",
+        "Change an agent's model",
+        "Gives one agent another model to think with, from list_models, or default for the "
+        "fleet's. An awake agent restarts to take it; an asleep one takes it when it wakes. "
+        "Not for an agent that runs the agency's own image. Changes the account.",
+        "/api/boxes/{agent}/model",
+        args={
+            "agent": _AGENT,
+            "model": {
+                **_STRING,
+                "description": "A model id from list_models, or default for the fleet's.",
+            },
+        },
+        required=("agent", "model"),
+        method="PUT",
+        body={"model": "model"},
+        nulls={"model": "default"},
+    ),
+    Tool(
+        "set_agent_size",
+        "Resize an agent",
+        "Gives one agent a machine with more or less memory. It restarts to take it. An "
+        "owner's to do. Changes the account.",
+        "/api/boxes/{agent}/size",
+        args={"agent": _AGENT, "memory_mb": _SIZE},
+        required=("agent", "memory_mb"),
+        method="PUT",
+        body={"memory_mb": "memory_mb"},
+    ),
+    Tool(
+        "set_agent_screen",
+        "Give an agent a screen, or take it away",
+        "Turns one agent's screen on or off. A screen needs at least 4096 MB, so turning it on "
+        "for a smaller agent resizes it too, which only an owner may. It restarts to take it. "
+        "Changes the account.",
+        "/api/boxes/{agent}/screen",
+        args={
+            "agent": _AGENT,
+            "screen": {"type": "boolean", "description": "true for a screen, false for none."},
+        },
+        required=("agent", "screen"),
+        method="PUT",
+        body={"screen": "screen"},
+    ),
+    Tool(
+        "set_agent_rules",
+        "Change an agent's rules",
+        "Replaces one agent's rules, all of them: what it must always do, never do and ask "
+        "before doing, the commands it is refused and the tool groups it has switched off. "
+        "Anything left out is emptied, so read them first (get_agent_rules) and send the whole "
+        "new set. Applies from its next command and conversation. Changes the account.",
+        "/api/boxes/{agent}/rules",
+        args={"agent": _AGENT, **_RULES_FIELDS},
+        required=("agent",),
+        method="PUT",
+        body={name: name for name in _RULES_FIELDS},
+    ),
+    Tool(
+        "set_agent_tools",
+        "Change which tools an agent may use",
+        "Replaces which of the agency's connected tools (its MCP servers, from "
+        "list_tool_connections) one agent may call, and which of each one's actions. A tool left "
+        "out is taken away, so read them first (get_agent_tools) and send the whole new list. "
+        "Changes the account.",
+        "/api/boxes/{agent}/mcp",
+        args={
+            "agent": _AGENT,
+            "servers": {
+                "type": "array",
+                "description": "Every tool it may use.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "server": {**_STRING, "description": "The tool's name."},
+                        "tools": {
+                            **_LINES,
+                            "description": "Which of its actions; leave out for its read actions.",
+                        },
+                        "ask_first": {
+                            "type": "boolean",
+                            "description": "Whether it asks a person before each call.",
+                        },
+                    },
+                    "required": ["server"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        required=("agent", "servers"),
+        method="PUT",
+        body={"servers": "servers"},
+    ),
+    Tool(
+        "set_agent_image",
+        "Move an agent onto another image",
+        "Moves one of the agency's own (custom) agents onto another of its public images. It "
+        "restarts on it. Changes the account.",
+        "/api/boxes/{agent}/image",
+        args={
+            "agent": _AGENT,
+            "image": {**_STRING, "description": "A public image, like ghcr.io/agency/agent:1.1."},
+        },
+        required=("agent", "image"),
+        method="PUT",
+        body={"image": "image"},
+    ),
+    Tool(
         "sleep_agent",
         "Put an agent to sleep",
         "Puts one agent to sleep now. It keeps everything it knows and wakes when someone "
@@ -541,6 +727,12 @@ WRITES = frozenset(
         "create_agent",
         "rename_agent",
         "set_agent_instructions",
+        "set_agent_model",
+        "set_agent_size",
+        "set_agent_screen",
+        "set_agent_rules",
+        "set_agent_tools",
+        "set_agent_image",
         "sleep_agent",
     }
 )
@@ -552,7 +744,10 @@ NEVER = (
     re.compile(r"/(keys|tokens?|ticket|sessions|secrets?)(/|$)"),
     re.compile(r"/(git-credential|oauth|connect|claim|auth)(/|$)"),
     re.compile(r"/(billing|spend-ceiling|invoices?)(/|$)"),
-    re.compile(r"^/api/(settings|hermes|fleet|users|models)(/|$)"),
+    re.compile(r"^/api/(settings|hermes|fleet|users)(/|$)"),
+    # Which models an agent may be given is anyone's to read (`list_models`);
+    # anything under it would be the operator's list.
+    re.compile(r"^/api/models/"),
     re.compile(r"^/api/orgs$"),
 )
 
@@ -570,6 +765,8 @@ _TYPES: dict[str, tuple[type, ...]] = {
     "integer": (int,),
     "number": (int, float),
     "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
 }
 
 
@@ -657,7 +854,10 @@ def request_for(
     body: dict[str, Any] = {}
     for name, key in tool.body.items():
         value = arguments.get(name)
-        if value in (None, ""):
+        if value is None or (isinstance(value, str) and value == ""):
+            continue
+        if name in tool.nulls and value == tool.nulls[name]:
+            body[key] = None
             continue
         body[key] = _body_value(tool, name, value)
     # Last, so no argument can stand in for one of them.
