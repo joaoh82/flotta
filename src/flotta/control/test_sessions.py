@@ -241,6 +241,11 @@ def test_me_names_the_person_their_orgs_and_this_session(api, fleet):
         ("agency-x", "owner"),
         ("default", "client_viewer"),
     ]
+    # Named, for the switcher: /api/orgs answers only the org it acts in.
+    with FleetStore(fleet) as store:
+        names = {o: store.get_org(o).name for o in ("agency-x", "default")}
+    assert {m["org"]: m["org_name"] for m in me["memberships"]} == names
+    assert names["agency-x"] != "agency-x"
     assert me["session"]["current"] is True
     assert session["Authorization"].split()[1] not in str(me)
 

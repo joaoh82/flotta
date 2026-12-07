@@ -3634,12 +3634,22 @@ def create_app(
         try:
             user = store.get_user(session.user_id)
             memberships = store.memberships_for(session.user_id)
+            # Each org's name, for the switcher: `GET /api/orgs` answers only
+            # the org this session acts in, so without it every other place a
+            # person belongs to was listed by its id.
+            orgs = {m.org: store.get_org(m.org) for m in memberships}
         finally:
             store.close()
         assert user is not None  # `_session_token` refused this request otherwise
         payload["user"] = {"id": user.id, "email": user.email, "name": user.name}
         payload["memberships"] = [
-            {"org": m.org, "client": m.client, "role": m.role} for m in memberships
+            {
+                "org": m.org,
+                "org_name": org.name if (org := orgs.get(m.org)) is not None else m.org,
+                "client": m.client,
+                "role": m.role,
+            }
+            for m in memberships
         ]
         payload["session"] = _session_view(session, current=session.id_hash)
         payload["viewing_as"] = session.read_only

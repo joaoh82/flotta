@@ -167,7 +167,9 @@ def test_signing_up_makes_a_pending_org_with_its_owner(api, fleet, outbox):
     assert (body["purpose"], body["org"]) == ("sign_up", "studio-pat")
     me = api.get("/api/me", headers=_session(body)).json()
     assert (me["org"], me["org_status"]) == ("studio-pat", "pending")
-    assert me["memberships"] == [{"org": "studio-pat", "client": None, "role": "owner"}]
+    assert me["memberships"] == [
+        {"org": "studio-pat", "org_name": "Studio Pat", "client": None, "role": "owner"}
+    ]
     assert me["operator"] is False
     with FleetStore(fleet) as store:
         assert store.get_org("studio-pat").name == "Studio Pat"
@@ -317,7 +319,9 @@ def test_an_invite_joins_the_org_and_signs_in_there(api, fleet, outbox):
     body = _redeem(api, outbox)
     assert (body["purpose"], body["org"]) == ("invite", "agency-x")
     me = api.get("/api/me", headers=_session(body)).json()
-    assert me["memberships"] == [{"org": "agency-x", "client": None, "role": "member"}]
+    assert me["memberships"] == [
+        {"org": "agency-x", "org_name": "Agency X", "client": None, "role": "member"}
+    ]
 
 
 def test_an_invite_adds_to_an_account_that_exists(api, fleet, outbox):
@@ -744,7 +748,9 @@ def test_a_resent_invite_replaces_the_old_link(api, outbox):
     joined = api.post("/api/auth/redeem", json={"secret": second})
     assert joined.status_code == 200, joined.text
     me = api.get("/api/me", headers=_session(joined.json())).json()
-    assert me["memberships"] == [{"org": "agency-x", "client": "acme", "role": "client_user"}]
+    assert me["memberships"] == [
+        {"org": "agency-x", "org_name": "Agency X", "client": "acme", "role": "client_user"}
+    ]
 
 
 def test_a_revoked_invite_stops_working(api, outbox):
