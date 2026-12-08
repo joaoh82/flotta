@@ -9998,10 +9998,19 @@ def create_app(
 
         return asdict(found)
 
+    def _runs_url(box_id: str) -> str | None:
+        """Where a key starts this agent's runs, as a caller outside reaches it:
+        the control plane's own public `$FLOTTA_CONTROL_URL`. The web app can't
+        say it, because the address it calls the control plane on is private.
+        None while that is unset: a path with no host is no address to give."""
+        base = (os.environ.get("FLOTTA_CONTROL_URL") or "").strip().rstrip("/")
+        return f"{base}/api/boxes/{box_id}/runs" if base else None
+
     @app.post("/api/boxes/{box_id}/keys", status_code=201)
     def create_api_key(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
         """A key for this agent: `{name}`. **The answer's `key` is shown this
-        once**; the store keeps only its hash. `docs/API_KEYS.md` says how to use it."""
+        once**; the store keeps only its hash. `runs_url` is where it starts
+        runs. `docs/API_KEYS.md` says how to use it."""
         store = store_factory()
         try:
             box = _scoped_box(store, token, box_id)
@@ -10021,17 +10030,22 @@ def create_app(
                 "api_key_created",
                 {"key": found.id, "name": found.name, "by": token.subject if token else None},
             )
-            return {**_key_view(found), "key": secret}
+            return {**_key_view(found), "key": secret, "runs_url": _runs_url(box.id)}
         finally:
             store.close()
 
     @app.get("/api/boxes/{box_id}/keys")
     def list_api_keys(box_id: str, token: Token | None = needs_write) -> Any:
-        """An agent's keys, newest first, revoked ones too. Never the keys themselves."""
+        """An agent's keys, newest first, revoked ones too. Never the keys
+        themselves. `runs_url` is where a key starts this agent's runs, so a
+        page can say how to use one before any key exists."""
         store = store_factory()
         try:
             box = _scoped_box(store, token, box_id)
-            return {"keys": [_key_view(k) for k in store.list_api_keys(box.id)]}
+            return {
+                "keys": [_key_view(k) for k in store.list_api_keys(box.id)],
+                "runs_url": _runs_url(box.id),
+            }
         finally:
             store.close()
 

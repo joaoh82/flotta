@@ -313,6 +313,31 @@ def test_a_key_notes_when_it_was_used(api):
     assert listed["last_used_at"] is not None
 
 
+def test_the_keys_answer_says_where_a_key_starts_runs(api, monkeypatch):
+    monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example.com/")
+
+    made = _key(api)
+    listed = api.get(f"/api/boxes/{X}/keys", headers=AGENCY_X).json()
+
+    assert made["runs_url"].startswith("https://control.example.com/api/boxes/")
+    assert made["runs_url"].endswith("/runs") and "//api" not in made["runs_url"]
+    assert listed["runs_url"] == made["runs_url"]
+    # The address it names is the one a key's run is started on.
+    started = api.post(
+        made["runs_url"].removeprefix("https://control.example.com"),
+        headers=_with(made["key"]),
+        json={"prompt": "Summarise the new ticket."},
+    )
+    assert started.status_code == 202
+
+
+def test_without_its_own_address_the_keys_answer_names_none(api, monkeypatch):
+    monkeypatch.setenv("FLOTTA_CONTROL_URL", "")
+
+    assert _key(api)["runs_url"] is None
+    assert api.get(f"/api/boxes/{X}/keys", headers=AGENCY_X).json()["runs_url"] is None
+
+
 @pytest.mark.parametrize("name", ["", "   ", "x" * 65])
 def test_a_key_needs_a_name(api, name):
     answer = api.post(f"/api/boxes/{X}/keys", json={"name": name}, headers=AGENCY_X)
