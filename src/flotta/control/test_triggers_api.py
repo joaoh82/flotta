@@ -188,7 +188,14 @@ def test_a_schedule_and_a_webhook_are_given_a_name(api):
 
 @pytest.mark.parametrize(
     ("name", "message"),
-    [("Summary\nAnd more", "one line"), ("x" * 81, "at most 80"), (7, "is text")],
+    [
+        ("Summary\nAnd more", "one line"),
+        ("Summary\u2029And more", "one line"),
+        # A 422 on every engine: Postgres would otherwise answer a NUL with a 500.
+        ("Morning\x00summary", "no control characters"),
+        ("x" * 81, "at most 80"),
+        (7, "is text"),
+    ],
 )
 def test_a_name_that_cannot_be_kept_is_a_422(api, name, message):
     answer = _add(api, name=name)

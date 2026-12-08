@@ -122,7 +122,11 @@ def audit(
             }
         )
 
+    # What the agency called the schedule or webhook that started a run
+    # (FLOTTA-286), so the trail can say the work as the pages do.
+    called = store.trigger_names(window.runs)
     for run in window.runs:
+        named = {"trigger_name": called[run.id]} if run.id in called else {}
         add(
             run.created_at,
             run.box_id,
@@ -130,6 +134,7 @@ def audit(
             run.trigger_kind,
             f"A {run.trigger_kind} run started",
             run=run.id,
+            **named,
         )
         if run.finished_at:
             add(
@@ -141,6 +146,7 @@ def audit(
                 run=run.id,
                 status=run.status,
                 **({"error_class": run.error_class} if run.error_class else {}),
+                **named,
             )
     for approval in window.approvals:
         add(

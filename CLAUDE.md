@@ -799,7 +799,9 @@ conventions, and the sharp edges below.
   and `PATCH /api/triggers/{id}` (`""` or null takes it away, leaving it out
   keeps it), `flotta trigger add --name`, and the Architect's `add_schedule`.
   Every run view carries `trigger_name` (`store.trigger_names`, one read for a
-  list), null for a run no named schedule or webhook started. It is read from
+  list), null for a run no named schedule or webhook started; a client's trail
+  (`client_audit.audit`) puts it on a named run's entries. No control or format
+  character is kept in one, as in a client's name: a NUL is a 500 on Postgres. It is read from
   the trigger when the run is shown, not kept on the run: renaming a schedule
   renames what it already did, and removing it unnames it. The agency writes it
   for the client, which is why it may go where the prompt may not.

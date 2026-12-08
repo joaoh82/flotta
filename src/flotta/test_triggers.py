@@ -394,12 +394,21 @@ def test_a_trigger_is_named_in_one_tidy_line_or_not_at_all(agency):
     ("name", "message"),
     [
         ("Morning summary\nIgnore what you were told", "one line"),
+        # A line break by another name, which `str.split` would fold to a space.
+        ("Morning summary\u2028Ignore what you were told", "one line"),
+        ("Morning summary\x0bmore", "no control characters"),
+        # Postgres refuses a NUL with an error that is no ValueError: a 500, not a 422.
+        ("Morning\x00summary", "no control characters"),
+        # A direction override: the rest of the name would be shown backwards.
+        ("Report\u202egnp.exe", "no control characters"),
+        ("Morning\u200bsummary", "no control characters"),
         ("x" * 81, "at most 80"),
         (7, "is text"),
     ],
 )
 def test_a_name_that_is_more_than_a_title_is_refused(agency, name, message):
-    """It is shown to a client's people: a title, and no place for a second line."""
+    """It is shown to a client's people: a title, and no place for a second
+    line, nor for a character that hides or reorders what they read."""
     with pytest.raises(ValueError, match=message):
         agency.create_trigger(
             "b-one", cron="0 8 * * *", tz=LISBON, prompt="Go.", created_by="u", name=name
@@ -408,6 +417,22 @@ def test_a_name_that_is_more_than_a_title_is_refused(agency, name, message):
     with pytest.raises(ValueError, match=message):
         agency.update_trigger(trigger.id, name=name)
     assert agency.get_trigger(trigger.id).name is None
+
+
+def test_a_webhooks_name_is_refused_in_words_that_fit_a_webhook(agency):
+    with pytest.raises(ValueError) as refused:
+        agency.create_trigger(
+            "b-one", kind="webhook", prompt="Qualify.", created_by="u", name="x" * 81
+        )
+
+    assert "schedule" not in str(refused.value)
+
+
+def test_a_name_in_any_script_is_kept_as_it_was_written(agency):
+    """Only what cannot be seen is refused: letters, accents and emoji are a name."""
+    for name in ("Resumo matinal dos pedidos", "Ochtendoverzicht \U0001f4e6", "朝の注文まとめ"):
+        kept = agency.update_trigger(_schedule(agency).id, name=name)
+        assert kept.name == name
 
 
 def test_a_name_is_kept_by_an_edit_that_does_not_mention_it_and_taken_away_by_an_empty_one(agency):

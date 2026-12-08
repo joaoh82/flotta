@@ -11036,7 +11036,9 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             store.add_event("task", resolved.id, "resolved", {"by": who})
-            return _run_view(resolved)
+            return _run_view(
+                resolved, trigger_name=store.trigger_names([resolved]).get(resolved.id)
+            )
         finally:
             store.close()
 

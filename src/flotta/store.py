@@ -12952,16 +12952,25 @@ def _trigger_name(name: str | None) -> str | None:
     """A trigger's name as it is kept: one line, its spaces run together, or
     None for none given. It is shown to a client's people, so it is a title
     and not a place for instructions: a line break is refused, not folded,
-    since whoever sent one meant more than a name."""
+    since whoever sent one meant more than a name.
+
+    So is every other control or format character, as in a client's name
+    (`_tenant_name`): a line or paragraph separator is a line break by another
+    name, a direction override shows a name backwards, and Postgres refuses a
+    NUL with an error that is no `ValueError`. Said of "a name", since a
+    webhook has one too.
+    """
     if name is None:
         return None
     if not isinstance(name, str):
-        raise ValueError("a schedule's name is text: what people will see it called")
-    if any(ch in name for ch in "\r\n"):
-        raise ValueError("a schedule's name is one line")
+        raise ValueError("a name is text: what people will see it called")
+    import unicodedata
+
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in name):
+        raise ValueError("a name is one line of text, with no control characters")
     name = " ".join(name.split())
     if len(name) > MAX_TRIGGER_NAME:
-        raise ValueError(f"a schedule's name is at most {MAX_TRIGGER_NAME} characters")
+        raise ValueError(f"a name is at most {MAX_TRIGGER_NAME} characters")
     return name or None
 
 

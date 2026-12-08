@@ -145,6 +145,22 @@ def test_work_a_named_schedule_did_says_its_name_to_everyone_who_reads_it(api, f
     assert api.get(f"/api/runs/{unnamed.id}", headers=headers).json()["trigger_name"] is None
 
 
+def test_a_run_that_is_settled_is_answered_with_its_name_too(api, fleet):
+    """Every run view carries it: a caller that keeps this answer keeps the name."""
+    _, run = _named_work(api, fleet)
+    with FleetStore(fleet) as store:
+        store.start_run(run.id)
+        store.finish_run(run.id, "failed", error_class="timeout")
+
+    settled = api.post(
+        f"/api/runs/{run.id}/resolve", json={"note": "Ran it by hand."}, headers=OWNER
+    )
+
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["trigger_name"] == "Morning order summary"
+    assert settled.json()["resolved_at"]
+
+
 @pytest.mark.parametrize("headers", [VIEWER, CLIENT_USER], ids=["viewer", "client_user"])
 def test_the_name_is_all_a_clients_people_read_of_a_schedule(api, fleet, headers):
     """The guard: the name goes out on the run, and the trigger stays closed.
