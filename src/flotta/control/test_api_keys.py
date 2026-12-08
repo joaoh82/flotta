@@ -331,6 +331,13 @@ def test_the_keys_answer_says_where_a_key_starts_runs(api, monkeypatch):
     assert started.status_code == 202
 
 
+def test_without_its_own_address_the_keys_answer_names_none(api, monkeypatch):
+    monkeypatch.setenv("FLOTTA_CONTROL_URL", "")
+
+    assert _key(api)["runs_url"] is None
+    assert api.get(f"/api/boxes/{X}/keys", headers=AGENCY_X).json()["runs_url"] is None
+
+
 @pytest.mark.parametrize("name", ["", "   ", "x" * 65])
 def test_a_key_needs_a_name(api, name):
     answer = api.post(f"/api/boxes/{X}/keys", json={"name": name}, headers=AGENCY_X)

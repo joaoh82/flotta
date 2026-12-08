@@ -9998,12 +9998,13 @@ def create_app(
 
         return asdict(found)
 
-    def _runs_url(box_id: str) -> str:
+    def _runs_url(box_id: str) -> str | None:
         """Where a key starts this agent's runs, as a caller outside reaches it:
         the control plane's own public `$FLOTTA_CONTROL_URL`. The web app can't
-        say it, because the address it calls the control plane on is private."""
-        base = (os.environ.get("FLOTTA_CONTROL_URL") or "").strip()
-        return f"{base.rstrip('/')}/api/boxes/{box_id}/runs"
+        say it, because the address it calls the control plane on is private.
+        None while that is unset: a path with no host is no address to give."""
+        base = (os.environ.get("FLOTTA_CONTROL_URL") or "").strip().rstrip("/")
+        return f"{base}/api/boxes/{box_id}/runs" if base else None
 
     @app.post("/api/boxes/{box_id}/keys", status_code=201)
     def create_api_key(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
