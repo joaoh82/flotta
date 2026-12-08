@@ -9027,13 +9027,20 @@ def create_app(
         *,
         viewer: bool = False,
         spend_shown: bool = False,
+        trigger_name: str | None = None,
     ) -> dict[str, Any]:
         """A run as JSON. For a client's people (`viewer`: D29, FLOTTA-285),
         without the agency's words, and with its cost only where the agency
-        shows the client's viewers that (`_cost_shown`)."""
+        shows the client's viewers that (`_cost_shown`).
+
+        `trigger_name` is what the agency called the schedule or webhook that
+        started it (FLOTTA-286, `store.trigger_names`), null when it has no
+        name. It is the one thing of a trigger a client's people read: the
+        agency wrote it for them, where the prompt is the agency's own words."""
         from dataclasses import asdict
 
         view = asdict(run)
+        view["trigger_name"] = trigger_name
         if viewer:
             for field in RUN_FIELDS_WITHHELD:
                 view.pop(field, None)
@@ -9048,6 +9055,18 @@ def create_app(
             # Waiting for a person on its screen (FLOTTA-213), not failing.
             view["waiting_handoff"] = asdict(handoff) if handoff is not None else None
         return view
+
+    def _run_views(
+        store: Any, runs: Any, costs: Any, *, viewer: bool, spend_shown: bool
+    ) -> list[dict[str, Any]]:
+        """A list of runs as JSON, each with its trigger's name, in one read."""
+        names = store.trigger_names(runs)
+        return [
+            _run_view(
+                r, costs[r.id], viewer=viewer, spend_shown=spend_shown, trigger_name=names.get(r.id)
+            )
+            for r in runs
+        ]
 
     @app.post("/api/boxes/{box_id}/runs", status_code=202)
     def create_run(box_id: str, body: dict[str, Any], token: Token | None = needs_run_write) -> Any:
@@ -9124,9 +9143,7 @@ def create_app(
             )
             costs = store.run_costs(runs)
             shown = viewer and _cost_shown(store, token, box.org, box.client)
-            return {
-                "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
-            }
+            return {"runs": _run_views(store, runs, costs, viewer=viewer, spend_shown=shown)}
         finally:
             store.close()
 
@@ -9159,9 +9176,7 @@ def create_app(
             )
             costs = store.run_costs(runs)
             shown = viewer and _cost_shown(store, token, org, client_id)
-            return {
-                "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
-            }
+            return {"runs": _run_views(store, runs, costs, viewer=viewer, spend_shown=shown)}
         finally:
             store.close()
 
@@ -9194,9 +9209,7 @@ def create_app(
             )
             costs = store.run_costs(runs)
             shown = viewer and _cost_shown(store, token, org, client)
-            return {
-                "runs": [_run_view(r, costs[r.id], viewer=viewer, spend_shown=shown) for r in runs]
-            }
+            return {"runs": _run_views(store, runs, costs, viewer=viewer, spend_shown=shown)}
         finally:
             store.close()
 
@@ -9275,6 +9288,7 @@ def create_app(
                 store.open_handoff_of_run(run.id) if run.trigger_kind != "chat" else None,
                 viewer=viewer,
                 spend_shown=viewer and _cost_shown(store, token, run.org, run.client),
+                trigger_name=store.trigger_names([run]).get(run.id),
             )
         finally:
             store.close()
@@ -9846,8 +9860,12 @@ def create_app(
 
     @app.post("/api/boxes/{box_id}/triggers", status_code=201)
     def create_trigger(box_id: str, body: dict[str, Any], token: Token | None = needs_write) -> Any:
-        """A trigger on an agent: a schedule, `{cron, tz, prompt, enabled?}`, or
-        a webhook, `{kind: "webhook", prompt, enabled?}`.
+        """A trigger on an agent: a schedule, `{cron, tz, prompt, name?,
+        enabled?}`, or a webhook, `{kind: "webhook", prompt, name?, enabled?}`.
+
+        `name` is what the agency calls it, one line (FLOTTA-286). **The
+        client's people read it**, on the work it starts, and nothing else of
+        the trigger: write it for them.
 
         **A webhook answers with its `url` and its `secret`, this once.** The
         secret is not stored and cannot be read again; a new one is
@@ -9865,6 +9883,7 @@ def create_app(
                     tz=str(body.get("tz") or "UTC") if kind == "schedule" else body.get("tz"),
                     prompt=body.get("prompt") or "",
                     enabled=bool(body.get("enabled", True)),
+                    name=body.get("name"),
                     created_by=token.subject if token else None,
                 )
             except UnknownEntityError as exc:
@@ -9919,12 +9938,15 @@ def create_app(
     def update_trigger(
         trigger_id: str, body: dict[str, Any], token: Token | None = needs_write
     ) -> Any:
-        """Change a trigger: any of `{cron, tz, prompt, enabled}`; a webhook's
-        `{prompt, enabled}`."""
+        """Change a trigger: any of `{cron, tz, prompt, name, enabled}`; a
+        webhook's `{prompt, name, enabled}`. A `name` of `""` or null takes
+        the name away; leaving it out keeps it."""
         store = store_factory()
         try:
             trigger = _scoped_trigger(store, token, trigger_id)
             enabled = body.get("enabled")
+            # Null says "no name", as an empty one does; absent says nothing.
+            name = (body["name"] if body["name"] is not None else "") if "name" in body else None
             try:
                 changed = store.update_trigger(
                     trigger.id,
@@ -9932,6 +9954,7 @@ def create_app(
                     tz=body.get("tz"),
                     prompt=body.get("prompt"),
                     enabled=None if enabled is None else bool(enabled),
+                    name=name,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc

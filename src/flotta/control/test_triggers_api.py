@@ -163,3 +163,71 @@ def test_one_trigger_is_read_by_its_id_and_by_no_one_elses_org(api, fleet):
 
     viewer = _bearer(SCOPE_FLEET_READ, org="agency-x", client="acme")
     assert api.get(path, headers=viewer).status_code == 403, "a client's people see none"
+
+
+# -- a trigger's name (FLOTTA-286) ----------------------------------------------
+
+
+def test_a_schedule_and_a_webhook_are_given_a_name(api):
+    schedule = _add(api, name="  Morning order summary ")
+    hook = _add(api, kind="webhook", cron=None, tz=None, prompt="Qualify.", name="New leads")
+
+    assert schedule.status_code == hook.status_code == 201, (schedule.text, hook.text)
+    assert schedule.json()["name"] == "Morning order summary"
+    assert hook.json()["name"] == "New leads"
+    plain = _add(api).json()
+    assert plain["name"] is None, "and one may have none"
+    listed = api.get(f"/api/boxes/{X}/triggers", headers=WRITER).json()["triggers"]
+    # By id: three made in one instant are listed in the order of their random ids.
+    assert {t["id"]: t["name"] for t in listed} == {
+        schedule.json()["id"]: "Morning order summary",
+        hook.json()["id"]: "New leads",
+        plain["id"]: None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [("Summary\nAnd more", "one line"), ("x" * 81, "at most 80"), (7, "is text")],
+)
+def test_a_name_that_cannot_be_kept_is_a_422(api, name, message):
+    answer = _add(api, name=name)
+
+    assert answer.status_code == 422
+    assert message in answer.json()["detail"]
+    trigger = _add(api).json()
+    edit = api.patch(f"/api/triggers/{trigger['id']}", json={"name": name}, headers=WRITER)
+    assert edit.status_code == 422
+    assert message in edit.json()["detail"]
+
+
+def test_a_name_is_changed_kept_and_taken_away(api):
+    trigger = _add(api, name="Morning order summary").json()
+    path = f"/api/triggers/{trigger['id']}"
+
+    kept = api.patch(path, json={"enabled": False}, headers=WRITER).json()
+    renamed = api.patch(path, json={"name": "Orders at eight"}, headers=WRITER).json()
+    cleared = api.patch(path, json={"name": ""}, headers=WRITER).json()
+    again = api.patch(path, json={"name": "Orders at eight"}, headers=WRITER).json()
+    nulled = api.patch(path, json={"name": None}, headers=WRITER).json()
+
+    assert kept["name"] == "Morning order summary", "an edit that does not mention it"
+    assert (renamed["name"], cleared["name"]) == ("Orders at eight", None)
+    assert (again["name"], nulled["name"]) == ("Orders at eight", None)
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [{SCOPE_FLEET_READ, SCOPE_BOX_CHAT}, {SCOPE_FLEET_READ}],
+    ids=["client_user", "client_viewer"],
+)
+def test_a_clients_people_cannot_name_a_schedule(api, scopes):
+    trigger = _add(api, name="Morning order summary").json()
+    person = _bearer(*scopes, org="agency-x", client="acme")
+
+    answer = api.patch(f"/api/triggers/{trigger['id']}", json={"name": "Mine"}, headers=person)
+
+    assert answer.status_code == 403
+    assert api.get(f"/api/triggers/{trigger['id']}", headers=WRITER).json()["trigger"]["name"] == (
+        "Morning order summary"
+    )
