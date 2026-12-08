@@ -1260,6 +1260,10 @@ class Trigger:
     created_at: str
     #: The last time it fired or was skipped; due times are after this.
     last_fired_at: str | None
+    #: What the agency calls it (FLOTTA-286): one line, written for the
+    #: client's people, who are shown it on the work it starts and are shown
+    #: nothing else of the trigger. None when it was never named.
+    name: str | None = None
 
 
 #: What a pull request can be, as `pull_requests.state` keeps it (FLOTTA-171).
@@ -11071,10 +11075,12 @@ class FleetStore:
         cron: str | None = None,
         tz: str | None = None,
         enabled: bool = True,
+        name: str | None = None,
         now: datetime | None = None,
     ) -> Trigger:
         """A trigger on `box_id` that delivers `prompt`: a schedule, `cron`
-        read in `tz`, or a webhook, which has neither.
+        read in `tz`, or a webhook, which has neither. `name` is what the
+        agency calls it, for people to read (`_trigger_name`).
 
         A schedule is checked here, where every caller meets it
         (`flotta.schedules.check`): five fields, a real zone, and not more
@@ -11093,6 +11099,7 @@ class FleetStore:
         else:
             raise ValueError(f"a trigger is a schedule or a webhook, not {kind!r}")
         prompt = _trigger_prompt(prompt)
+        name = _trigger_name(name)
         trigger_id = f"tr-{uuid.uuid4().hex[:12]}"
         with self._conn.transaction(guard="triggers"):
             box = self._get_box_or_raise(box_id)
@@ -11100,8 +11107,8 @@ class FleetStore:
                 raise UnknownEntityError(f"box {box_id!r} has been destroyed")
             self._conn.execute(
                 "INSERT INTO triggers (id, org_id, client_id, box_id, kind, cron, tz, prompt, "
-                "secret_nonce, enabled, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "secret_nonce, enabled, created_by, created_at, name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     trigger_id,
                     box.org,
@@ -11115,6 +11122,7 @@ class FleetStore:
                     1 if enabled else 0,
                     created_by,
                     _instant(now) if now else _utcnow(),
+                    name,
                 ),
             )
         return self._get_trigger_or_raise(trigger_id)
@@ -11127,11 +11135,15 @@ class FleetStore:
         tz: str | None = None,
         prompt: str | None = None,
         enabled: bool | None = None,
+        name: str | None = None,
         now: datetime | None = None,
     ) -> Trigger:
         """Change a trigger. A schedule turned back on fires from now: what it
-        missed while off is not owed. A webhook has only its prompt and
-        whether it is on; its secret changes with `rotate_trigger_secret`."""
+        missed while off is not owed. A webhook has only its name, its prompt
+        and whether it is on; its secret changes with `rotate_trigger_secret`.
+
+        `name` left out (None) keeps the name it has; an empty one takes it
+        away, and the work it starts is told to people without one again."""
         from flotta.schedules import check
 
         with self._conn.transaction(guard="triggers"):
@@ -11145,13 +11157,14 @@ class FleetStore:
                 new_tz = tz or current.tz
             new_prompt = _trigger_prompt(prompt) if prompt is not None else current.prompt
             new_enabled = current.enabled if enabled is None else enabled
+            new_name = current.name if name is None else _trigger_name(name)
             last = current.last_fired_at
             if new_enabled and not current.enabled:
                 last = _instant(now) if now else _utcnow()
             self._conn.execute(
-                "UPDATE triggers SET cron = ?, tz = ?, prompt = ?, enabled = ?, last_fired_at = ? "
-                "WHERE id = ?",
-                (new_cron, new_tz, new_prompt, 1 if new_enabled else 0, last, trigger_id),
+                "UPDATE triggers SET cron = ?, tz = ?, prompt = ?, enabled = ?, last_fired_at = ?, "
+                "name = ? WHERE id = ?",
+                (new_cron, new_tz, new_prompt, 1 if new_enabled else 0, last, new_name, trigger_id),
             )
         return self._get_trigger_or_raise(trigger_id)
 
@@ -11199,6 +11212,35 @@ class FleetStore:
     def get_trigger(self, trigger_id: str) -> Trigger | None:
         row = self._conn.execute("SELECT * FROM triggers WHERE id = ?", (trigger_id,)).fetchone()
         return _trigger_from_row(row) if row else None
+
+    def trigger_names(self, runs: Iterable[Run]) -> dict[str, str]:
+        """What each of `runs` was started by is called, by run id (FLOTTA-286):
+        only the runs a schedule or a webhook started, and of those only the
+        ones whose trigger is still there and has a name.
+
+        Read from the trigger and not kept on the run, so renaming a schedule
+        renames what it already did, and one entry on a client's list stays
+        one entry. A removed trigger's runs go back to having no name.
+
+        A request's run has a `trigger_id` too, and it is the request's id:
+        the kind is checked, so one is never read as the other.
+        """
+        wanted = {
+            r.id: r.trigger_id
+            for r in runs
+            if r.trigger_kind in ("schedule", "webhook") and r.trigger_id
+        }
+        ids = sorted(set(wanted.values()))
+        names: dict[str, str] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT id, name FROM triggers WHERE id IN ({marks}) AND name IS NOT NULL",
+                tuple(chunk),
+            ).fetchall()
+            names.update({row["id"]: row["name"] for row in rows})
+        return {run_id: names[tid] for run_id, tid in wanted.items() if tid in names}
 
     def list_triggers(self, box_id: str) -> list[Trigger]:
         """`box_id`'s triggers, oldest first."""
@@ -12902,6 +12944,36 @@ TRIGGER_QUEUE_CAP = 3
 MAX_TRIGGER_PROMPT = 8000
 
 
+#: Characters a trigger's name may be: a title on a client's list of work.
+MAX_TRIGGER_NAME = 80
+
+
+def _trigger_name(name: str | None) -> str | None:
+    """A trigger's name as it is kept: one line, its spaces run together, or
+    None for none given. It is shown to a client's people, so it is a title
+    and not a place for instructions: a line break is refused, not folded,
+    since whoever sent one meant more than a name.
+
+    So is every other control or format character, as in a client's name
+    (`_tenant_name`): a line or paragraph separator is a line break by another
+    name, a direction override shows a name backwards, and Postgres refuses a
+    NUL with an error that is no `ValueError`. Said of "a name", since a
+    webhook has one too.
+    """
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise ValueError("a name is text: what people will see it called")
+    import unicodedata
+
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in name):
+        raise ValueError("a name is one line of text, with no control characters")
+    name = " ".join(name.split())
+    if len(name) > MAX_TRIGGER_NAME:
+        raise ValueError(f"a name is at most {MAX_TRIGGER_NAME} characters")
+    return name or None
+
+
 def _trigger_prompt(prompt: str) -> str:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("a schedule needs a prompt: what the agent is to do each time")
@@ -13020,6 +13092,7 @@ def _trigger_from_row(row: db.Row) -> Trigger:
         created_by=row["created_by"],
         created_at=row["created_at"],
         last_fired_at=row["last_fired_at"],
+        name=row["name"],
     )
 
 

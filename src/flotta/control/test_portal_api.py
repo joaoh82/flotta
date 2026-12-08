@@ -105,6 +105,78 @@ def test_a_viewer_sees_no_ones_conversations(api, fleet):
     assert api.get(f"/api/runs/{chat.id}", headers=VIEWER).status_code == 404
 
 
+# -- what a schedule is called (FLOTTA-286) --------------------------------------
+
+
+def _named_work(api, fleet, name="Morning order summary"):
+    """A schedule the agency named, and one time it ran."""
+    added = api.post(
+        f"/api/boxes/{X}/triggers",
+        json={
+            "cron": "0 8 * * *",
+            "tz": "Europe/Lisbon",
+            "prompt": "Summarise the orders. Never mention the margin.",
+            "name": name,
+        },
+        headers=AGENCY,
+    )
+    assert added.status_code == 201, added.text
+    trigger = added.json()
+    with FleetStore(fleet) as store:
+        run = store.fire_trigger(trigger["id"], datetime(2026, 11, 6, 8, tzinfo=UTC))
+    return trigger, run
+
+
+@pytest.mark.parametrize("reader", ["viewer", "client_user", "agency"])
+def test_work_a_named_schedule_did_says_its_name_to_everyone_who_reads_it(api, fleet, reader):
+    headers = {"viewer": VIEWER, "client_user": CLIENT_USER, "agency": AGENCY}[reader]
+    _, run = _named_work(api, fleet)
+    unnamed = _run(fleet)
+
+    listed = api.get("/api/clients/acme/runs", headers=headers).json()["runs"]
+    whole = api.get("/api/runs", headers=headers).json()["runs"]
+    by_box = api.get(f"/api/boxes/{X}/runs", headers=headers).json()["runs"]
+    one = api.get(f"/api/runs/{run.id}", headers=headers).json()
+
+    for runs in (listed, whole, by_box):
+        names = {r["id"]: r["trigger_name"] for r in runs}
+        assert names == {run.id: "Morning order summary", unnamed.id: None}
+    assert one["trigger_name"] == "Morning order summary"
+    assert api.get(f"/api/runs/{unnamed.id}", headers=headers).json()["trigger_name"] is None
+
+
+def test_a_run_that_is_settled_is_answered_with_its_name_too(api, fleet):
+    """Every run view carries it: a caller that keeps this answer keeps the name."""
+    _, run = _named_work(api, fleet)
+    with FleetStore(fleet) as store:
+        store.start_run(run.id)
+        store.finish_run(run.id, "failed", error_class="timeout")
+
+    settled = api.post(
+        f"/api/runs/{run.id}/resolve", json={"note": "Ran it by hand."}, headers=OWNER
+    )
+
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["trigger_name"] == "Morning order summary"
+    assert settled.json()["resolved_at"]
+
+
+@pytest.mark.parametrize("headers", [VIEWER, CLIENT_USER], ids=["viewer", "client_user"])
+def test_the_name_is_all_a_clients_people_read_of_a_schedule(api, fleet, headers):
+    """The guard: the name goes out on the run, and the trigger stays closed.
+    Its prompt is the agency's words, and its cron is not a client's to know."""
+    trigger, run = _named_work(api, fleet)
+
+    assert api.get(f"/api/boxes/{X}/triggers", headers=headers).status_code == 403
+    assert api.get(f"/api/triggers/{trigger['id']}", headers=headers).status_code == 403
+    for path in ("/api/clients/acme/runs", "/api/runs", f"/api/runs/{run.id}"):
+        body = api.get(path, headers=headers).text
+        assert "Morning order summary" in body
+        assert "margin" not in body, path
+        assert "0 8 * * *" not in body, path
+        assert "Europe/Lisbon" not in body, path
+
+
 # -- a client's user reads the same runs, the same way (FLOTTA-285) -------------
 
 

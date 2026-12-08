@@ -265,3 +265,34 @@ def test_a_removed_agent_says_so_and_never_shows_its_tombstone(api, history, fle
         *(f["agent_label"] for f in report["failures"]),
     ]
     assert not [s for s in shown if "--" in s or "@" in s or "agency-x" in s]
+
+
+# -- what a schedule is called, in the trail (FLOTTA-286) ------------------------
+
+
+@pytest.mark.parametrize("headers", [AGENCY, VIEWER], ids=["agency", "viewer"])
+def test_the_trail_says_what_a_named_schedules_work_is_called(api, fleet, headers):
+    """A viewer's Activity page says the name; the trail they download says it too."""
+    box = _ids(fleet)[X]
+    with FleetStore(fleet) as store:
+        named = store.create_trigger(
+            box,
+            cron="0 8 * * *",
+            tz="Europe/Lisbon",
+            prompt="Summarise the orders. Never mention the margin.",
+            created_by="user:ana",
+            name="Morning order summary",
+        )
+        run = store.fire_trigger(named.id, datetime.now(UTC) - timedelta(minutes=5))
+        store.start_run(run.id)
+        store.finish_run(run.id, "done", output="Three orders.")
+        plain = store.create_run(box, "Sync the CRM", trigger_kind="webhook")
+
+    entries = _entries(api, headers)
+
+    of_named = [e for e in entries if e.get("run") == run.id]
+    assert [e["kind"] for e in of_named] == ["run.started", "run.finished"]
+    assert {e["trigger_name"] for e in of_named} == {"Morning order summary"}
+    assert all("trigger_name" not in e for e in entries if e.get("run") == plain.id)
+    if headers is VIEWER:
+        assert "margin" not in repr(entries), "the name, and never the prompt"

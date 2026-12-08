@@ -792,6 +792,19 @@ conventions, and the sharp edges below.
   (`PUT /api/orgs/{org}/clients/{client}/spend-shown`, off by default, because
   Flotta's numbers are the agency's cost); and a run's approvals where the agent
   lets its client answer. Triggers and alerts stay the agency's.
+- **A trigger has a name, and it is the one thing of a trigger a client's
+  people read (FLOTTA-286).** `triggers.name` (migration 57) is optional, one
+  line of at most 80 characters (`store._trigger_name` refuses a line break
+  rather than folding it), set with `name` on `POST /api/boxes/{id}/triggers`
+  and `PATCH /api/triggers/{id}` (`""` or null takes it away, leaving it out
+  keeps it), `flotta trigger add --name`, and the Architect's `add_schedule`.
+  Every run view carries `trigger_name` (`store.trigger_names`, one read for a
+  list), null for a run no named schedule or webhook started; a client's trail
+  (`client_audit.audit`) puts it on a named run's entries. No control or format
+  character is kept in one, as in a client's name: a NUL is a 500 on Postgres. It is read from
+  the trigger when the run is shown, not kept on the run: renaming a schedule
+  renames what it already did, and removing it unnames it. The agency writes it
+  for the client, which is why it may go where the prompt may not.
 - **A client user reads those runs too, and nothing else of the portal's
   (FLOTTA-285, which changes D21).** `_client_user` is a token for one client
   with `box:chat`, no `fleet:write` and no `box` claim (so not an agent's own

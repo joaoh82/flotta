@@ -168,3 +168,39 @@ def test_hook_send_without_a_secret_says_where_to_find_it(monkeypatch):
 
     assert result.exit_code == 2
     assert "trigger add --webhook" in result.output
+
+
+def test_trigger_add_names_it_and_ls_says_the_name(remote):
+    """FLOTTA-286: the name is what the client's people see the work called."""
+    calls, answers = remote
+    named = {**TRIGGER, "name": "Morning order summary"}
+    answers.extend([named, {"triggers": [named, TRIGGER]}])
+    runner = CliRunner()
+
+    added = runner.invoke(
+        app,
+        [
+            "trigger",
+            "add",
+            "eng-a",
+            "--cron",
+            "0 8 * * 1-5",
+            "--prompt",
+            "Morning summary.",
+            "--name",
+            "Morning order summary",
+        ],
+    )
+    listed = runner.invoke(app, ["trigger", "ls", "eng-a"])
+
+    assert added.exit_code == 0, added.output
+    assert calls[0][3] == {
+        "cron": "0 8 * * 1-5",
+        "tz": "UTC",
+        "prompt": "Morning summary.",
+        "name": "Morning order summary",
+    }
+    assert "Morning order summary: Morning summary." in added.output
+    lines = listed.output.strip().splitlines()
+    assert "Morning order summary: Morning summary." in lines[0]
+    assert "Morning order summary" not in lines[1], "one with no name says only its prompt"

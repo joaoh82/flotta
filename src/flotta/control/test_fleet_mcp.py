@@ -495,6 +495,17 @@ def test_a_schedule_is_only_ever_a_schedule():
         request_for(_tool("add_schedule"), {**asked, "kind": "webhook"}, org="a")
 
 
+def test_a_schedule_is_added_with_the_name_people_will_see():
+    """FLOTTA-286: named when the person asking said what to call it, else not sent."""
+    asked = {"agent": "b-1", "cron": "0 9 * * 1", "tz": "Europe/Lisbon", "prompt": "Report."}
+
+    _, _, named = request_for(_tool("add_schedule"), {**asked, "name": "Monday report"}, org="a")
+    _, _, unnamed = request_for(_tool("add_schedule"), asked, org="a")
+
+    assert named["name"] == "Monday report"
+    assert "name" not in unnamed
+
+
 @pytest.mark.parametrize(
     ("name", "arguments", "says"),
     [

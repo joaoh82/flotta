@@ -1933,6 +1933,16 @@ MIGRATIONS: tuple[Migration, ...] = (
             "UPDATE requests SET notified_at = created_at",
         ),
     ),
+    Migration(
+        57,
+        "a trigger's name: what a schedule or webhook is called, for people to read",
+        # FLOTTA-286. A client's people are told of work an agent did on its
+        # own (D29, FLOTTA-285) and may never read the trigger that started it,
+        # because a trigger is its prompt. So every schedule's work read the
+        # same. The name is the agency's line for them: it goes out on a run
+        # (`trigger_name`), and nothing else of the trigger does.
+        ("ALTER TABLE triggers ADD COLUMN name TEXT",),
+    ),
 )
 
 

@@ -485,10 +485,16 @@ TOOLS: tuple[Tool, ...] = (
                 "description": "The time zone the times are read in, like Europe/Amsterdam.",
             },
             "prompt": {**_STRING, "description": "What the agent is told each time."},
+            "name": {
+                **_STRING,
+                "description": "What the schedule is called, one line of at most 80 "
+                "characters, like Morning order summary. The client's people see it on the "
+                "work it does, so write it for them.",
+            },
         },
         required=("agent", "cron", "tz", "prompt"),
         method="POST",
-        body={"cron": "cron", "tz": "tz", "prompt": "prompt"},
+        body={"cron": "cron", "tz": "tz", "prompt": "prompt", "name": "name"},
         fixed={"kind": "schedule"},
     ),
     Tool(

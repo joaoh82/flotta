@@ -12,7 +12,7 @@ Commands over the store and the provisioning functions:
     flotta serve                 the control plane: fleet API + reconcile loop
     flotta run <box> "<prompt>"  give an agent a piece of work (--wait for its reply)
     flotta runs <box>            an agent's runs, or a client's (--client)
-    flotta trigger add <box>     run an agent on a schedule (--cron, --tz, --prompt)
+    flotta trigger add <box>     run an agent on a schedule (--cron, --tz, --prompt, --name)
     flotta reconcile             resolve tasks stranded past their deadline
 
 **What `ps` lists changed with the pivot.** v0.1 listed workers, which were
@@ -1670,16 +1670,18 @@ app.add_typer(trigger_app)
 
 
 def _trigger_line(trigger: dict[str, Any]) -> str:
+    # Its name first, when the agency gave it one: that is what people call it.
+    named = f"{trigger['name']}: " if trigger.get("name") else ""
     if trigger.get("kind") == "webhook":
         state = "on" if trigger.get("enabled") else "off"
         return (
             f"{trigger.get('id')}  webhook  {state}  {trigger.get('url')}  "
-            f"{truncate(trigger.get('prompt'), 50)}"
+            f"{named}{truncate(trigger.get('prompt'), 50)}"
         )
     upcoming = (trigger.get("next") or ["off"])[0] if trigger.get("enabled") else "off"
     return (
         f"{trigger.get('id')}  {trigger.get('cron')}  {trigger.get('tz')}  next {upcoming}  "
-        f"{truncate(trigger.get('prompt'), 50)}"
+        f"{named}{truncate(trigger.get('prompt'), 50)}"
     )
 
 
@@ -1727,6 +1729,9 @@ def trigger_add(
     prompt: str = typer.Option(
         ..., "--prompt", help="What the agent is to do; a webhook's may use {{body.path}}"
     ),
+    name: str | None = typer.Option(
+        None, "--name", help="What it is called, one line; the client's people see it"
+    ),
     as_json: bool = JsonOpt,
 ) -> None:
     """Run an agent on a schedule (at most every 5 minutes), or when its webhook
@@ -1741,6 +1746,8 @@ def trigger_add(
         if webhook
         else {"cron": cron, "tz": tz, "prompt": prompt}
     )
+    if name is not None:
+        body["name"] = name
     found = _through_control(
         "POST", f"/api/boxes/{_quoted(box)}/triggers", SCOPE_FLEET_WRITE, body, box=box
     )
