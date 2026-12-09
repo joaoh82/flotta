@@ -195,6 +195,17 @@ def test_the_list_says_what_a_call_may_be_as_the_hook_enforces_it(api, fleet):
     assert _post(api, fresh["id"], headers=bearer).status_code == 429
 
 
+def test_the_limits_are_public_and_the_same_as_the_list_says(api):
+    """The public docs read them with no session (FLOTTA-306)."""
+    _webhook(api)
+    listed = api.get(f"/api/boxes/{X}/triggers", headers=AGENCY_X).json()["hook_limits"]
+
+    public = api.get("/api/hooks/limits")
+
+    assert public.status_code == 200
+    assert public.json() == {"hook_limits": listed}
+
+
 def test_a_bearer_or_basic_secret_is_enough_for_a_crm_that_cannot_sign(api, fleet):
     """HubSpot and Zapier send a header they are given; Pipedrive sends only
     Basic auth. `flotta.hooks` has which sends what."""

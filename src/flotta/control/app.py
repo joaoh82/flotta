@@ -9925,6 +9925,15 @@ def create_app(
         finally:
             store.close()
 
+    @app.get("/api/hooks/limits")
+    def public_hook_limits() -> Any:
+        """What a call to any webhook may be, for someone not signed in: the
+        same `hook_limits` an agent's triggers list answers. For the public
+        docs, which explain calling a webhook before anyone has one, so they
+        state the numbers this control plane enforces (FLOTTA-306). Limits
+        only, nothing about any webhook, so no token is asked for."""
+        return {"hook_limits": _hook_limits()}
+
     @app.get("/api/boxes/{box_id}/triggers")
     def list_box_triggers(box_id: str, token: Token | None = needs_read) -> Any:
         """An agent's triggers, oldest first, each with when it fires next, and
