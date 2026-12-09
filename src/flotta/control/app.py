@@ -9850,6 +9850,21 @@ def create_app(
         ).strip()
         return f"{base.rstrip('/')}/hooks/{trigger_id}"
 
+    def _hook_limits() -> dict[str, int]:
+        """What `POST /hooks/{id}` accepts, from the constants that enforce it,
+        so a page explaining how to call a webhook states the numbers this
+        control plane holds rather than a copy of them (FLOTTA-305)."""
+        from flotta import hooks
+        from flotta.alerts import TOLERANCE_S
+
+        return {
+            "max_body_bytes": hooks.MAX_BODY,
+            "max_wait_s": hooks.MAX_WAIT_S,
+            "calls_per_window": HOOK_LIMIT_PER_TRIGGER,
+            "window_s": int(HOOK_LIMIT_WINDOW_S),
+            "signature_tolerance_s": TOLERANCE_S,
+        }
+
     def _with_secret(store: Any, trigger: Any) -> dict[str, Any]:
         """A webhook's view and its secret: answered once, when it is made or changed."""
         from flotta.auth import trigger_secret
@@ -9912,12 +9927,16 @@ def create_app(
 
     @app.get("/api/boxes/{box_id}/triggers")
     def list_box_triggers(box_id: str, token: Token | None = needs_read) -> Any:
-        """An agent's triggers, oldest first, each with when it fires next."""
+        """An agent's triggers, oldest first, each with when it fires next, and
+        `hook_limits`: what a call to any of its webhooks may be."""
         store = store_factory()
         try:
             box = _scoped_box(store, token, box_id)
             _run_reader(token)
-            return {"triggers": [_trigger_view(t) for t in store.list_triggers(box.id)]}
+            return {
+                "triggers": [_trigger_view(t) for t in store.list_triggers(box.id)],
+                "hook_limits": _hook_limits(),
+            }
         finally:
             store.close()
 
