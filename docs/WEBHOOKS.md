@@ -52,6 +52,12 @@ FLOTTA_HOOK_SECRET=<secret> flotta hook send <trigger id> '{"title": "New lead"}
 | `413` / `415` | The body is over 64 KB, or isn't JSON. |
 | `429` | More than 30 calls in a minute to one webhook. |
 
+`GET /api/boxes/<id>/triggers` answers these limits beside the agent's triggers, from the same constants that enforce them, so a page explaining how to call a webhook can state them without keeping its own copy:
+
+```json
+"hook_limits": {"max_body_bytes": 65536, "max_wait_s": 30, "calls_per_window": 30, "window_s": 60, "signature_tolerance_s": 300}
+```
+
 An agent with three runs already waiting gets the next one recorded as `cancelled` with `queue_full`, and a `webhook_dropped` event, instead of a pile it will never get through. A paused agent's run is recorded and blocked without waking it, as for any run.
 
 ## What the agent is told

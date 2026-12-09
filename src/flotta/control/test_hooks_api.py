@@ -158,6 +158,43 @@ def test_a_webhook_is_made_with_its_url_and_secret_once(api):
     assert listed["url"] == hook["url"]
 
 
+def test_the_list_says_what_a_call_may_be_as_the_hook_enforces_it(api, fleet):
+    """The web app's guide prints these (FLOTTA-305), so each is checked
+    against what `POST /hooks/{id}` does, not against a copy of the number."""
+    hook = _webhook(api)
+
+    limits = api.get(f"/api/boxes/{X}/triggers", headers=AGENCY_X).json()["hook_limits"]
+
+    assert set(limits) == {
+        "max_body_bytes",
+        "max_wait_s",
+        "calls_per_window",
+        "window_s",
+        "signature_tolerance_s",
+    }
+    assert all(isinstance(v, int) and v > 0 for v in limits.values())
+    padding = limits["max_body_bytes"] - len(b'{"t":""}')
+    fits = json.dumps({"t": "x" * padding}, separators=(",", ":")).encode()
+    over = fits[:-2] + b'x"}'
+    assert len(fits) == limits["max_body_bytes"]
+    assert (
+        _post(api, hook["id"], body=fits, headers=_signed(hook["secret"], fits)).status_code == 202
+    )
+    assert (
+        _post(api, hook["id"], body=over, headers=_signed(hook["secret"], over)).status_code == 413
+    )
+    stale = _signed(hook["secret"], LEAD, at=time.time() - limits["signature_tolerance_s"] - 5)
+    assert _post(api, hook["id"], headers=stale).status_code == 404
+    fresh = _webhook(api)
+    bearer = {"Authorization": f"Bearer {fresh['secret']}"}
+    calls = [
+        _post(api, fresh["id"], headers=bearer).status_code
+        for _ in range(limits["calls_per_window"])
+    ]
+    assert 429 not in calls
+    assert _post(api, fresh["id"], headers=bearer).status_code == 429
+
+
 def test_a_bearer_or_basic_secret_is_enough_for_a_crm_that_cannot_sign(api, fleet):
     """HubSpot and Zapier send a header they are given; Pipedrive sends only
     Basic auth. `flotta.hooks` has which sends what."""
