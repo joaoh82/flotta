@@ -1421,7 +1421,10 @@ that teaches it and the guard are in the image.
 | Kept for | 90 days, then the files go and the row stays as history |
 | A signed link | 15 minutes |
 
-- **The guard.** When a reply names a file on the box by its path, the box tries
+- **The agent is told.** With a person's message, the box tells the agent to publish
+  with `flotta-share` rather than name a path: once in a conversation, and not
+  shown to anyone. It comes from the same plugin as the guard, below.
+- **The guard.** When a turn's last message names a file on the box by its path, the box tries
   to publish the file and put its address there instead, before the reply is
   stored. It is best effort: if the upload fails or takes too long, the reply
   goes out with the path in it, and the box's log says so. Source code and pages

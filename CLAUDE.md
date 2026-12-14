@@ -427,7 +427,10 @@ conventions, and the sharp edges below.
   (`flotta.box.path_guard`, a Hermes `transform_llm_output` plugin): only the box
   can tell whether a path is a file, and there the text stored is the text shown.
   It publishes rather than telling the agent off, which would cost a turn, and it
-  leaves source code alone. What is published in the agency's own conversation is
+  leaves source code alone. **It sees only a turn's last message**, and an agent
+  asking for approval names its paths before a tool call, so `before_turn`
+  (`pre_llm_call`) tells the agent first: a skill's description alone did not,
+  with a real model. What is published in the agency's own conversation is
   not shown to the client (`client_sees`). An answer goes back as a `notice` run.
 - **The projects folder is on the rootfs and is lost on every image update.**
   `$FLOTTA_WORKDIR` (default `/workspace`) is created by the entrypoint on the
