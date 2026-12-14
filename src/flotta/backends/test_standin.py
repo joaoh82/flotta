@@ -549,3 +549,46 @@ def test_only_the_model_can_be_set(tmp_path):
         assert gone["error"]["code"] == SESSION_NOT_FOUND
 
     _run(test, tmp_path)
+
+
+# -- publishing what it made (FLOTTA-316) ------------------------------------------
+
+
+def _publishing(monkeypatch):
+    """The control plane's end, and what was sent to it."""
+    from flotta.auth import SCOPE_BOX_PEER, box_subject, mint
+    from flotta.box import share
+
+    token = mint(subject=box_subject("b-1"), scopes={SCOPE_BOX_PEER}, key="k" * 32, box="b-1")
+    monkeypatch.setenv("FLOTTA_CONTROL_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("FLOTTA_BOX_TOKEN", token)
+    sent = []
+
+    def send(url, body, size, *, token, timeout):
+        sent.append(url)
+        artifact = {"id": f"art-{len(sent)}", "url": f"http://app/artifacts/art-{len(sent)}"}
+        return {"artifact": {**artifact, "name": "x", "title": "x"}, "new": True}
+
+    # `share.share`'s own default, which its callers here leave alone.
+    monkeypatch.setitem(share.share.__kwdefaults__, "send", send)
+    return sent
+
+
+@pytest.mark.parametrize("text", ["!share", "!share approve"])
+def test_it_shares_what_it_made_with_the_code_a_box_runs(tmp_path, monkeypatch, text):
+    sent = _publishing(monkeypatch)
+
+    async def test(http):
+        ws = await _socket(http)
+        created = (await _call(ws, 1, "session.create"))["result"]
+        _, events = await _turn(ws, 2, created["session_id"], text)
+        final = events[-1]["payload"]["text"]
+        assert "http://app/artifacts/art-1" in final and "flotta-standin-" not in final
+        assert all(f"session={created['stored_session_id']}" in url for url in sent)
+        # What is kept is what was shown, as on Hermes.
+        resumed = await _call(ws, 3, "session.resume", {"session_id": created["stored_session_id"]})
+        assert resumed["result"]["messages"][-1]["text"] == final
+
+    _run(test, tmp_path)
+    assert len(sent) == (1 if "approve" in text else 2)
+    assert ("approve=1" in sent[0]) == ("approve" in text)

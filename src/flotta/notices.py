@@ -83,6 +83,19 @@ _NO_CONVERSATION = (
 )
 
 
+#: What it is told when a person answered something it published (FLOTTA-316):
+#: unlike the rest, this is for the agent to act on.
+_ARTIFACT_ANSWER = (
+    "From Flotta, not typed into this conversation: a person's answer to something you "
+    "published here for approval. Carry on from it now, and tell the person in a sentence or "
+    "two what you did."
+)
+_ARTIFACT_ANSWER_ALONE = (
+    "From Flotta: a person's answer to something you published for approval while doing a run. "
+    "Nobody is reading this conversation. Carry on from it now."
+)
+
+
 def inert(text: str, limit: int = MAX_SAID) -> str:
     """Text that cannot open or close a block, on one line, clipped."""
     flat = " ".join(str(text).replace("⟦", "[").replace("⟧", "]").split())
@@ -95,12 +108,13 @@ def inert_block(text: str, limit: int) -> str:
     return kept if len(kept) <= limit else kept[: limit - 1].rstrip() + "…"
 
 
-def text(headline: str, *, more: str = "", in_conversation: bool) -> str:
-    """The message a notice sends: one block, headline first."""
+def text(headline: str, *, more: str = "", in_conversation: bool, then: str | None = None) -> str:
+    """The message a notice sends: one block, headline first. `then` is what the
+    agent is told to do about it, when it isn't the usual."""
     lines = [NEWS_OPEN, headline]
     if more:
         lines.append(more)
-    lines.append(_IN_CONVERSATION if in_conversation else _NO_CONVERSATION)
+    lines.append(then or (_IN_CONVERSATION if in_conversation else _NO_CONVERSATION))
     lines.append(NEWS_CLOSE)
     return "\n".join(lines)
 
@@ -282,3 +296,60 @@ def _request_work_ended(store: Any, run: Any) -> Any:
         about={"kind": "request_work", "id": request.id, "status": run.status, "run": run.id},
         filed_in=request.run_id,
     )
+
+
+def artifact_decided(store: Any, artifact: Any) -> Any:
+    """A person approved what it published, or asked for changes. The run, or None.
+
+    Said in the conversation it was published in, and the agent carries on there.
+    """
+    from flotta import artifacts
+    from flotta.store import UnknownEntityError
+
+    who = inert(artifact.decided_by or "Someone", 80)
+    title = f'"{inert(artifact.title)}"'
+    note = inert_block(artifact.note, MAX_SUMMARY) if artifact.note else ""
+    if artifact.status == "approved":
+        headline = f"{who} approved {title}."
+        more = "It is approved as published. Do the next step you were waiting to do."
+    elif artifact.status == "changes_requested":
+        headline = f"{who} asked for changes to {title}" + (f": {inert(note)}" if note else ".")
+        more = (
+            "Make the changes, then publish it again with `flotta-share <path> --approve`."
+            if note
+            else "They did not say which. Ask them what to change before you do anything."
+        )
+    else:
+        return None
+    if note:
+        more += f"\nWhat they wrote:\n{note}"
+    session, read = artifacts.in_conversation(store, artifact)
+    try:
+        run = store.create_run(
+            artifact.box_id,
+            text(
+                headline,
+                more=more,
+                in_conversation=read,
+                then=_ARTIFACT_ANSWER if read else _ARTIFACT_ANSWER_ALONE,
+            ),
+            trigger_kind="notice",
+            input={
+                "notice": {
+                    "kind": "artifact",
+                    "id": artifact.id,
+                    "status": artifact.status,
+                    "headline": headline,
+                },
+                "session_id": session,
+            },
+        )
+    except UnknownEntityError:
+        return None  # its agent is gone: there is nobody to tell
+    store.add_event(
+        "box",
+        artifact.box_id,
+        "notice_sent",
+        {"run": run.id, "about": "artifact", "in_conversation": read},
+    )
+    return run

@@ -82,6 +82,14 @@ flotta-handoff = "flotta.box.handoff:main"
 # environment; the command exists so the agent does not have to guess it,
 # and so it is told the folder does not survive an image update.
 flotta-workdir = "flotta.box.workdir:main"
+# Publish a file or a page so a person can see it, and approve it (FLOTTA-316).
+flotta-share = "flotta.box.share:main"
+
+# Hermes finds an installed plugin by this group. This one publishes a file an
+# agent named by its path in a reply (FLOTTA-316); `flotta.box.path_guard` turns
+# it on in the agent's config at boot, by this name.
+[project.entry-points."hermes_agent.plugins"]
+flotta-previews = "flotta.box.path_guard"
 
 [dependency-groups]
 dev = [

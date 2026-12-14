@@ -5550,10 +5550,19 @@ def purge_closed_orgs(
         _log.info("embed retention: %s", swept)
         outcomes.append({"embed_retention": swept})
     outcomes.extend(close_org_agents(store, backend=backend))
+    # Published files past their time (FLOTTA-316), and a purged org's bytes
+    # before its rows: the rows are the only record of where they are.
+    from flotta import artifact_storage, artifacts
+
+    storage = artifact_storage.resolve()
+    cleared = artifacts.sweep(store, storage=storage, now=now)
+    if cleared:
+        outcomes.append({"artifacts_cleared": cleared})
     for org in store.orgs_to_purge(days=retention, now=now):
         try:
+            artifacts.delete_org_bytes(store, org.id, storage=storage)
             counts = store.purge_org(org.id)
-        except InvalidTransitionError as exc:
+        except (InvalidTransitionError, artifact_storage.StorageError) as exc:
             _log.warning("not purging closed %s yet: %s", org.id, exc)
             outcomes.append({"org": org.id, "waiting": str(exc)})
             continue

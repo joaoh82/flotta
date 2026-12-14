@@ -1369,6 +1369,74 @@ reads none. It is deleted when its person is removed from the agency, and when
 the agency is closed and purged. A chat holds at most 500 messages and a person
 at most 500 chats.
 
+## Step 13 — What agents publish (FLOTTA-316)
+
+An agent shows people what it made by publishing it: `flotta-share <path>` on
+the box, for an image, a PDF, any other file, or a page with the folder beside
+it. A front end shows it from a link the control plane signs for whoever is
+looking. Until this step is done, publishing answers 503 and the agent is told
+why; nothing else changes.
+
+**1. An origin of its own.** An agent's page is untrusted and it runs, so it is
+never served from the control plane's address or the web app's. Give the control
+plane's service a second name, used for nothing else:
+
+- add `preview.example.com` as a custom domain of the same service, and the DNS
+  record it asks for. A record of its own wins over the door's wildcard;
+- set it, and restart:
+
+```bash
+FLOTTA_PREVIEW_URL=https://preview.example.com   # on the control plane
+```
+
+Under that name the service answers signed links and nothing else of its API,
+and under any other name it serves no preview. Keep cookies off the parent
+domain: a front end's session cookie must name no `Domain`.
+
+**2. Where the bytes are kept.** With nothing set they go in the store's own
+database, which is right for a laptop or a small fleet. For more, an
+S3-compatible bucket (R2, S3, MinIO), private, with a key that may read, write
+and delete its objects:
+
+```bash
+FLOTTA_ARTIFACTS_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+FLOTTA_ARTIFACTS_S3_BUCKET=flotta-artifacts
+FLOTTA_ARTIFACTS_S3_REGION=auto              # optional
+FLOTTA_ARTIFACTS_S3_ACCESS_KEY_ID=...
+FLOTTA_ARTIFACTS_S3_SECRET_ACCESS_KEY=...
+```
+
+Some of these without the rest stops the control plane starting. Every file
+records where it went, so what was published before the bucket was set still
+opens. Take a bucket away only once nothing is kept in it.
+
+**3. A new box image** (Step 3, then "Update agents"): the command, the skill
+that teaches it and the guard are in the image.
+
+| Limit | |
+| --- | --- |
+| One file | 25 MB |
+| A page with its assets | 50 MB, 500 files |
+| All that an agency keeps | 1 GB |
+| Kept for | 90 days, then the files go and the row stays as history |
+| A signed link | 15 minutes |
+
+- **The guard.** When a reply names a file on the box by its path, the box tries
+  to publish the file and put its address there instead, before the reply is
+  stored. It is best effort: if the upload fails or takes too long, the reply
+  goes out with the path in it, and the box's log says so. Source code and pages
+  git tracks are left alone. It is a Hermes plugin (`flotta-previews`), so an
+  agency's own image has none.
+- **Who sees what.** The agency sees all its agents published. A client's people
+  see what their own agents published to them, and not what one made in the
+  agency's own conversation with it. Anyone else gets a 404.
+- **`--approve`** makes it wait for a person: `POST /api/artifacts/{id}/decision`
+  with `{"approve": true}`, or false and a `note`. The answer is said in the
+  conversation it was published in, as a `notice` run, and a wait of ten minutes
+  is emailed to the agency unless it turned `artifact.waiting` off in its
+  notification settings.
+- **Closing an agency** and purging it deletes the rows and the bytes.
+
 ## What is not automated yet
 
 Everything above should be a recipe. In rough order of how much each would

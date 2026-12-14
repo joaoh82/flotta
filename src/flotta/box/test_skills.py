@@ -94,6 +94,7 @@ SHIPPED = {
     "flotta-projects": ("flotta-workdir", "flotta.box.workdir:main"),
     "flotta-requests": ("flotta-request", "flotta.box.requests:main"),
     "flotta-screen": ("flotta-handoff", "flotta.box.handoff:main"),
+    "flotta-previews": ("flotta-share", "flotta.box.share:main"),
 }
 
 

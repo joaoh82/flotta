@@ -948,6 +948,64 @@ def _api_keys() -> tuple[str, ...]:
     )
 
 
+def _artifacts(postgres: bool) -> tuple[str, ...]:
+    """Migration 58's statements (FLOTTA-316): the same tables on both engines,
+    with each one's own binary type."""
+    blob = "BYTEA" if postgres else "BLOB"
+    return (
+        """
+        CREATE TABLE artifacts (
+            id             TEXT PRIMARY KEY,
+            box_id         TEXT NOT NULL,
+            org_id         TEXT NOT NULL,
+            client_id      TEXT NOT NULL,
+            run_id         TEXT,
+            session_id     TEXT,
+            client_sees    INTEGER NOT NULL DEFAULT 0,
+            title          TEXT NOT NULL,
+            name           TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            entry          TEXT NOT NULL,
+            size           BIGINT NOT NULL,
+            sha256         TEXT NOT NULL,
+            status         TEXT NOT NULL,
+            note           TEXT,
+            decided_by     TEXT,
+            decided_at     TEXT,
+            notified_at    TEXT,
+            created_at     TEXT NOT NULL,
+            expires_at     TEXT NOT NULL,
+            bytes_gone_at  TEXT
+        )
+        """,
+        "CREATE INDEX artifacts_box ON artifacts (box_id, created_at)",
+        "CREATE INDEX artifacts_org ON artifacts (org_id, status)",
+        "CREATE INDEX artifacts_expiry ON artifacts (bytes_gone_at, expires_at)",
+        """
+        CREATE TABLE artifact_files (
+            artifact_id   TEXT NOT NULL,
+            org_id        TEXT NOT NULL,
+            path          TEXT NOT NULL,
+            size          BIGINT NOT NULL,
+            content_type  TEXT NOT NULL,
+            storage       TEXT NOT NULL,
+            PRIMARY KEY (artifact_id, path)
+        )
+        """,
+        "CREATE INDEX artifact_files_org ON artifact_files (org_id)",
+        f"""
+        CREATE TABLE artifact_blobs (
+            artifact_id  TEXT NOT NULL,
+            org_id       TEXT NOT NULL,
+            path         TEXT NOT NULL,
+            data         {blob} NOT NULL,
+            PRIMARY KEY (artifact_id, path)
+        )
+        """,
+        "CREATE INDEX artifact_blobs_org ON artifact_blobs (org_id)",
+    )
+
+
 def _knowledge(postgres: bool) -> tuple[str, ...]:
     """Migration 53's statements (FLOTTA-290): the same tables on both
     engines, with each engine's own full-text index and binary type.
@@ -1942,6 +2000,17 @@ MIGRATIONS: tuple[Migration, ...] = (
         # same. The name is the agency's line for them: it goes out on a run
         # (`trigger_name`), and nothing else of the trigger does.
         ("ALTER TABLE triggers ADD COLUMN name TEXT",),
+    ),
+    Migration(
+        58,
+        "artifacts: files an agent publishes from its box for people to see and approve",
+        # FLOTTA-316 (`flotta.artifacts`). `artifacts` is one thing published:
+        # a picture, a page with its assets, a PDF or a file. `artifact_files`
+        # is each file of it, with where its bytes are kept (`storage`), and
+        # `artifact_blobs` the bytes themselves when that is this database.
+        # Every row carries `org_id`, so closing an org deletes all three.
+        _artifacts(postgres=False),
+        postgres=_artifacts(postgres=True),
     ),
 )
 

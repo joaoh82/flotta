@@ -929,6 +929,57 @@ def verify_ticket(
     )
 
 
+#: A link to one artifact on the preview origin (FLOTTA-316): long enough to look
+#: at a page, short enough that a copied address is soon worth nothing.
+PREVIEW_LINK_TTL_S = 15 * 60
+#: Distinct like a ticket's, so an access log can be told to hide it
+#: (`flotta.server_logs`): it is part of a path, where a query value is not.
+PREVIEW_LINK_PREFIX = "flotta_preview_"
+#: Signed into every preview link and into nothing else.
+_PREVIEW_LINK_DOMAIN = "flotta-preview-link:"
+
+
+def mint_preview_link(
+    artifact_id: str,
+    *,
+    ttl_s: int = PREVIEW_LINK_TTL_S,
+    key: str | None = None,
+    env: dict[str, str] | None = None,
+    now: int | None = None,
+) -> tuple[str, int]:
+    """What opens `artifact_id` on the preview origin, and when it stops.
+
+    Minted for someone the control plane has just checked may see it. It names
+    the artifact and nothing about them: it is in an address, and agent-made
+    pages can read their own address.
+    """
+    signing_key = _require_key(key, env)
+    expires = (int(time.time()) if now is None else now) + ttl_s
+    payload = _encode({"v": 1, "art": artifact_id, "exp": expires})
+    signature = _sign(_PREVIEW_LINK_DOMAIN + payload, signing_key)
+    return f"{PREVIEW_LINK_PREFIX}{payload}.{signature}", expires
+
+
+def verify_preview_link(
+    link: str,
+    *,
+    key: str | None = None,
+    env: dict[str, str] | None = None,
+    now: int | None = None,
+) -> str:
+    """The artifact a preview link opens, or `AuthError`. Refuses everything else signed."""
+    signing_key = _require_key(key, env)
+    if not link or not link.startswith(PREVIEW_LINK_PREFIX):
+        raise AuthError("not a preview link")
+    claims = _open(
+        link[len(PREVIEW_LINK_PREFIX) :], signing_key, now=now, domain=_PREVIEW_LINK_DOMAIN
+    )
+    artifact = claims.get("art")
+    if not isinstance(artifact, str) or not artifact:
+        raise AuthError("malformed preview link: it names no artifact")
+    return artifact
+
+
 #: A visitor's session with one embedded agent (FLOTTA-288): long enough for a
 #: conversation's pauses, short enough that turning an embed off, rotating
 #: its key or suspending its org ends every open session within this.
@@ -1075,6 +1126,8 @@ def verify(
             "an embed session is one visitor's conversation with one embedded agent; "
             "it is not a token"
         )
+    if token and token.startswith(PREVIEW_LINK_PREFIX):
+        raise AuthError("a preview link opens one artifact; it is not a token")
     if not token or not token.startswith(TOKEN_PREFIX):
         raise AuthError("not a Flotta token")
     return _token_from(_open(token[len(TOKEN_PREFIX) :], signing_key, now=now))

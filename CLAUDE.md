@@ -289,9 +289,10 @@ conventions, and the sharp edges below.
   one stopping an agent holds no `Popen` and `kill(pid, 0)` called a zombie
   alive) and finds a hung one by the process it started. Before, a page
   talking to an agent that was put to sleep said "thinking…" for a minute.
-  Two scripted turns try a client against what a model does, for $0: `!tool`
-  (a terminal command) and `!approve` (a v2026.9.14 `approval` request,
-  answered by id, then run or not).
+  Scripted turns try a client against what a model does, for $0: `!tool`
+  (a terminal command), `!approve` (a v2026.9.14 `approval` request,
+  answered by id, then run or not), `!share` (a reply naming two files by their
+  box paths, which the real guard publishes) and `!share approve`.
 - **The operator can look at an agency as its owner, and change nothing (M12.9).**
   `POST /api/orgs/{id}/view-as`, from the operator's own session (a person in
   the default org who is not one client's: `store.is_operator`), answers a
@@ -412,6 +413,22 @@ conventions, and the sharp edges below.
   ends a dismissed one `cancelled` and one past `RUN_TIMEOUT_S` `failed`.
   Emailed after 60 s like approvals, **at most once per agent in 20 minutes**,
   and again when a reused handoff names a different run (`notice_for`).
+- **An agent shows people files by publishing them, never by a path (FLOTTA-316,
+  migration 58, `docs/DEPLOY.md` step 13).** `flotta-share` (`flotta.box.share`, the
+  `flotta-previews` skill) sends a file, or a page with its folder, to `POST
+  /api/boxes/{id}/artifacts` as the box. `flotta.artifacts` holds the caps and what
+  a kind is (decided from the bytes, not the name); `flotta.artifact_storage` is
+  the one way to the bytes, the database or a bucket, and each artifact records
+  which. **Nothing published is served by the control plane's own name**:
+  `preview.PreviewHost` wraps the whole app and answers signed links under
+  `$FLOTTA_PREVIEW_URL`'s host alone, sandboxed, with `connect-src 'none'`.
+  A link is minted per read, after the tenancy check, for 15 minutes.
+  **The path guard is on the box, not in the door or the gateway**
+  (`flotta.box.path_guard`, a Hermes `transform_llm_output` plugin): only the box
+  can tell whether a path is a file, and there the text stored is the text shown.
+  It publishes rather than telling the agent off, which would cost a turn, and it
+  leaves source code alone. What is published in the agency's own conversation is
+  not shown to the client (`client_sees`). An answer goes back as a `notice` run.
 - **The projects folder is on the rootfs and is lost on every image update.**
   `$FLOTTA_WORKDIR` (default `/workspace`) is created by the entrypoint on the
   machine's disk, not on `/data`, because a `node_modules` on the 1 GB memory

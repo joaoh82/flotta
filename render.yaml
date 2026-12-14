@@ -103,6 +103,23 @@ projects:
                 sync: false
               - key: FLOTTA_APP_URL
                 sync: false
+              # Optional: what agents publish (step 13). An origin of its own,
+              # a second custom domain of this same service. Unset, an agent
+              # can publish nothing.
+              - key: FLOTTA_PREVIEW_URL
+                sync: false
+              # Optional with it: an S3-compatible bucket for the bytes. Unset,
+              # they are kept in flotta-db. All of these or none.
+              - key: FLOTTA_ARTIFACTS_S3_ENDPOINT
+                sync: false
+              - key: FLOTTA_ARTIFACTS_S3_BUCKET
+                sync: false
+              - key: FLOTTA_ARTIFACTS_S3_REGION
+                sync: false
+              - key: FLOTTA_ARTIFACTS_S3_ACCESS_KEY_ID
+                sync: false
+              - key: FLOTTA_ARTIFACTS_S3_SECRET_ACCESS_KEY
+                sync: false
           # The embed service (FLOTTA-289, docs/EMBED.md): website visitors'
           # sessions and turns, and nothing of the console. The same image as
           # the control plane; FLOTTA_EMBED_SERVICE=1 makes `flotta serve` run

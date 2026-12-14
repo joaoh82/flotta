@@ -119,6 +119,11 @@ fi
 # `|| true` because a box that cannot tune this must still boot.
 "${HERMES_VENV:-/opt/hermes-venv}/bin/python3" -m flotta.box.screen "$HERMES_HOME" || true
 
+# Publish a file an agent names by its path in a reply (FLOTTA-316): nobody it
+# talks to can open a path on this box. A Hermes plugin that ships in flotta's
+# own package, so this only turns it on, and leaves it off where somebody did.
+"${HERMES_VENV:-/opt/hermes-venv}/bin/python3" -m flotta.box.path_guard "$HERMES_HOME" || true
+
 echo "[flotta-box] HERMES_HOME=$HERMES_HOME"
 echo "[flotta-box] workdir=$FLOTTA_WORKDIR"
 echo "[flotta-box] mount:"

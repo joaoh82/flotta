@@ -788,6 +788,12 @@ def create_app(
     #: Reaches MCP servers' OAuth endpoints (FLOTTA-125), injected for the reason
     #: `reachable` is. An `httpx.BaseTransport`; `None` is the network.
     mcp_oauth_transport: Any = None,
+    #: The origin agent-made files are served from (FLOTTA-316). `None` reads
+    #: `$FLOTTA_PREVIEW_URL`; unset there too, nothing can be published.
+    preview_url: str | None = None,
+    #: Where published files are kept: an `artifact_storage.ArtifactStorage`.
+    #: `None` reads the environment.
+    artifact_storage: Any = None,
     #: Holds one run's conversation with its agent (`flotta.runner.Deliver`).
     #: Injected for the reason `deliver` is. `None` goes through the front
     #: door, and needs a signing key to mint the run's token.
@@ -877,6 +883,22 @@ def create_app(
             "to this log on a machine whose log only you can read."
         )
     link_base = app_url if app_url is not None else resolve_app_url()
+    # Both raise on a typo, so a fleet that would serve previews from the wrong
+    # place, or keep clients' files in the wrong one, does not start.
+    from flotta import artifact_storage as artifact_stores
+    from flotta import preview as previews
+
+    preview_base = previews.preview_origin(
+        None if preview_url is None else {previews.PREVIEW_URL_ENV: preview_url}
+    )
+    previews.check_apart(
+        preview_base,
+        {
+            "$FLOTTA_APP_URL": link_base,
+            "$FLOTTA_CONTROL_URL": os.environ.get("FLOTTA_CONTROL_URL", ""),
+        },
+    )
+    artifact_store = artifact_storage if artifact_storage is not None else artifact_stores.resolve()
     reply_to = resolve_reply_to()
     local_webhooks = allow_local_webhooks(keyless=not key)
     # Where tickets send a browser: refused now, not in a ticket nobody can use.
@@ -1502,6 +1524,16 @@ def create_app(
     app.state.loop_state = state
     app.state.founding_spots = SpotsCache()
     app.add_middleware(FoundingCors)
+    if preview_base is not None:
+        # Outermost: a request under the preview's name never reaches a route.
+        app.add_middleware(
+            previews.PreviewHost,
+            origin=preview_base,
+            app_url=link_base,
+            store_factory=store_factory,
+            storage=artifact_store,
+            signing_key=key,
+        )
 
     @app.exception_handler(LimitReachedError)
     def _limit_reached(_request: Request, exc: LimitReachedError) -> Any:
@@ -10983,6 +11015,315 @@ def create_app(
                 {"handoff": dismissed.id, "by": who, "run": dismissed.run_id},
             )
             return {"handoff": handoffs.view(store, dismissed)}
+        finally:
+            store.close()
+
+    # -- artifacts: what an agent shows people (FLOTTA-316) ---------------------
+    #
+    # The agent publishes one with its own token (`flotta-share`); people see it
+    # in the conversation, on the agent's Artifacts tab and, while it waits for
+    # an answer, on Home. These routes say what there is and mint the links that
+    # open it. They never serve its bytes: `flotta.preview` does, elsewhere.
+
+    #: Uploads being read at once: each is spooled to disk, and unpacked after.
+    uploads = asyncio.Semaphore(3)
+
+    def _sees_artifact(store: Any, token: Token | None, found: Any) -> bool:
+        """Whether `token`'s holder may be shown `found`, its tenant aside.
+
+        The agency: all of them. A client's people: not what was published in
+        the agency's own conversation. Its viewer: not any conversation's,
+        as with runs (`VIEWER_HIDDEN_KINDS`).
+        """
+        if not _clients_person(token):
+            return True
+        if not found.client_sees:
+            return False
+        if _portal_reader(token):
+            run = store.get_run(found.run_id) if found.run_id else None
+            return run is not None and run.trigger_kind not in VIEWER_HIDDEN_KINDS
+        return True
+
+    def _scoped_artifact(store: Any, token: Token | None, artifact_id: str) -> Any:
+        """An artifact `token` may see, or 404, as `_scoped_request` is for a request."""
+        found = store.get_artifact(artifact_id)
+        if (
+            found is None
+            or found.status == "uploading"
+            or (
+                token is not None
+                and (
+                    admits_tenant(token, org=found.org, client=found.client) is not None
+                    or (token.box is not None and token.box != found.box_id)
+                    or subject_box(token.subject) not in (None, found.box_id)
+                )
+            )
+            or not _sees_artifact(store, token, found)
+        ):
+            raise HTTPException(status_code=404, detail=f"no artifact {artifact_id!r}")
+        return found
+
+    @app.post("/api/boxes/{box_id}/artifacts", status_code=201)
+    async def publish_artifact(
+        box_id: str,
+        request: Request,
+        name: str = "",
+        title: str | None = None,
+        bundle: bool = False,
+        approve: bool = False,
+        session: str | None = None,
+        token: Token | None = needs_peer,
+    ) -> Any:
+        """Publish a file from this agent's box, for people to see (`flotta-share`).
+
+        The body is the file's bytes or, with `?bundle=1`, a zip of a page's
+        folder with `index.html` at its top. `name` is the file's or folder's
+        own name, `session` the Hermes session it is shared in, and
+        `approve=1` makes it wait for someone's answer. `201` with the artifact,
+        whose `url` is what the agent puts in its reply; `new` is false when
+        this very thing was already there.
+
+        413 past the caps, 411 without a Content-Length, 422 for what cannot be
+        published, each saying why in words for the agent.
+        """
+        import tempfile
+
+        from flotta import artifacts
+
+        def scope() -> Any:
+            store = store_factory()
+            try:
+                box = _scoped_box(store, token, box_id)
+                confine_to_box(token, box, "publish from")
+                return box
+            finally:
+                store.close()
+
+        box = await asyncio.to_thread(scope)
+        if preview_base is None or key is None:
+            raise HTTPException(
+                status_code=503,
+                detail="this fleet has no preview address set up, so nothing can be published",
+            )
+        if session is not None and not 0 < len(session) <= 200:
+            raise HTTPException(status_code=422, detail="session is a name of 1 to 200 characters")
+
+        cap = artifacts.MAX_BUNDLE_BYTES if bundle else artifacts.MAX_FILE_BYTES
+        too_big = HTTPException(
+            status_code=413,
+            detail=(
+                f"a page and its assets are at most {cap // (1024 * 1024)} MB"
+                if bundle
+                else f"a file is at most {cap // (1024 * 1024)} MB"
+            ),
+        )
+        declared = request.headers.get("content-length", "")
+        if not declared.isdigit():
+            raise HTTPException(status_code=411, detail="an upload says its Content-Length")
+        if int(declared) > cap:
+            raise too_big
+
+        def keep(body: Any) -> dict[str, Any]:
+            body.seek(0)
+            upload = (artifacts.read_bundle if bundle else artifacts.read_file)(body, name)
+            store = store_factory()
+            try:
+                kept, new = artifacts.publish(
+                    store,
+                    box,
+                    upload,
+                    name=name,
+                    title=title,
+                    approval=approve,
+                    session_id=session,
+                    storage=artifact_store,
+                )
+                if new:
+                    store.add_event(
+                        "box",
+                        box.id,
+                        "artifact_published",
+                        {
+                            "artifact": kept.id,
+                            "title": kept.title[:EVENT_TEXT_CHARS],
+                            "kind": kept.kind,
+                            "size": kept.size,
+                            "approval": kept.status == "waiting",
+                        },
+                    )
+                return {"artifact": artifacts.view(store, kept, app_url=link_base), "new": new}
+            finally:
+                store.close()
+
+        async with uploads:
+            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as body:
+                received = 0
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > cap:
+                        raise too_big
+                    await asyncio.to_thread(body.write, chunk)
+                try:
+                    return await asyncio.to_thread(keep, body)
+                except artifacts.ArtifactTooBig as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
+                except artifacts.ArtifactRefused as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                except UnknownEntityError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                except artifact_stores.StorageError as exc:
+                    _log.warning("an artifact of %s was not kept: %s", box.id, exc)
+                    raise HTTPException(
+                        status_code=502, detail="the file could not be kept; try again"
+                    ) from exc
+
+    @app.get("/api/boxes/{box_id}/artifacts")
+    def box_artifacts(box_id: str, token: Token | None = needs_peer_or_read) -> Any:
+        """What this agent has published, newest first, those whose bytes are gone included."""
+        from flotta import artifacts
+
+        store = store_factory()
+        try:
+            box = _scoped_box(store, token, box_id)
+            confine_to_box(token, box, "read the artifacts of")
+            found = store.list_artifacts(org=box.org, box=box.id, for_client=_clients_person(token))
+            seen = [a for a in found if _sees_artifact(store, token, a)]
+            return {"artifacts": artifacts.views(store, seen, app_url=link_base)}
+        finally:
+            store.close()
+
+    @app.get("/api/artifacts")
+    def list_artifacts(status: str = "waiting", token: Token | None = needs_read) -> Any:
+        """The artifacts waiting for an answer that the caller may see, oldest
+        first: the org's for the agency, one client's for its people."""
+        from flotta import artifacts
+
+        if status != "waiting":
+            raise HTTPException(status_code=422, detail="the only status is waiting")
+        if token is not None and (token.box is not None or subject_box(token.subject)):
+            raise HTTPException(status_code=403, detail="an agent reads its own, on its own box")
+        org = (token.org if token else None) or DEFAULT_ORG
+        store = store_factory()
+        try:
+            found = store.list_artifacts(
+                org=org,
+                client=token.client if token else None,
+                waiting_only=True,
+                for_client=_clients_person(token),
+            )
+            seen = [a for a in found if _sees_artifact(store, token, a)]
+            return {"artifacts": artifacts.views(store, seen, app_url=link_base)}
+        finally:
+            store.close()
+
+    @app.get("/api/artifacts/{artifact_id}")
+    def get_artifact(artifact_id: str, token: Token | None = needs_read) -> Any:
+        """One artifact, and addresses that open and download it for a few minutes.
+
+        `link` is null when its bytes are gone, or this fleet has no preview
+        address. Minted on every read, for whoever is reading, because that is
+        when who they are is known.
+        """
+        from flotta import artifacts
+        from flotta.auth import mint_preview_link
+
+        store = store_factory()
+        try:
+            found = _scoped_artifact(store, token, artifact_id)
+            view = artifacts.view(store, found, app_url=link_base)
+            link = None
+            if view["available"] and preview_base is not None and key is not None:
+                secret, expires = mint_preview_link(found.id, key=key)
+                file = store.artifact_file(found.id, found.entry)
+                alone = len(store.artifact_files(found.id)) == 1
+                link = {
+                    "url": previews.link_url(preview_base, secret, found.entry),
+                    # A page of many files has no one file to download.
+                    "download_url": (
+                        previews.link_url(preview_base, secret, found.entry, download=True)
+                        if alone
+                        else None
+                    ),
+                    "content_type": file.content_type if file is not None else None,
+                    "expires_at": datetime.fromtimestamp(expires, UTC).isoformat(),
+                }
+            return {"artifact": view, "link": link}
+        finally:
+            store.close()
+
+    @app.post("/api/artifacts/{artifact_id}/decision")
+    def decide_artifact(
+        artifact_id: str, body: dict[str, Any], token: Token | None = needs_answer
+    ) -> Any:
+        """Answer a waiting artifact: `{"approve": true|false, "note": "…"?}`.
+
+        The agency's, or anyone at its client who talks to the agent and can
+        see it; not a viewer, and never an agent. The agent is told at once, in
+        the conversation it published it in, and carries on (`flotta.notices`).
+        """
+        from flotta import artifacts, notices
+
+        approve, note = body.get("approve"), body.get("note")
+        if not isinstance(approve, bool):
+            raise HTTPException(status_code=422, detail='send {"approve": true} or false')
+        if note is not None and not isinstance(note, str):
+            raise HTTPException(status_code=422, detail="a note is text")
+        if token is not None and (token.box is not None or subject_box(token.subject)):
+            raise HTTPException(status_code=403, detail="an agent approves nothing")
+        store = store_factory()
+        try:
+            found = _scoped_artifact(store, token, artifact_id)
+            if token is not None and not (token.allows(SCOPE_FLEET_WRITE) or _client_user(token)):
+                raise HTTPException(
+                    status_code=403, detail="your role reads what is published and does not answer"
+                )
+            who = (_person(store, token.subject) if token is not None else None) or (
+                token.subject if token is not None else "the operator"
+            )
+            try:
+                decided = store.decide_artifact(found.id, approve=approve, by=who, note=note)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store.add_event(
+                "box",
+                decided.box_id,
+                "artifact_approved" if approve else "artifact_changes_requested",
+                {"artifact": decided.id, "title": decided.title[:EVENT_TEXT_CHARS], "by": who},
+            )
+            try:
+                notices.artifact_decided(store, decided)
+            except Exception:
+                # The answer stands, and its card says so, whatever the notice did.
+                _log.exception("artifact %s: its agent was not told", decided.id)
+            return {"artifact": artifacts.view(store, decided, app_url=link_base)}
+        finally:
+            store.close()
+
+    @app.delete("/api/artifacts/{artifact_id}", status_code=204)
+    def delete_artifact(artifact_id: str, token: Token | None = needs_write) -> None:
+        """Delete a published thing for good, its bytes first. The agency's."""
+        from flotta import artifacts
+
+        store = store_factory()
+        try:
+            found = _scoped_artifact(store, token, artifact_id)
+            try:
+                artifacts.delete_bytes(store, found, artifact_store)
+            except artifact_stores.StorageError as exc:
+                raise HTTPException(
+                    status_code=502, detail="the file could not be deleted; try again"
+                ) from exc
+            store.delete_artifact(found.id)
+            store.add_event(
+                "box",
+                found.box_id,
+                "artifact_deleted",
+                {
+                    "artifact": found.id,
+                    "title": found.title[:EVENT_TEXT_CHARS],
+                    "by": token.subject if token is not None else "operator",
+                },
+            )
         finally:
             store.close()
 
