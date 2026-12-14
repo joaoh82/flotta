@@ -62,14 +62,15 @@ def _call(
         raise PrError(f"bad answer from the control plane: {exc}") from exc
 
 
-def _where(env: dict[str, str]) -> tuple[str, str, str]:
+NO_IDENTITY = "this box has no GitHub identity, so the agency cannot be asked about pull requests"
+
+
+def _where(env: dict[str, str], missing: str = NO_IDENTITY) -> tuple[str, str, str]:
     """The control plane, this box's token, and the box it names."""
     control_url = (env.get(CONTROL_URL_ENV) or "").strip().rstrip("/")
     token = (env.get(BOX_TOKEN_ENV) or "").strip()
     if not control_url or not token:
-        raise PrError(
-            "this box has no GitHub identity, so the agency cannot be asked about pull requests"
-        )
+        raise PrError(missing)
     from flotta.auth import peek_subject
 
     box_id = peek_subject(token) or ""

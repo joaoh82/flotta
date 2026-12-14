@@ -70,6 +70,8 @@ The control plane refuses each of these with 409 `custom_runtime`, and the web a
 
 **Repositories and the GitHub identity are hidden, not refused.** The web app shows neither for a custom agent, and its image has no credential helper to use a grant. The API still records a repository grant for one, which does nothing. Hermes's skills simply don't exist on a custom image.
 
+**Publishing files is Hermes's too.** The command that publishes what an agent made (`flotta-share`) and the guard that replaces a box path in a reply are in the Hermes image. A custom agent has neither, so it shows people a file by putting it somewhere they can open.
+
 On the conversation socket, the screen (`display.*`), attachments and everything else Hermes-specific are refused by name. A conversation offers no Attach.
 
 ## How it works

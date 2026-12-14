@@ -50,7 +50,9 @@ keeps them, as a real box's volume does. Live ids are not kept: like Hermes's,
 they belong to the process.
 
 Run as `python -m flotta.backends.standin`; `LocalBackend` does. It binds
-loopback only and opens no connection of its own.
+loopback only. It opens no connection of its own but one, when a message asks
+it to publish something (`!share`): to the control plane it was given, with its
+own token, as `flotta-share` does on a real box.
 """
 
 from __future__ import annotations
@@ -62,8 +64,12 @@ import json
 import os
 import re
 import secrets
+import struct
+import tempfile
 import time
 import weakref
+import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +145,10 @@ def seed_soul(home: Path, env: dict[str, str]) -> None:
 #: asks first. The frames are the shapes captured off a live gateway (v2026.9.14).
 TOOL_TRIGGER = "!tool"
 APPROVE_TRIGGER = "!approve"
+#: `!share` makes a picture and a page and replies with their paths, as an agent
+#: did to a client on 2026-12-14, and the box's own guard publishes them;
+#: `!share approve` publishes the page with `flotta-share --approve` (FLOTTA-316).
+SHARE_TRIGGER = "!share"
 #: A reference in a prompt, quoted when the path has a space, as Hermes writes one.
 FILE_REF = re.compile(r"""@file:(?:"([^"\n]+)"|(\S+))""")
 #: uvicorn's default `ws_max_size`, which is what the door runs with.
@@ -295,11 +305,14 @@ async def _socket(request: web.Request) -> web.StreamResponse:
             continue
         if not isinstance(frame, dict):
             continue
-        for out in _answer(agent, frame):
-            await ws.send_str(out)
-            # A beat between frames, so a client sees a stream rather than one
-            # burst: that is the shape it has to handle on a real box.
-            await asyncio.sleep(0)
+        for step in _answer(agent, frame):
+            # Work that takes a moment is off the loop, with what it says next.
+            frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
+            for out in frames:
+                await ws.send_str(out)
+                # A beat between frames, so a client sees a stream rather than one
+                # burst: that is the shape it has to handle on a real box.
+                await asyncio.sleep(0)
     return ws
 
 
@@ -408,8 +421,78 @@ def _kept_prompt(agent: Agent, live_id: str, text: str) -> str:
     return kept
 
 
-def _answer(agent: Agent, frame: dict[str, Any]) -> list[str]:
-    """Every frame one request produces, in the order they are sent."""
+def _preview_theme(folder: Path) -> None:
+    """A picture and a page with its own stylesheet and script, to publish."""
+    page = folder / "preview-tema"
+    (page / "assets").mkdir(parents=True)
+    width, height = 480, 270
+    rows = b"".join(
+        b"\0" + bytes(c for x in range(width) for c in (35, 70 + x * 120 // width, 224 - y // 3))
+        for y in range(height)
+    )
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    (page / "previa-tema.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+    (page / "index.html").write_text(
+        '<!doctype html><html lang="pt"><meta charset="utf-8"><title>Prévia do tema</title>\n'
+        '<link rel="stylesheet" href="assets/tema.css">\n'
+        "<main><h1>Novo tema</h1><p>O botão abaixo funciona.</p>\n"
+        '<button id="more">Cliques: <span id="n">0</span></button></main>\n'
+        '<script src="assets/tema.js"></script></html>\n',
+        encoding="utf-8",
+    )
+    (page / "assets" / "tema.css").write_text(
+        "body{margin:0;font-family:system-ui;background:#0b3b4a;color:#f5f4ef}\n"
+        "main{padding:3rem}button{font:inherit;padding:.75rem 1.25rem;border:0;"
+        "border-radius:.5rem;background:#ff6a3d;color:#0e1726;cursor:pointer}\n"
+    )
+    (page / "assets" / "tema.js").write_text(
+        "const n = document.getElementById('n');\n"
+        "document.getElementById('more').onclick = () => { n.textContent = +n.textContent + 1; };\n"
+    )
+
+
+def _share(agent: Agent, stored_id: str, live_id: str, *, approve: bool) -> list[str]:
+    """Publish with the code a real box runs: its command, or its guard on a reply."""
+    from flotta.box import path_guard, share
+    from flotta.box.pulls import PrError
+
+    # A turn that makes something takes a moment; by then the door has recorded it.
+    time.sleep(1)
+    folder = Path(tempfile.mkdtemp(prefix="flotta-standin-"))
+    _preview_theme(folder)
+    page = folder / "preview-tema"
+    env = {**os.environ, share.SESSION_ENV: stored_id}
+    if approve:
+        try:
+            answer = share.share(share.package(page), title="Novo tema", approve=True, env=env)
+        except PrError as exc:
+            return _finish(agent, stored_id, live_id, f"I could not publish it: {exc}.")
+        said = f"O novo tema está pronto. Posso publicar no site?\n\n{answer['artifact']['url']}"
+        command = f'flotta-share {page} --title "Novo tema" --approve'
+        return [*_tool(live_id, command), *_finish(agent, stored_id, live_id, said)]
+    said = (
+        f"A prévia está pronta. Abra `{page}/previa-tema.png` para ver a imagem, ou "
+        f"`{page}/index.html` para ver a página."
+    )
+    kept = path_guard.rewrite(said, session=stored_id, env=env) or said
+    # What streamed is what the model wrote; what ends the turn is what is kept,
+    # as with Hermes's `transform_llm_output`.
+    *_, complete = _finish(agent, stored_id, live_id, kept)
+    return [*_streamed(said, live_id), complete]
+
+
+def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list[str]]]:
+    """Every frame one request produces, in the order they are sent; a callable
+    is work to do first, for the frames it answers with."""
     rid = frame.get("id")
     method = frame.get("method")
     params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
@@ -545,6 +628,9 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str]:
                 *_streamed("I need to delete something first.", live_id),
                 json.dumps(ask),
             ]
+        if text.strip().startswith(SHARE_TRIGGER):
+            approve = text.strip().removeprefix(SHARE_TRIGGER).strip() == "approve"
+            return [*started, lambda: _share(agent, stored_id, live_id, approve=approve)]
         if text.strip().startswith(TOOL_TRIGGER):
             return [
                 *started,

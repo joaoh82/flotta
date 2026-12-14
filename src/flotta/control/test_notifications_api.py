@@ -51,6 +51,7 @@ def test_every_event_reads_as_its_default_with_nothing_stored(api):
     assert [e["event"] for e in body["events"]] == [
         "pull_request.waiting",
         "request.waiting",
+        "artifact.waiting",
         "approval.waiting",
         "handoff.open",
     ]

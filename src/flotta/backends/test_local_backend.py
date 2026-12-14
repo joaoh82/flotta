@@ -231,9 +231,8 @@ def test_destroying_takes_the_process_and_the_disk_and_can_be_repeated(backend, 
     backend.destroy(handle.endpoint)
 
 
-def test_only_the_login_is_written_to_its_disk(backend, tmp_path):
-    """A stand-in calls no model and fetches nothing, so it is given nothing to
-    do either with: not the fleet's model key, not its own token."""
+def test_only_the_login_and_its_own_token_are_written_to_its_disk(backend, tmp_path):
+    """A stand-in calls no model, so it is never given the fleet's model key."""
     spec = BoxSpec(
         name="eng-a",
         secrets={**LOGIN, "FLOTTA_API_KEY": "sk-or-fleet-key", "FLOTTA_BOX_TOKEN": "flotta_x"},
@@ -241,7 +240,7 @@ def test_only_the_login_is_written_to_its_disk(backend, tmp_path):
     backend.create(spec)
     backend.apply_secrets("eng-a", {"FLOTTA_API_KEY": "sk-or-rotated"})
     written = tmp_path / "boxes" / "eng-a" / "secrets.json"
-    assert json.loads(written.read_text()) == LOGIN
+    assert json.loads(written.read_text()) == {**LOGIN, "FLOTTA_BOX_TOKEN": "flotta_x"}
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
 
 

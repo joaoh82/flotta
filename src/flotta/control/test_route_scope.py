@@ -55,6 +55,7 @@ UNSCOPED_READS = frozenset(
         "get_pull_request",
         "get_request",
         "get_handoff",
+        "get_artifact",
     }
 )
 
@@ -75,6 +76,8 @@ SCOPE_FUNCTIONS: frozenset[str] = frozenset(
         "_scoped_pull",  # one pull request, likewise (FLOTTA-171)
         "_scoped_request",  # one request, likewise (FLOTTA-173)
         "_scoped_handoff",  # one handoff, likewise (FLOTTA-213)
+        "_scoped_artifact",  # one artifact, likewise (FLOTTA-316)
+        "_sees_artifact",  # of artifacts already scoped, by the run each came from
         "_hooked_trigger",  # a webhook, if the caller proves its secret (below)
     }
 )

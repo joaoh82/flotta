@@ -1575,3 +1575,61 @@ def test_an_agents_tools_are_kept_in_the_order_made_and_are_its_own(store, box):
     assert [t.name for t in store.tools_of([box.id])] == ["Move it"]
     with pytest.raises(UnknownEntityError):
         store.add_tool("b-000000000000", spec, limit=2)
+
+
+# -- artifacts: what an agent published (FLOTTA-316) ---------------------------------
+
+
+def _artifact(store, box, *, name="index.html", data=b"\x00\xffpage", most=1_000, session="s-1"):
+    made = store.begin_artifact(
+        box.id,
+        title="A page",
+        name=name,
+        kind="html",
+        entry=name,
+        sha256=uuid.uuid4().hex,
+        files=[(name, len(data), "text/html")],
+        storage="database",
+        run_id=None,
+        session_id=session,
+        client_sees=True,
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+        max_org_bytes=most,
+    )
+    store.put_artifact_blob(made.id, box.org, name, data)
+    return made
+
+
+def test_an_artifact_is_kept_answered_once_and_cleared(store, box):
+    made = _artifact(store, box)
+    assert made.status == "uploading"
+    assert store.list_artifacts(org=box.org) == []
+    assert store.publish_artifact(made.id, approval=True).status == "waiting"
+    # Bytes come back as they went in, whatever the engine calls the column.
+    assert store.get_artifact_blob(made.id, "index.html") == b"\x00\xffpage"
+    assert [a.id for a in store.list_artifacts(org=box.org, waiting_only=True)] == [made.id]
+
+    now = datetime.now(UTC)
+    assert store.claim_artifact_notice(made.id, now=now)
+    assert not store.claim_artifact_notice(made.id, now=now)
+
+    answered = store.decide_artifact(made.id, approve=False, by="ana", note="bigger")
+    assert (answered.status, answered.note) == ("changes_requested", "bigger")
+    with pytest.raises(ValueError):
+        store.decide_artifact(made.id, approve=True, by="ana")
+
+    later = now + timedelta(days=2)
+    assert [a.id for a in store.artifacts_to_clear(now=later, unfinished_before=now)] == [made.id]
+    store.artifact_bytes_gone(made.id, now=later)
+    assert store.get_artifact_blob(made.id, "index.html") is None
+    assert store.get_artifact(made.id).status == "changes_requested"
+
+
+def test_one_artifact_of_a_name_waits_and_an_org_has_an_allowance(store, box):
+    first = _artifact(store, box)
+    store.publish_artifact(first.id, approval=True)
+    second = _artifact(store, box)
+    store.publish_artifact(second.id, approval=True)
+    assert store.get_artifact(first.id).status == "superseded"
+    with pytest.raises(ValueError):
+        _artifact(store, box, name="big.html", data=b"x" * 2_000)

@@ -107,6 +107,10 @@ Each item names where it lives in this repository.
   whether a merge has been deployed to production. (`src/flotta/pulls.py`)
 - **A screen, if you want one.** An agent can have a desktop and browser that a person can watch
   and take over, for a sign-in or a payment step. (`src/flotta/handoffs.py`, `fly/screen_tools.py`)
+- **Show what it made.** An agent publishes an image, a page or a document from its box
+  (`flotta-share`), and people see it in the conversation and can approve it or ask for changes,
+  with no path on a machine they cannot open. Pages are served sandboxed, from an origin of their
+  own. (`src/flotta/artifacts.py`, `src/flotta/preview.py`, [docs/DEPLOY.md](docs/DEPLOY.md) step 13)
 - **The fleet API as tools for an assistant.** `POST /mcp` on the control plane offers the fleet
   API as MCP tools to an assistant acting for a signed-in person: clients, agents, spend,
   budgets, runs, requests, pull requests, tools, the team and a client's record. A tool is a

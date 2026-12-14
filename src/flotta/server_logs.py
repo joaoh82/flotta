@@ -8,6 +8,9 @@ Fly kept it. So the door, the control plane and the gateway all run uvicorn with
 On the handlers rather than the loggers, because a logger's filter only sees
 what is logged on that logger itself, and uvicorn writes the WebSocket line on
 `uvicorn.error` and the request line on `uvicorn.access`.
+
+A preview link (FLOTTA-316) is a credential too, and it is in the path, because
+a page's own relative addresses have to keep it. It is hidden the same way.
 """
 
 from __future__ import annotations
@@ -17,15 +20,22 @@ import logging
 import re
 from typing import Any
 
+from flotta.auth import PREVIEW_LINK_PREFIX
+
 #: The logger the door's modules all write on (`door/app.py`, `turns.py`, `conversation.py`).
 DOOR_LOG = "flotta.door"
 
 #: A query parameter's value, after its name: up to the next `&`, space, quote or `#`.
 _VALUE = re.compile(r'([?&][^=&\s"#]*=)[^&\s"#]*')
 
+#: A preview link, wherever it is (`flotta.auth.PREVIEW_LINK_PREFIX`).
+_LINK = re.compile(rf"{PREVIEW_LINK_PREFIX}[\w.=-]+")
+
 
 def hide_query_values(text: str) -> str:
-    """`text` with every query value replaced, and the names left to read."""
+    """`text` with every query value and preview link replaced, and the names left to read."""
+    if PREVIEW_LINK_PREFIX in text:
+        text = _LINK.sub(f"{PREVIEW_LINK_PREFIX}…", text)
     return _VALUE.sub(r"\1…", text) if "?" in text else text
 
 

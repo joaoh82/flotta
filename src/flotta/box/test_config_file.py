@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from flotta.box import approvals, config_file, inference, rules, screen, skills
+from flotta.box import approvals, config_file, inference, path_guard, rules, screen, skills
 
 BOX = Path(config_file.__file__).resolve().parent
 NOTES = [["mcp_servers", "flotta-notes", {"url": "https://gw.example.test/mcp/notes"}]]
@@ -24,6 +24,7 @@ STEPS = {
     "skills": lambda home: skills.apply(home),
     "inference": lambda home: inference.apply(home, MODEL_ENV),
     "screen": lambda home: screen.apply(home, {"FLOTTA_SCREEN": "1"}),
+    "path_guard": lambda home: path_guard.apply(home),
 }
 
 
@@ -71,7 +72,7 @@ def test_a_boot_step_holds_the_lock_from_its_read_to_its_save(name, tmp_path, mo
 
 
 def test_every_step_the_entrypoint_runs_over_the_config_is_one_of_these():
-    """A fifth step that saved the file its own way would be the bug again."""
+    """Another step that saved the file its own way would be the bug again."""
     entrypoint = (BOX.parents[2] / "fly" / "box_entrypoint.sh").read_text(encoding="utf-8")
     for module in sorted(BOX.glob("*.py")):
         if module.name.startswith("test_") or module.name in ("config_file.py", "rules.py"):

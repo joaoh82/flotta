@@ -18,6 +18,8 @@ tells before sending, as `flotta.approval_mail` does:
   unreviewed past `PULL_GRACE_S` (here). Once per pull request.
 - `request.waiting`: work a client asked for waits on the agency's decision
   past `REQUEST_GRACE_S` (here). Once per request.
+- `artifact.waiting`: something an agent published for approval is undecided
+  past `ARTIFACT_GRACE_S` (here). Once per artifact.
 
 Budget alerts are not here: their email address and webhook live on the
 budgets page and go through `flotta.alerts`'s own queue. The settings page
@@ -55,7 +57,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flotta.mail import Mailer, Message, esc, layout, paragraph, quote
-from flotta.store import FleetStore, PullRequest, WorkRequest
+from flotta.store import Artifact, FleetStore, PullRequest, WorkRequest
 
 _log = logging.getLogger(__name__)
 
@@ -64,6 +66,9 @@ _log = logging.getLogger(__name__)
 PULL_GRACE_S = 10 * 60
 #: How long a request waits on the agency's decision before it is emailed.
 REQUEST_GRACE_S = 60
+#: How long something published for approval waits before the agency is emailed:
+#: the client reading the conversation often answers it inside this.
+ARTIFACT_GRACE_S = 10 * 60
 #: How often to look.
 SWEEP_S = 30.0
 
@@ -103,6 +108,12 @@ EVENTS: tuple[Event, ...] = (
         "A client asked an agent for work bigger than it may start on its own, "
         f"and nobody has approved or declined it after {_after(REQUEST_GRACE_S)}. "
         "Once per request.",
+    ),
+    Event(
+        "artifact.waiting",
+        "Something an agent made is waiting for approval",
+        "An agent published a picture, a page or a file and asked for an OK, and nobody has "
+        f"approved it or asked for changes after {_after(ARTIFACT_GRACE_S)}. Once for each.",
     ),
     Event(
         "approval.waiting",
@@ -303,6 +314,29 @@ def request_message(
     return Message(to=to, subject=subject, text=text, html=page, link=link, kind="request")
 
 
+def artifact_message(
+    to: str, artifact: Artifact, *, agent: str, client_name: str, app_url: str
+) -> Message:
+    """The email telling `to` that something an agent published waits for an OK."""
+    from flotta.artifacts import url_of
+
+    link = url_of(artifact.id, app_url)
+    subject = f"{agent} is waiting for approval: {artifact.title}"
+    first = f"{agent}, {client_name}'s agent, published something and asked for an OK."
+    text = "\n\n".join([first, artifact.title, f"Look at it and answer: {link}", _FOOTER])
+    page = layout(
+        title=subject,
+        eyebrow="Waiting for approval",
+        heading=f"{agent} is waiting for an approval",
+        preheader=first,
+        body=[paragraph(esc(first)), quote(esc(artifact.title))],
+        action=("Look at it", link),
+        note=f"{client_name}'s people may answer it too, if they can see it.",
+        footer=_FOOTER,
+    )
+    return Message(to=to, subject=subject, text=text, html=page, link=link, kind="artifact")
+
+
 # -- the sweeps --------------------------------------------------------------
 
 
@@ -407,6 +441,39 @@ def notify_requests(
     return told
 
 
+def notify_artifacts(
+    store: FleetStore,
+    *,
+    mailer: Mailer | None,
+    app_url: str,
+    now: datetime | None = None,
+    grace_s: int = ARTIFACT_GRACE_S,
+) -> int:
+    """One sweep: email each artifact undecided past the grace. Returns how many."""
+    if mailer is None:
+        return 0
+    moment = now or datetime.now(UTC)
+    told = 0
+    for artifact in store.artifacts_to_notify(older_than=moment - timedelta(seconds=grace_s)):
+        if not store.claim_artifact_notice(artifact.id, now=moment):
+            continue
+        if _tell(
+            store,
+            what="artifact",
+            thing_id=artifact.id,
+            org=artifact.org,
+            event="artifact.waiting",
+            mailer=mailer,
+            build=lambda to, agent, client, a=artifact: artifact_message(
+                to, a, agent=agent, client_name=client, app_url=app_url
+            ),
+            names=lambda a=artifact: _names(store, a.box_id, a.org, a.client),
+            release=store.release_artifact_notice,
+        ):
+            told += 1
+    return told
+
+
 async def run_notification_loop(
     store_factory: Callable[[], FleetStore],
     *,
@@ -415,12 +482,13 @@ async def run_notification_loop(
     interval_s: float = SWEEP_S,
     sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> None:
-    """Email waiting pull requests and requests until cancelled. A failed sweep is logged."""
+    """Email what waits on the agency until cancelled. A failed sweep is logged."""
 
     def sweep() -> None:
         with store_factory() as store:
             notify_pulls(store, mailer=mailer, app_url=app_url)
             notify_requests(store, mailer=mailer, app_url=app_url)
+            notify_artifacts(store, mailer=mailer, app_url=app_url)
 
     while True:
         try:

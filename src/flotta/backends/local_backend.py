@@ -51,6 +51,7 @@ from urllib.parse import urlsplit
 
 from flotta.backend import BackendError, BoxHandle, BoxSpec, ExecResult, MachineInfo, NotSupported
 from flotta.backends import standin
+from flotta.box.git_credential import BOX_TOKEN_ENV
 
 SCHEME = "local"
 HOME_ENV = "FLOTTA_LOCAL_HOME"
@@ -59,11 +60,11 @@ DEFAULT_HOME = Path("~/.flotta/local/boxes")
 #: check is repeated here because a path is the one place a `..` would matter.
 _NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 #: The only variables a stand-in reads, and so the only secrets written to its
-#: directory. A real box is also handed the fleet's model key and its own
-#: token; a stand-in calls no model and fetches nothing, so it gets neither.
-#: The model's *name* it does get: it says it, so a change of model can be seen
-#: to reach it (FLOTTA-85).
-_KEPT_SECRETS = (standin.USERNAME_ENV, standin.PASSWORD_ENV, standin.MODEL_ENV)
+#: directory. A real box is also handed the fleet's model key; a stand-in calls
+#: no model, so it gets none. The model's *name* it does get: it says it, so a
+#: change of model can be seen to reach it (FLOTTA-85). And its own token: it
+#: publishes what it makes as a real box does (`!share`, FLOTTA-316).
+_KEPT_SECRETS = (standin.USERNAME_ENV, standin.PASSWORD_ENV, standin.MODEL_ENV, BOX_TOKEN_ENV)
 #: What a stand-in inherits from whoever started it: enough to run Python.
 _INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
 #: What `uv sync` runs with: enough to find Python and its cache, and no secret.

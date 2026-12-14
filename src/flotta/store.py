@@ -1023,6 +1023,9 @@ PURGED_BY: dict[str, str] = {
             "architect_chats",
             "architect_messages",
             "architect_usage",
+            "artifact_blobs",
+            "artifact_files",
+            "artifacts",
             "boxes",
             "budget_events",
             "budgets",
@@ -1237,6 +1240,61 @@ class Handoff:
     run_session: str | None = None
     run_reply: str | None = None
     run_steps: dict[str, Any] | None = None
+
+
+#: How an artifact stands (FLOTTA-316): `uploading` until its bytes are kept;
+#: then `shared`, or `waiting` for a person's decision, which makes it
+#: `approved` or `changes_requested`. `superseded` is a waiting one the agent
+#: published again, and `expired` one nobody decided in time.
+ARTIFACT_STATUSES = frozenset(
+    {"uploading", "shared", "waiting", "approved", "changes_requested", "superseded", "expired"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Artifact:
+    """Something an agent published from its box for people to see (FLOTTA-316)."""
+
+    id: str
+    box_id: str
+    org: str
+    client: str
+    #: The run it was published in, when the agent was doing one.
+    run_id: str | None
+    #: The conversation it was published in, as Hermes names it.
+    session_id: str | None
+    #: Whether its client's people may see it. Not what an agent published in
+    #: the agency's own conversation with it (`flotta.artifacts.seen_by_client`).
+    client_sees: bool
+    title: str
+    #: The file's or folder's own name on the box, never its path.
+    name: str
+    #: `image`, `html`, `pdf` or `file`.
+    kind: str
+    #: The file a preview opens: a page's `index.html`, or the one file.
+    entry: str
+    size: int
+    sha256: str
+    status: str
+    note: str | None
+    decided_by: str | None
+    decided_at: str | None
+    created_at: str
+    expires_at: str
+    #: When its bytes were deleted, its row kept as history.
+    bytes_gone_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactFile:
+    """One file of an artifact, and where its bytes are (`flotta.artifact_storage`)."""
+
+    artifact_id: str
+    org: str
+    path: str
+    size: int
+    content_type: str
+    storage: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -3286,6 +3344,17 @@ class FleetStore:
                     f"org {org_id!r} still has {len(live)} agent(s) not torn down; "
                     "they are destroyed before anything of it is deleted"
                 )
+            # Bytes kept outside this database go first, by the sweep
+            # (`flotta.artifacts.delete_org_bytes`): their rows are the only
+            # record of where they are.
+            if self._conn.execute(
+                "SELECT 1 FROM artifact_files WHERE org_id = ? AND storage <> 'db' LIMIT 1",
+                (org_id,),
+            ).fetchone():
+                raise InvalidTransitionError(
+                    f"org {org_id!r} still has artifacts in object storage; "
+                    "they are deleted before their rows"
+                )
             boxes = "SELECT id FROM boxes WHERE org_id = ?"
             tasks = f"SELECT id FROM tasks WHERE org_id = ? OR box_id IN ({boxes})"
             workspaces = f"SELECT id FROM workspaces WHERE box_id IN ({boxes})"
@@ -3309,6 +3378,8 @@ class FleetStore:
             gone("budget_events", "org_id = ?", o)
             gone("trigger_fires", "trigger_id IN (SELECT id FROM triggers WHERE org_id = ?)", o)
             for table in ("run_approvals", "requests", "handoffs", "pull_requests", "mcp_calls"):
+                gone(table, "org_id = ?", o)
+            for table in ("artifact_blobs", "artifact_files", "artifacts"):
                 gone(table, "org_id = ?", o)
             gone("usage", "org_id = ?", o)
             gone("architect_usage", "org_id = ?", o)
@@ -11531,6 +11602,303 @@ class FleetStore:
         assert found is not None
         return found
 
+    # -- artifacts: what an agent shows people (FLOTTA-316) -----------------
+
+    def begin_artifact(
+        self,
+        box_id: str,
+        *,
+        title: str,
+        name: str,
+        kind: str,
+        entry: str,
+        sha256: str,
+        files: list[tuple[str, int, str]],
+        storage: str,
+        run_id: str | None,
+        session_id: str | None,
+        client_sees: bool,
+        expires_at: datetime,
+        max_org_bytes: int,
+        now: datetime | None = None,
+    ) -> Artifact:
+        """Record an artifact whose bytes are about to be kept, and hold its
+        place under the org's allowance: `files` is each `(path, size, type)`.
+
+        Its rows go in first, as `uploading`, so bytes are never anywhere a row
+        doesn't say: a control plane that dies part-way leaves something the
+        sweep can find (`artifacts_to_clear`). Raises `ValueError` when the
+        org's artifacts would pass `max_org_bytes`.
+        """
+        size = sum(f[1] for f in files)
+        artifact_id = f"art-{uuid.uuid4().hex}"
+        with self._conn.transaction(guard="artifacts"):
+            box = self._get_box_or_raise(box_id)
+            if box.status in BOX_TERMINAL:
+                raise UnknownEntityError(f"box {box_id!r} has been destroyed")
+            held = self._conn.execute(
+                "SELECT COALESCE(SUM(size), 0) AS n FROM artifacts "
+                "WHERE org_id = ? AND bytes_gone_at IS NULL",
+                (box.org,),
+            ).fetchone()["n"]
+            if int(held) + size > max_org_bytes:
+                mb = 1024 * 1024
+                raise ValueError(
+                    f"this agency's published files would pass its {max_org_bytes // mb} MB "
+                    f"({int(held) // mb} MB are kept now); one that is no longer needed has to "
+                    "be deleted from the agent's Artifacts tab first"
+                )
+            self._conn.execute(
+                "INSERT INTO artifacts (id, box_id, org_id, client_id, run_id, session_id, "
+                "client_sees, title, name, kind, entry, size, sha256, status, created_at, "
+                "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)",
+                (
+                    artifact_id,
+                    box.id,
+                    box.org,
+                    box.client,
+                    run_id,
+                    session_id,
+                    int(client_sees),
+                    title,
+                    name,
+                    kind,
+                    entry,
+                    size,
+                    sha256,
+                    _instant(now) if now else _utcnow(),
+                    _instant(expires_at),
+                ),
+            )
+            for path, length, content_type in files:
+                self._conn.execute(
+                    "INSERT INTO artifact_files (artifact_id, org_id, path, size, content_type, "
+                    "storage) VALUES (?, ?, ?, ?, ?, ?)",
+                    (artifact_id, box.org, path, length, content_type, storage),
+                )
+        return self._get_artifact_or_raise(artifact_id)
+
+    def put_artifact_blob(self, artifact_id: str, org: str, path: str, data: bytes) -> None:
+        self._conn.execute(
+            "INSERT INTO artifact_blobs (artifact_id, org_id, path, data) VALUES (?, ?, ?, ?)",
+            (artifact_id, org, path, data),
+        )
+
+    def get_artifact_blob(self, artifact_id: str, path: str) -> bytes | None:
+        row = self._conn.execute(
+            "SELECT data FROM artifact_blobs WHERE artifact_id = ? AND path = ?",
+            (artifact_id, path),
+        ).fetchone()
+        return bytes(row["data"]) if row else None
+
+    def delete_artifact_blobs(self, artifact_id: str) -> None:
+        self._conn.execute("DELETE FROM artifact_blobs WHERE artifact_id = ?", (artifact_id,))
+
+    def publish_artifact(self, artifact_id: str, *, approval: bool) -> Artifact:
+        """Its bytes are kept: people can see it, and with `approval` it waits
+        for one of them. An earlier one of the same name from the same
+        conversation still waiting is `superseded`: there is one thing to decide."""
+        with self._conn.transaction(guard="artifacts"):
+            current = self._get_artifact_or_raise(artifact_id)
+            if current.status != "uploading":
+                raise ValueError(f"this artifact is already {current.status}")
+            self._supersede(current)
+            self._conn.execute(
+                "UPDATE artifacts SET status = ? WHERE id = ?",
+                ("waiting" if approval else "shared", artifact_id),
+            )
+        return self._get_artifact_or_raise(artifact_id)
+
+    def _supersede(self, by: Artifact) -> None:
+        """Take down what `by` replaces. The caller holds the transaction."""
+        self._conn.execute(
+            "UPDATE artifacts SET status = 'superseded' WHERE box_id = ? AND name = ? "
+            "AND COALESCE(session_id, '') = ? AND status = 'waiting' AND id <> ?",
+            (by.box_id, by.name, by.session_id or "", by.id),
+        )
+
+    def same_artifact(
+        self, box_id: str, *, name: str, sha256: str, session_id: str | None, client_sees: bool
+    ) -> Artifact | None:
+        """What this agent already published that is this very thing, in the same
+        conversation and for the same people, while its bytes are still kept."""
+        row = self._conn.execute(
+            "SELECT * FROM artifacts WHERE box_id = ? AND name = ? AND sha256 = ? "
+            "AND COALESCE(session_id, '') = ? AND client_sees = ? AND bytes_gone_at IS NULL "
+            "AND status IN ('shared', 'waiting', 'approved', 'changes_requested') "
+            "ORDER BY created_at DESC, id LIMIT 1",
+            (box_id, name, sha256, session_id or "", int(client_sees)),
+        ).fetchone()
+        return _artifact_from_row(row) if row else None
+
+    def ask_artifact_approval(self, artifact_id: str) -> Artifact:
+        """A `shared` artifact now waits for a person. Any other is left as it stands."""
+        with self._conn.transaction(guard="artifacts"):
+            current = self._get_artifact_or_raise(artifact_id)
+            if current.status == "shared":
+                self._supersede(current)
+                self._conn.execute(
+                    "UPDATE artifacts SET status = 'waiting' WHERE id = ?", (artifact_id,)
+                )
+        return self._get_artifact_or_raise(artifact_id)
+
+    def get_artifact(self, artifact_id: str) -> Artifact | None:
+        row = self._conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
+        return _artifact_from_row(row) if row else None
+
+    def _get_artifact_or_raise(self, artifact_id: str) -> Artifact:
+        found = self.get_artifact(artifact_id)
+        if found is None:
+            raise UnknownEntityError(f"no artifact {artifact_id!r}")
+        return found
+
+    def artifact_files(self, artifact_id: str) -> list[ArtifactFile]:
+        rows = self._conn.execute(
+            "SELECT * FROM artifact_files WHERE artifact_id = ? ORDER BY path", (artifact_id,)
+        ).fetchall()
+        return [_artifact_file_from_row(r) for r in rows]
+
+    def artifact_file(self, artifact_id: str, path: str) -> ArtifactFile | None:
+        row = self._conn.execute(
+            "SELECT * FROM artifact_files WHERE artifact_id = ? AND path = ?", (artifact_id, path)
+        ).fetchone()
+        return _artifact_file_from_row(row) if row else None
+
+    def list_artifacts(
+        self,
+        *,
+        org: str,
+        client: str | None = None,
+        box: str | None = None,
+        waiting_only: bool = False,
+        for_client: bool = False,
+        limit: int = 200,
+    ) -> list[Artifact]:
+        """`org`'s artifacts, or one client's or one agent's, newest first; those
+        waiting for a decision, on agents that still exist, oldest first.
+        `for_client` leaves out what its client's people may not see."""
+        where, args = ["a.org_id = ?", "a.status <> 'uploading'"], [org]
+        if client is not None:
+            where.append("a.client_id = ?")
+            args.append(client)
+        if box is not None:
+            where.append("a.box_id = ?")
+            args.append(box)
+        if for_client:
+            where.append("a.client_sees = 1")
+        order = "a.created_at DESC, a.id"
+        if waiting_only:
+            where += ["a.status = 'waiting'", "b.status <> 'torn_down'"]
+            order = "a.created_at, a.id"
+        rows = self._conn.execute(
+            "SELECT a.* FROM artifacts a JOIN boxes b ON b.id = a.box_id "
+            f"WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?",
+            (*args, max(0, limit)),
+        ).fetchall()
+        return [_artifact_from_row(r) for r in rows]
+
+    def decide_artifact(
+        self,
+        artifact_id: str,
+        *,
+        approve: bool,
+        by: str,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> Artifact:
+        """A person's answer to a waiting artifact. Answered once: a second is refused."""
+        if note is not None and len(note) > REQUEST_NOTE_MAX:
+            raise ValueError(f"a note is at most {REQUEST_NOTE_MAX} characters")
+        with self._conn.transaction(guard="artifacts"):
+            current = self._get_artifact_or_raise(artifact_id)
+            if current.status != "waiting":
+                said = {
+                    "shared": "was shared to look at, not to approve",
+                    "changes_requested": "already had changes requested",
+                    "superseded": "was replaced by a newer one",
+                }.get(current.status, f"is already {current.status}")
+                raise ValueError(f"this {said}")
+            self._conn.execute(
+                "UPDATE artifacts SET status = ?, decided_by = ?, decided_at = ?, note = ? "
+                "WHERE id = ?",
+                (
+                    "approved" if approve else "changes_requested",
+                    by,
+                    _instant(now) if now else _utcnow(),
+                    (note or "").strip() or None,
+                    artifact_id,
+                ),
+            )
+        return self._get_artifact_or_raise(artifact_id)
+
+    def artifacts_to_clear(
+        self, *, now: datetime, unfinished_before: datetime, limit: int = 100
+    ) -> list[Artifact]:
+        """Artifacts whose bytes are due to go: past `expires_at`, or an upload
+        that never finished, begun before `unfinished_before`."""
+        rows = self._conn.execute(
+            "SELECT * FROM artifacts WHERE bytes_gone_at IS NULL AND (expires_at <= ? "
+            "OR (status = 'uploading' AND created_at <= ?)) ORDER BY created_at, id LIMIT ?",
+            (_instant(now), _instant(unfinished_before), max(0, limit)),
+        ).fetchall()
+        return [_artifact_from_row(r) for r in rows]
+
+    def artifacts_in_storage(self, org: str) -> list[Artifact]:
+        """`org`'s artifacts with bytes somewhere other than this database."""
+        rows = self._conn.execute(
+            "SELECT * FROM artifacts WHERE id IN (SELECT artifact_id FROM artifact_files "
+            "WHERE org_id = ? AND storage <> 'db') ORDER BY id",
+            (org,),
+        ).fetchall()
+        return [_artifact_from_row(r) for r in rows]
+
+    def artifact_bytes_gone(self, artifact_id: str, *, now: datetime | None = None) -> None:
+        """Its bytes are deleted: keep its row as history, and forget its files.
+        One nobody decided is `expired`; an unfinished upload leaves nothing."""
+        with self._conn.transaction(guard="artifacts"):
+            for table in ("artifact_blobs", "artifact_files"):
+                self._conn.execute(f"DELETE FROM {table} WHERE artifact_id = ?", (artifact_id,))
+            self._conn.execute(
+                "DELETE FROM artifacts WHERE id = ? AND status = 'uploading'", (artifact_id,)
+            )
+            self._conn.execute(
+                "UPDATE artifacts SET bytes_gone_at = ?, "
+                "status = CASE WHEN status = 'waiting' THEN 'expired' ELSE status END "
+                "WHERE id = ?",
+                (_instant(now) if now else _utcnow(), artifact_id),
+            )
+
+    def delete_artifact(self, artifact_id: str) -> None:
+        """Every row of it, for good. Its bytes outside this database go first."""
+        with self._conn.transaction(guard="artifacts"):
+            for table in ("artifact_blobs", "artifact_files"):
+                self._conn.execute(f"DELETE FROM {table} WHERE artifact_id = ?", (artifact_id,))
+            self._conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
+
+    def artifacts_to_notify(self, *, older_than: datetime) -> list[Artifact]:
+        """Artifacts waiting for a decision since before `older_than`, on agents
+        that still exist, whose agency has not been emailed, oldest first."""
+        rows = self._conn.execute(
+            "SELECT a.* FROM artifacts a JOIN boxes b ON b.id = a.box_id "
+            "WHERE a.status = 'waiting' AND a.notified_at IS NULL AND a.created_at <= ? "
+            "AND b.status <> 'torn_down' ORDER BY a.created_at, a.id",
+            (_instant(older_than),),
+        ).fetchall()
+        return [_artifact_from_row(r) for r in rows]
+
+    def claim_artifact_notice(self, artifact_id: str, *, now: datetime) -> bool:
+        """Mark `artifact_id` as emailed, if nobody has: True for the one caller who sends."""
+        taken = self._conn.execute(
+            "UPDATE artifacts SET notified_at = ? WHERE id = ? AND notified_at IS NULL "
+            "AND status = 'waiting' RETURNING id",
+            (_instant(now), artifact_id),
+        ).fetchone()
+        return taken is not None
+
+    def release_artifact_notice(self, artifact_id: str) -> None:
+        """The email could not be sent: the next sweep may try again."""
+        self._conn.execute("UPDATE artifacts SET notified_at = NULL WHERE id = ?", (artifact_id,))
+
     # -- handoffs: a person on the agent's screen (FLOTTA-213) -------------
 
     def file_handoff(
@@ -13113,6 +13481,42 @@ def _approval_from_row(row: db.Row) -> RunApproval:
         choice=row["choice"],
         answered_by=row["answered_by"],
         answered_at=row["answered_at"],
+    )
+
+
+def _artifact_from_row(row: db.Row) -> Artifact:
+    return Artifact(
+        id=row["id"],
+        box_id=row["box_id"],
+        org=row["org_id"],
+        client=row["client_id"],
+        run_id=row["run_id"],
+        session_id=row["session_id"],
+        client_sees=bool(row["client_sees"]),
+        title=row["title"],
+        name=row["name"],
+        kind=row["kind"],
+        entry=row["entry"],
+        size=int(row["size"]),
+        sha256=row["sha256"],
+        status=row["status"],
+        note=row["note"],
+        decided_by=row["decided_by"],
+        decided_at=row["decided_at"],
+        created_at=row["created_at"],
+        expires_at=row["expires_at"],
+        bytes_gone_at=row["bytes_gone_at"],
+    )
+
+
+def _artifact_file_from_row(row: db.Row) -> ArtifactFile:
+    return ArtifactFile(
+        artifact_id=row["artifact_id"],
+        org=row["org_id"],
+        path=row["path"],
+        size=int(row["size"]),
+        content_type=row["content_type"],
+        storage=row["storage"],
     )
 
 

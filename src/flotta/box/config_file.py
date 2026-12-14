@@ -1,7 +1,7 @@
 """How a boot step changes the agent's `config.yaml` (FLOTTA-253).
 
-Runs on the box. `box_entrypoint.sh` runs four steps over this file before
-Hermes starts (`approvals`, `skills`, `inference`, `screen`), and the control
+Runs on the box. `box_entrypoint.sh` runs five steps over this file before
+Hermes starts (`approvals`, `skills`, `inference`, `screen`, `path_guard`), and the control
 plane writes it too, over `exec`, with `flotta.box.rules` (an agent's rules and
 its MCP servers). Each of those reads the file, changes its own keys and saves
 the whole of it, so two at once need to take turns, and until this module the

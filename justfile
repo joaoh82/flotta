@@ -603,6 +603,9 @@ local control="8080" door="8081" gateway="8083" embed="8190":
     # A browser reaches this door as `ws://<agent>.localhost:<port>`, not TLS on 443.
     export FLOTTA_DOOR_URL="ws://localhost:{{door}}"
     export FLOTTA_CONTROL_URL="http://127.0.0.1:{{control}}"
+    # What agents publish is served under a name of its own, as it is deployed
+    # (FLOTTA-316): a browser resolves any `*.localhost` to this machine.
+    export FLOTTA_PREVIEW_URL="http://preview.localhost:{{control}}"
     # The fake upstream's one model, whatever .env names: the gateway refuses any other.
     export FLOTTA_GATEWAY_URL="http://127.0.0.1:{{gateway}}" FLOTTA_MODEL=fake/model
     CP= DOOR= GW= EMBED=

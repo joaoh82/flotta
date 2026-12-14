@@ -320,6 +320,8 @@ BOX_ROUTES = [
     ("PUT", "/api/boxes/{b}/request-policy", SCOPE_FLEET_WRITE, {"auto_level": 4}),
     ("POST", "/api/boxes/{b}/handoffs", SCOPE_BOX_PEER, {"why": "Sign in to their bank"}),
     ("GET", "/api/boxes/{b}/handoffs", SCOPE_FLEET_READ, None),
+    ("POST", "/api/boxes/{b}/artifacts", SCOPE_BOX_PEER, {"a": "file"}),
+    ("GET", "/api/boxes/{b}/artifacts", SCOPE_FLEET_READ, None),
 ]
 
 

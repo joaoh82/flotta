@@ -216,7 +216,7 @@ WORKDIR /workspace
 COPY pyproject.toml README.md /app/
 COPY src/ /app/src/
 RUN uv pip install --no-cache --python "$HERMES_VENV" -e /app \
-    && "$HERMES_VENV/bin/python" -c "import yaml, flotta.box.inference, flotta.box.approvals, flotta.box.skills, flotta.box.screen"
+    && "$HERMES_VENV/bin/python" -c "import yaml, flotta.box.inference, flotta.box.approvals, flotta.box.skills, flotta.box.screen, flotta.box.path_guard"
 
 COPY fly/box_entrypoint.sh /usr/local/bin/box_entrypoint.sh
 RUN chmod +x /usr/local/bin/box_entrypoint.sh
@@ -247,10 +247,12 @@ RUN chmod +x /usr/local/bin/gh \
     && test -x "$HERMES_VENV/bin/flotta-request" \
     && test -x "$HERMES_VENV/bin/flotta-handoff" \
     && test -x "$HERMES_VENV/bin/flotta-workdir" \
+    && test -x "$HERMES_VENV/bin/flotta-share" \
     && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-github-access/SKILL.md \
     && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-colleagues/SKILL.md \
     && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-requests/SKILL.md \
     && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-projects/SKILL.md \
+    && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-previews/SKILL.md \
     && test -f /app/src/flotta/box/hermes_skills/flotta/flotta-screen/SKILL.md
 
 # tini as PID 1 so a process the agent spawns and abandons is reaped rather
