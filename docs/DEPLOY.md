@@ -1421,17 +1421,20 @@ that teaches it and the guard are in the image.
 | Kept for | 90 days, then the files go and the row stays as history |
 | A signed link | 15 minutes |
 
-- **The guard.** When a reply names a file on the box by its path, the box
-  publishes the file and puts its address there instead, before the reply is
-  stored. Source code is left alone. It is a Hermes plugin (`flotta-previews`),
-  so an agency's own image has none.
+- **The guard.** When a reply names a file on the box by its path, the box tries
+  to publish the file and put its address there instead, before the reply is
+  stored. It is best effort: if the upload fails or takes too long, the reply
+  goes out with the path in it, and the box's log says so. Source code and pages
+  git tracks are left alone. It is a Hermes plugin (`flotta-previews`), so an
+  agency's own image has none.
 - **Who sees what.** The agency sees all its agents published. A client's people
   see what their own agents published to them, and not what one made in the
   agency's own conversation with it. Anyone else gets a 404.
 - **`--approve`** makes it wait for a person: `POST /api/artifacts/{id}/decision`
   with `{"approve": true}`, or false and a `note`. The answer is said in the
   conversation it was published in, as a `notice` run, and a wait of ten minutes
-  is emailed to the agency (`artifact.waiting`, in its notification settings).
+  is emailed to the agency unless it turned `artifact.waiting` off in its
+  notification settings.
 - **Closing an agency** and purging it deletes the rows and the bytes.
 
 ## What is not automated yet

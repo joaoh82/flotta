@@ -27,9 +27,11 @@ printed**: the person sees the picture, the page or the document right there in
 the conversation.
 
 - **A picture, a PDF, a document:** give the file. At most 25 MB.
-- **A web page:** give the folder that holds its `index.html`, or the page
-  itself and the files it loads are found for you. At most 50 MB and 500 files.
-  Publish the built page, never a whole project.
+- **A web page:** give a folder made for it, holding `index.html` and every
+  file the page needs: all of it is published. Given the `.html` file alone,
+  only the files its code names outright go with it, and one a script loads by
+  a name it builds is missed. At most 50 MB and 500 files. Publish the built
+  page, never a whole project.
 
 Say in words what you made and what to look at. A preview does not replace
 that.
