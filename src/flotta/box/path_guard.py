@@ -19,6 +19,11 @@ stores the reply (`transform_llm_output`, v0.22), so what the conversation keeps
 is what the person read, whichever way they read it. The door would be changing
 a frame it only relays, and the history would still hold the path.
 
+Only a turn's last message passes here. One said before a tool call has already
+been shown, and an agent asking for approval says the paths there and then asks
+(seen on staging, 2026-12-14, the first time a real model was asked). Nothing in
+Hermes can change that message, so `before_turn` tells the agent first.
+
 It is a Hermes plugin: this module's `register`, found through flotta's entry
 point and turned on at boot by `apply`, which adds it to `plugins.enabled`. An
 agency's own image (M17) has no Hermes, so nothing does this there.
@@ -75,6 +80,16 @@ _PATHS = re.compile(
     r"|\]\((?P<link>(?:file://)?(?:~/|/)[^)\n]+)\)"
     r"|(?<![\w/:.~\-\]`(])(?P<bare>(?:file://)?(?:~/|/)[^\s`\"'<>()\[\]{}*|]+)"
     r"|(?<=\()(?P<paren>(?:file://)?(?:~/|/)[^\s`\"'<>()\[\]{}*|]+)(?=[\s).,;:])"
+)
+
+#: What the agent is told with a person's message. The skill says the rest; a
+#: model that was never told why to open it did not.
+TOLD = (
+    "[From Flotta, not from the person: nobody you talk to can open a file on this box. To show "
+    "someone a picture, page or document you made, publish it with the `flotta-share` command "
+    "and send the address it prints, never a path. When they must approve it first, add "
+    "`--approve` and end your turn; do not ask with another tool. The `flotta-previews` skill "
+    "has the details.]"
 )
 
 Publish = Callable[[Path, str | None, float], dict[str, Any]]
@@ -136,7 +151,9 @@ def rewrite(
         path = shown_file(said, env)
         if path is None:
             return None
+        # A page's folder and its `index.html` are the same thing to look at.
         key = path.resolve()
+        key = key / "index.html" if key.is_dir() else key
         if key not in shared:
             left = deadline - clock()
             if left <= 1 or len(shared) >= MAX_SHARED:
@@ -160,7 +177,7 @@ def rewrite(
             return whole
         if match.group("link") is not None:
             return f"]({artifact['url']})"
-        name = str(artifact.get("name") or Path(said).name)
+        name = Path(said).name
         return f"`{name}`" if match.group("code") is not None else name + tail
 
     lines, fenced = [], False
@@ -170,7 +187,7 @@ def rewrite(
         elif fenced:
             artifact = artifact_for(line.strip()) if line.strip()[:1] in ("/", "~", "f") else None
             if artifact is not None:
-                line = str(artifact.get("name") or Path(line.strip()).name)
+                line = Path(line.strip()).name
         else:
             line = _PATHS.sub(replaced, line)
         lines.append(line)
@@ -190,8 +207,24 @@ def on_reply(response_text: str = "", session_id: str = "", **_: Any) -> str | N
         return None
 
 
+def before_turn(conversation_history: Any = None, **_: Any) -> dict[str, str] | None:
+    """Hermes's `pre_llm_call`: `TOLD`, unless the conversation already holds it.
+
+    Hermes sends it with the person's message, keeps it in `api_content` beside
+    the row, and shows it to nobody. Once is enough until a compaction drops it.
+    """
+    try:
+        for message in conversation_history or []:
+            if TOLD in str(message.get("api_content") or message.get("content") or ""):
+                return None
+    except Exception as exc:  # noqa: BLE001 - told twice is better than a failed turn
+        _log.warning("could not read the conversation: %s", type(exc).__name__)
+    return {"context": TOLD}
+
+
 def register(ctx: Any) -> None:
     """Hermes calls this when it loads the plugin."""
+    ctx.register_hook("pre_llm_call", before_turn)
     ctx.register_hook("transform_llm_output", on_reply)
 
 
