@@ -256,6 +256,34 @@ def test_it_stops_inside_hermes_own_limit(guard, site):
     assert path_guard.BUDGET_S < 30
 
 
+def test_a_folder_and_its_index_are_one_thing_to_look_at(guard, site):
+    said = guard(f"A pasta `{site}` tem tudo: abra `{site}/index.html`.")
+    assert said.count("/artifacts/") == 1
+    assert f"`{site.name}`" in said and "`index.html`" in said and str(site) not in said
+
+
+def test_the_agent_is_told_once_until_the_conversation_forgets():
+    """On staging a real model named its paths mid-turn, then asked with a tool."""
+    told = path_guard.before_turn(session_id="s", user_message="oi", conversation_history=[])
+    assert told == {"context": path_guard.TOLD}
+    assert "flotta-share" in path_guard.TOLD and "--approve" in path_guard.TOLD
+    kept = {"role": "user", "content": "oi", "api_content": f"oi\n\n{path_guard.TOLD}"}
+    assert path_guard.before_turn(conversation_history=[kept, {"role": "assistant"}]) is None
+    parts = [{"type": "text", "text": "oi"}, {"type": "text", "text": path_guard.TOLD}]
+    assert path_guard.before_turn(conversation_history=[{"content": parts}]) is None
+    assert path_guard.before_turn(conversation_history=[{"content": "a summary"}]) is not None
+    assert path_guard.before_turn(conversation_history=["not a message"]) is not None
+
+
+def test_both_hooks_are_registered():
+    hooks = {}
+    path_guard.register(type("Ctx", (), {"register_hook": lambda _, n, f: hooks.update({n: f})})())
+    assert hooks == {
+        "pre_llm_call": path_guard.before_turn,
+        "transform_llm_output": path_guard.on_reply,
+    }
+
+
 def test_the_hook_never_raises(monkeypatch):
     monkeypatch.setattr(path_guard, "rewrite", lambda *a, **k: 1 / 0)
     assert path_guard.on_reply(response_text="x", session_id="s", model="m", turn_id="t") is None
