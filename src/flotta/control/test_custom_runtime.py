@@ -395,9 +395,14 @@ def test_the_fleets_hermes_update_passes_it_by(fleet, machine, own, monkeypatch)
         # The operator's own agent, which a rollout tries the image on first.
         mine = store.create_box("mine")
         store.update_box_status(mine.id, "running", endpoint="fly://flotta-mine/m1")
+    import flotta.control.app as control
+
     with _api(fleet) as api:
         assert api.post("/api/hermes/update", json={}, headers=OPERATOR).status_code == 202
-        _finish()
+        # `_finish` gives a thread five seconds, which a loaded runner has
+        # overrun here; the build thread ends on its own, so wait for it.
+        for worker in list(control._provisioning):
+            worker.join(timeout=60)
         (rollout,) = api.get("/api/rollouts", headers=OPERATOR).json()["rollouts"]
     with FleetStore(fleet) as store:
         hermes = {b.id for b in store.list_boxes() if b.runtime == "hermes"}
