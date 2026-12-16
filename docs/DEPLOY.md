@@ -1440,6 +1440,54 @@ that teaches it and the guard are in the image.
   notification settings.
 - **Closing an agency** and purging it deletes the rows and the bytes.
 
+## Step 14 — Upgrading agents (FLOTTA-319)
+
+An upgrade moves an agent onto a new image and keeps its memory. It is a
+request, never a restart: the control plane applies it the next time the agent
+is asleep, so nobody talking to it is cut off.
+
+```bash
+flotta upgrade eng-a             # queue it and follow it; exit 1 only if it was moved back or failed
+flotta upgrade eng-a --no-wait   # queue it and return
+```
+
+Applying one, from the reconcile loop:
+
+1. A snapshot of its volume (`flyctl volumes snapshots create`).
+2. The new image (`flyctl machine update --skip-start`), read back from the
+   machine whatever flyctl answered.
+3. Booted, and checked by `flotta.box.selfcheck`: Hermes serves, its
+   conversations and memory read back, the gateway resumes its newest
+   conversation. No model is called.
+4. Back to sleep. If the check failed it is moved back onto the image it ran
+   before, which is checked to serve; the request ends `rolled_back` with the
+   reason. If even that fails it ends `failed` and names the snapshot to
+   restore its volume from.
+
+An agent that is awake waits, and HQ says since when. One that never sleeps
+waits for as long as it is awake: nothing forces it. Cancel a queued request
+from HQ or with `DELETE /api/boxes/{id}/upgrade`.
+
+**Every agent** is a rollout: HQ → Fleet → "Move every agent onto the fleet's
+image", or a Hermes update, which ends in one. Your own agents (the default
+org) are upgraded first; the agencies' wait until every one of yours has
+passed, and one that does not pass stops the rollout. With no agent of your
+own there is nothing to try it on, and the rollout is refused.
+
+**Staging first, on production.** Set on the production control plane only:
+
+```
+FLOTTA_IMAGES_STAGED_IN=joaoh82/flotta
+```
+
+An image is then accepted only if its tag says which commit and Hermes it was
+built from (`f<commit>-h<hermes>-<time>`, which `just fly-up` and HQ's builds
+set), that commit's `staging` status is `success`, and its Hermes is the one
+this control plane pins. `$FLOTTA_GITHUB_TOKEN` is used to ask GitHub when it
+is set. Staging's own check (`scripts/staging_check.py`) upgrades its test
+agent onto the image each commit builds, which is how a commit earns that
+status.
+
 ## What is not automated yet
 
 Everything above should be a recipe. In rough order of how much each would

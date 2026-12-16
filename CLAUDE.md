@@ -387,13 +387,37 @@ conventions, and the sharp edges below.
   lease keeps a running agent out of the sweep **until `SCREEN_HOLD_CAP_S` (4 h)
   of no activity at all**, then it sleeps and `screen_hold_lapsed` is written,
   which disarms that lease until the screen changes hands again. While held,
-  sleep, upgrade, model, size, screen, connection, gateway and identity answer
+  sleep, model, size, screen, connection, gateway and identity answer
   409 naming who and since when. `?force=true` is the operator's or the org
   owner's (the agent can write `lease.json` itself, an accepted residual risk);
   `screen_hold_forced` is written only once the verb went ahead, and ends the
-  hold. "Update agents" passes such an agent by with `upgrade_skipped`, listed
-  on its build as `skipped`. Skips, forces and lapses are `NOT_ACTIVITY`: they
-  move neither the idle clock nor the cap.
+  hold. An upgrade is not refused: it is a request applied only while the agent
+  sleeps (FLOTTA-319), and a held screen keeps it awake, so the request waits.
+  Forces and lapses are `NOT_ACTIVITY`: they move neither the idle clock nor
+  the cap.
+- **An upgrade is a request, applied only while the agent sleeps (FLOTTA-319,
+  migration 59, `src/flotta/upgrades.py`).** `POST /api/boxes/{id}/upgrade`
+  answers 202 with the agent's open request (`upgrades`); asking again is the
+  same request, another image replaces one still queued, and one being applied
+  is a 409. The reconcile loop starts a queued request only for a `stopped`
+  row whose machine is stopped or suspended, on a thread, at most two at once:
+  snapshot the volume, re-image, boot and run `box/selfcheck.py` over exec
+  (Hermes serves, `state.db` and memories read back, the gateway resumes the
+  newest conversation; no model call), put it back to sleep; a failed check
+  moves it back onto `previous_image` (`rolled_back`), and if that fails too it
+  is `failed`, naming the snapshot. The outcome is read from the machine after
+  a substrate error, never from flyctl's exit code (FLOTTA-177). **One change to
+  a machine at a time:** `provision.machine_change` is a lease (`box_leases`)
+  taken by every verb that changes a machine; a second answers `MachineBusy`
+  (409; 503 on `/wake`, which waits up to `WAKE_LEASE_WAIT_S` first). A request
+  stranded by a restart is retried up to `MAX_ATTEMPTS`. A **rollout**
+  (`/api/rollouts`, and what `/api/hermes/update` ends in) queues every agent,
+  the default org's first; the others wait (`waiting = "canary"`) until those
+  pass, and one that does not pass stops it. **Staging first:**
+  `$FLOTTA_IMAGES_STAGED_IN` (production only) accepts only an image whose tag
+  names its commit and Hermes (`box/image.image_label`, set by `fly-up` and
+  `images.build_box_image`), whose commit has a green `staging` status, and
+  whose Hermes is the pin.
 - **"Needs you on the screen" is a handoff, and a run waits for one parked (FLOTTA-213,
   migration 36).** Hermes has no pause-for-a-person tool, so an agent with a
   screen runs `flotta-handoff "<why>" [--url]` (the `flotta-screen` skill, offered

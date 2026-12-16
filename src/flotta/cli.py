@@ -685,104 +685,8 @@ def _operated_ref(box_id: str) -> str:
     return quote(box_id, safe="")
 
 
-def _newest_event_id(box_id: str) -> int | None:
-    """The id of the box's newest event: 0 for an empty timeline, None if unreadable.
-
-    The two must not be the same answer. An outcome is "this attempt's" only
-    when it is newer than the real newest id from before the attempt; a read
-    that failed and came back as 0 would make every past `reimaged` or
-    `upgrade_failed` look newer, and a box whose last upgrade landed would
-    report this one as landed too (FLOTTA-176 review).
-    """
-    from flotta.auth import SCOPE_FLEET_READ
-
-    try:
-        body = control_request("GET", f"/api/boxes/{box_id}/events", scopes=(SCOPE_FLEET_READ,))
-    except Exception:  # noqa: BLE001 - the caller decides what no marker means
-        return None
-    events = (body or {}).get("events") or []
-    return max((int(e.get("id") or 0) for e in events), default=0)
-
-
-#: The events `upgrade_box` writes when an upgrade ends, one way or the other.
-UPGRADE_OUTCOMES = ("reimaged", "upgrade_failed")
-#: How often `flotta upgrade` asks the timeline how a background upgrade went.
+#: How often `flotta upgrade` asks how its request is going.
 UPGRADE_POLL_S = 3.0
-
-
-def _upgrade_outcome(box_id: str, since: int) -> dict[str, Any] | None:
-    """The `reimaged` or `upgrade_failed` event newer than `since`, if any.
-
-    Both are written by `upgrade_box` only once the substrate call returns, so
-    an event newer than the marker is this attempt's answer — and the only one
-    there is when the control plane re-images on a thread and replies `202`
-    before it knows.
-    """
-    from flotta.auth import SCOPE_FLEET_READ
-
-    try:
-        body = control_request("GET", f"/api/boxes/{box_id}/events", scopes=(SCOPE_FLEET_READ,))
-    except Exception:  # noqa: BLE001 - an unreadable timeline is "no answer yet"
-        return None
-    for event in reversed((body or {}).get("events") or []):
-        if event.get("type") in UPGRADE_OUTCOMES and int(event.get("id") or 0) > since:
-            return event
-    return None
-
-
-def _upgrade_landed(box_id: str, since: int) -> dict[str, Any] | None:
-    """The `reimaged` event this attempt produced, if the work happened anyway.
-
-    A request that dies in transit says nothing about whether the work
-    completed. `POST /api/boxes` proved that the expensive way: a proxy
-    answered `502 Application failed to respond` at 60s while the provision
-    carried on, so the caller was told it had failed and a machine appeared.
-
-    The event log settles it. `upgrade_box` writes `reimaged` only after the
-    substrate call returns, so an event newer than the marker means the upgrade
-    landed and the connection is what broke.
-    """
-    event = _upgrade_outcome(box_id, since)
-    if event is None or event.get("type") != "reimaged":
-        return None
-    return event.get("payload") or {}
-
-
-def _machine_image(box_id: str) -> tuple[str | None, str | None]:
-    """What the box's machine runs and what the fleet builds, as the substrate says.
-
-    Best-effort: `(None, None)` whenever either cannot be read. Asked before an
-    upgrade because the control plane re-images on a thread, and that thread
-    finds "already on this image" without writing anything — so a caller
-    waiting on the timeline for an agent that is already current would wait
-    for an event that never comes.
-    """
-    from flotta.auth import SCOPE_FLEET_READ
-
-    try:
-        body = control_request("GET", f"/api/boxes/{box_id}/machine", scopes=(SCOPE_FLEET_READ,))
-    except Exception:  # noqa: BLE001 - the upgrade itself still decides
-        return None, None
-    body = body or {}
-    machine = body.get("machine") or {}
-    image = machine.get("image") if isinstance(machine, dict) else None
-    fleet = body.get("fleet_image")
-    return (
-        image if isinstance(image, str) and image else None,
-        fleet if isinstance(fleet, str) and fleet else None,
-    )
-
-
-def _await_upgrade(box_id: str, since: int, timeout_s: float) -> dict[str, Any] | None:
-    """Poll the timeline until this upgrade's outcome is written, or `None` at the deadline."""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        event = _upgrade_outcome(box_id, since)
-        if event is not None:
-            return event
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(UPGRADE_POLL_S)
 
 
 def _fail(exc: Exception, code: int = 1):
@@ -2150,6 +2054,37 @@ def screen(
         emit(result, said(result, box.name, accepted=False), as_json=as_json)
 
 
+UPGRADE_OPEN = ("queued", "snapshotting", "applying", "verifying", "rolling_back")
+
+
+def _follow_upgrade(
+    ref: str, upgrade_id: str, timeout_s: int, *, scopes: tuple[str, ...]
+) -> dict[str, Any]:
+    """Poll the agent's upgrade until request `upgrade_id` finishes or time runs out."""
+    deadline = time.monotonic() + timeout_s
+    seen: dict[str, Any] = {"id": upgrade_id, "state": "queued"}
+    while True:
+        try:
+            view = control_request("GET", f"/api/boxes/{ref}/upgrade", scopes=scopes)
+        except ControlPlaneError:
+            view = {}
+        for key in ("open", "last"):
+            found = view.get(key) or {}
+            if found.get("id") == upgrade_id:
+                seen = found
+        if seen.get("state") not in (
+            "queued",
+            "snapshotting",
+            "applying",
+            "verifying",
+            "rolling_back",
+        ):
+            return seen
+        if time.monotonic() >= deadline:
+            return seen
+        time.sleep(UPGRADE_POLL_S)
+
+
 @app.command()
 def upgrade(
     box_id: str = typer.Argument(..., help="Box id or name"),
@@ -2179,125 +2114,72 @@ def upgrade(
     without this once — which made the command unusable against every fleet
     that actually exists.
 
-    The control plane re-images on a thread and answers `202` before it knows
-    how it went, so this waits on the agent's timeline for `reimaged` or
-    `upgrade_failed` and reports that. It once printed `(unknown) -> <image>`
-    for the `202` itself, and an upgrade Fly refused with a 408 read exactly
-    like one that landed. Exit 1 when it failed or no outcome arrived in
-    `--timeout-s`; `--no-wait` says only that it started.
+    Against a deployed fleet this is a **request** (FLOTTA-319): the control
+    plane applies it once the agent is asleep, checks the agent on the new
+    image and moves it back if the check fails. Asking again is the same
+    request. This follows the request and says how it ended: exit 1 when it
+    was rolled back or failed; exit 0 when it is still waiting for the agent
+    to sleep after `--timeout-s`, since waiting is what it is meant to do.
+    `--no-wait` says only that it is queued.
     """
-    from flotta.auth import SCOPE_FLEET_WRITE
+    from flotta.auth import SCOPE_FLEET_READ, SCOPE_FLEET_WRITE
 
     if control_url():
-        from flotta.provision import _same_image
-
-        # Not `_remote_box`: see `_operated_ref`. The timeline's route finds the
-        # box by name or id too.
         ref = _operated_ref(box_id)
-        # What the timeline said before the attempt, so a request that dies in
-        # transit can still be answered truthfully. See `_upgrade_landed`.
-        before_events = _newest_event_id(ref)
-        if before_events is None and wait:
-            # Without a marker no outcome on the timeline can be told apart
-            # from an earlier upgrade's, so a wait could only guess. Refused
-            # before anything is sent, so there is nothing half-done to explain.
-            typer.secho(
-                f"{box_id}  could not read its timeline, so this upgrade's outcome could "
-                "not be told apart from an earlier one's. Nothing was sent. Try again, "
-                "or pass --no-wait to start it without waiting.",
-                fg=typer.colors.RED,
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        current, fleet_image = _machine_image(ref)
-        wanted = image or fleet_image
-        if current and wanted and _same_image(current, wanted):
-            # Answered here because the background thread answers it with
-            # silence: no event, so a wait would only ever time out.
-            emit(
-                {"box_id": box_id, "image": wanted, "already_current": True},
-                f"{box_id}  already on {wanted}",
-                as_json=as_json,
-            )
-            return
         try:
             body = control_request(
                 "POST",
                 f"/api/boxes/{ref}/upgrade",
                 scopes=(SCOPE_FLEET_WRITE,),
                 body={"image": image} if image else {},
-                # `flyctl machine update` waits up to 300s; 30 would report a
-                # timeout on an upgrade that was going fine.
-                timeout_s=300.0,
+                timeout_s=60.0,
             )
         except ControlPlaneError as exc:
-            # A proxy in front of the control plane cut `POST /api/boxes` at 60s
-            # once already, answering 502 while the work carried on. Rather than
-            # repeat that lie, ask the box what happened: the `reimaged` event
-            # is written on success, so the timeline is the ground truth and a
-            # dropped connection does not have to mean a failed upgrade.
-            # No marker, no recovery: the original error is the honest answer.
-            landed = None if before_events is None else _upgrade_landed(ref, before_events)
-            if landed is None:
-                raise _fail(exc) from exc
-            emit(
-                {"box_id": box_id, "image": landed.get("to"), "recovered": True},
-                f"{box_id}  the request did not come back ({exc}), but the "
-                f"upgrade landed: now on {landed.get('to')}",
-                as_json=as_json,
-            )
-            return
-
-        if body.get("already_current"):
-            emit(body, f"{box_id}  already on {body['image']}", as_json=as_json)
-            return
-        if not body.get("started"):
-            # A control plane that upgraded before answering.
+            # Asking again is safe: the same image is the same request.
+            raise _fail(exc) from exc
+        asked = body.get("upgrade") or {}
+        if not wait or not asked.get("id"):
             emit(
                 body,
-                f"{box_id}  {body.get('previous_image') or '(unknown)'} -> {body['image']}",
-                as_json=as_json,
-            )
-            return
-        if not wait:
-            emit(
-                {**body, "outcome": "started"},
-                f"{box_id}  upgrade to {body['image']} started; its timeline will say how it went",
+                f"{box_id}  upgrade to {body.get('image')} queued; it is applied while the "
+                "agent sleeps. `flotta upgrade` again follows it.",
                 as_json=as_json,
             )
             return
         if not as_json:
             typer.secho(
-                f"{box_id}  upgrading to {body['image']} — waiting for it to land",
+                f"{box_id}  upgrade to {body.get('image')} queued — following it",
                 fg=typer.colors.BRIGHT_BLACK,
                 err=True,
             )
-        # `before_events` is a real marker here: waiting without one was refused above.
-        event = _await_upgrade(ref, before_events, timeout_s)
-        if event is None:
-            typer.secho(
-                f"{box_id}  no outcome after {timeout_s}s. The upgrade may still be "
-                "under way, and its timeline will record `reimaged` or `upgrade_failed`; "
-                "or it was already on that image, which records nothing.",
-                fg=typer.colors.YELLOW,
-                err=True,
+        outcome = _follow_upgrade(ref, asked["id"], timeout_s, scopes=(SCOPE_FLEET_READ,))
+        state = outcome.get("state")
+        if state == "done":
+            was = outcome.get("previous_image") or "(unknown)"
+            emit(
+                outcome,
+                f"{box_id}  {was} -> {outcome.get('image')}"
+                + (f"  ({outcome['detail']})" if outcome.get("detail") else ""),
+                as_json=as_json,
             )
+            return
+        if state in ("rolled_back", "failed", "canceled", "superseded"):
+            if as_json:
+                emit(outcome, "", as_json=True)
+            else:
+                typer.secho(
+                    f"{box_id}  upgrade {state.replace('_', ' ')}: "
+                    f"{outcome.get('error') or outcome.get('detail') or 'no reason recorded'}",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
             raise typer.Exit(code=1)
-        payload = event.get("payload") or {}
-        if event.get("type") == "upgrade_failed":
-            # The payload's `from` is what it still runs: the upgrade changes
-            # nothing when it fails, and that is the way back.
-            typer.secho(
-                f"{box_id}  upgrade failed: {payload.get('error') or 'no reason recorded'}. "
-                f"It still runs {payload.get('from') or current or '(unknown)'}.",
-                fg=typer.colors.RED,
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        landed = payload.get("to") or body["image"]
+        waiting = outcome.get("waiting")
         emit(
-            {"box_id": box_id, "image": landed, "previous_image": payload.get("from") or current},
-            f"{box_id}  {payload.get('from') or current or '(unknown)'} -> {landed}",
+            outcome,
+            f"{box_id}  still {state}"
+            + (f", waiting ({waiting}) since {outcome.get('waiting_since')}" if waiting else "")
+            + ". It is applied once the agent sleeps.",
             as_json=as_json,
         )
         return

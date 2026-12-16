@@ -20,6 +20,11 @@ production (`promote.yml`) refuses a commit this did not pass.
 5. A schedule: the test agent's daily schedule fired in the last 26 hours and
    its run finished. A schedule cannot be made to fire on demand, so this
    reads the one that already did.
+6. An upgrade (FLOTTA-319): the test agent is put to sleep and moved onto the
+   image this commit built, the way production moves a client's agent: a
+   snapshot, the new image, the agent's own check, and asleep again. A commit
+   whose image would be rolled back on a client's agent does not pass. Last,
+   because it leaves the agent asleep.
 
 It needs `$FLOTTA_TOKEN`: the check's own token, for the test agent's client
 only, with `fleet:read`, `fleet:write` (to start a run) and `box:chat`, signed by
@@ -169,6 +174,35 @@ def a_schedule_fired(http: httpx.Client) -> None:
     _ok(f"schedule fired at {newest['created_at']} and its run {newest['id']} is done")
 
 
+def an_upgrade(http: httpx.Client) -> None:
+    asked = http.post(f"/api/boxes/{AGENT}/upgrade", json={})
+    if asked.status_code != 202:
+        _fail(f"upgrade: {asked.status_code} {asked.text[:300]}")
+    upgrade = asked.json()["upgrade"]
+    if upgrade["state"] == "done":
+        _ok(f"upgrade: {AGENT} already on {upgrade['image']}")
+        return
+    # Applied only while the agent sleeps, and it has just answered a run.
+    slept = http.post(f"/api/boxes/{AGENT}/sleep")
+    if slept.status_code >= 400 and slept.status_code != 409:
+        _fail(f"putting {AGENT} to sleep: {slept.status_code} {slept.text[:300]}")
+
+    def check():
+        view = http.get(f"/api/boxes/{AGENT}/upgrade").json()
+        for found in (view.get("open"), view.get("last")):
+            if found and found["id"] == upgrade["id"]:
+                if not found["open"]:
+                    return found, found["state"]
+                return None, f"{found['state']} (waiting: {found.get('waiting') or '-'})"
+        return None, "the request is not the agent's any more"
+
+    # A sweep a minute, then a boot and the agent's own check: minutes, not seconds.
+    ended = _until("the test agent's upgrade", check, timeout_s=900, every_s=20)
+    if ended["state"] != "done":
+        _fail(f"upgrade {ended['state']}: {ended.get('error') or ended.get('detail')}")
+    _ok(f"upgrade: {AGENT} moved onto {ended['image']} and passed its own check")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         sys.exit("usage: staging_check.py <commit>")
@@ -188,6 +222,7 @@ def main(argv: list[str]) -> int:
     with httpx.Client(base_url=control, headers=headers, timeout=60) as http:
         a_run(http)
         a_schedule_fired(http)
+        an_upgrade(http)
     print("staging check passed", flush=True)
     return 0
 

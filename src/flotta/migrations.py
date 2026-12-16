@@ -1112,6 +1112,82 @@ def _knowledge(postgres: bool) -> tuple[str, ...]:
     )
 
 
+def _upgrades() -> tuple[str, ...]:
+    """Upgrades as requests the control plane applies, not threads (FLOTTA-319).
+
+    `upgrades` is one request to move one agent onto one image. It is applied
+    by the reconcile loop, and only while the agent sleeps (`flotta.upgrades`),
+    so a request outlives the control plane that took it. `state` is where it
+    is: `queued` (with `waiting` saying why it has not started: `awake`,
+    `screen_held`, `canary`, `busy`), then `snapshotting`, `applying`,
+    `verifying` and `rolling_back`, and finally `done`, `rolled_back`,
+    `failed`, `canceled` or `superseded`. `previous_image` is what the agent ran
+    before, which is the way back; `snapshot_id` the volume snapshot taken
+    before anything changed.
+
+    `rollouts` is "every agent onto this image": its requests carry its id,
+    and the operator's own agents (`canary`) go first. The rest wait until
+    those pass, and one that does not pass stops it.
+
+    `box_leases` is who is changing an agent's machine right now. Fly refuses
+    a second machine update while one runs, and nothing else stopped two
+    (FLOTTA-319: an upgrade and a repair clicked together). A lease ends at
+    `expires_at`, so a control plane that died holding one does not hold it
+    for ever.
+    """
+    return (
+        """
+        CREATE TABLE upgrades (
+            id             TEXT PRIMARY KEY,
+            box_id         TEXT NOT NULL REFERENCES boxes(id),
+            org_id         TEXT NOT NULL,
+            image          TEXT NOT NULL,
+            previous_image TEXT,
+            reason         TEXT NOT NULL,
+            requested_by   TEXT,
+            rollout_id     TEXT,
+            canary         INTEGER NOT NULL DEFAULT 0,
+            state          TEXT NOT NULL,
+            waiting        TEXT,
+            waiting_since  TEXT,
+            attempts       INTEGER NOT NULL DEFAULT 0,
+            snapshot_id    TEXT,
+            detail         TEXT,
+            error          TEXT,
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            started_at     TEXT,
+            finished_at    TEXT
+        )
+        """,
+        "CREATE INDEX upgrades_box ON upgrades (box_id, created_at)",
+        "CREATE INDEX upgrades_state ON upgrades (state)",
+        "CREATE INDEX upgrades_rollout ON upgrades (rollout_id)",
+        """
+        CREATE TABLE rollouts (
+            id           TEXT PRIMARY KEY,
+            image        TEXT NOT NULL,
+            hermes_ref   TEXT,
+            build_id     TEXT,
+            state        TEXT NOT NULL,
+            requested_by TEXT,
+            error        TEXT,
+            created_at   TEXT NOT NULL,
+            finished_at  TEXT
+        )
+        """,
+        """
+        CREATE TABLE box_leases (
+            box_id      TEXT PRIMARY KEY,
+            holder      TEXT NOT NULL,
+            what        TEXT NOT NULL,
+            acquired_at TEXT NOT NULL,
+            expires_at  TEXT NOT NULL
+        )
+        """,
+    )
+
+
 #: Every migration, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
@@ -2011,6 +2087,13 @@ MIGRATIONS: tuple[Migration, ...] = (
         # Every row carries `org_id`, so closing an org deletes all three.
         _artifacts(postgres=False),
         postgres=_artifacts(postgres=True),
+    ),
+    Migration(
+        59,
+        "upgrades as requests applied while an agent sleeps, rollouts, and machine leases",
+        # FLOTTA-319 (`flotta.upgrades`): an upgrade was a thread that re-imaged
+        # at once, awake or not, and nothing stopped two changes to one machine.
+        _upgrades(),
     ),
 )
 

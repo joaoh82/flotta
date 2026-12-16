@@ -81,8 +81,18 @@ def substrate(monkeypatch):
     monkeypatch.setattr(provision, "repair_connection", repair_connection)
     monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
     monkeypatch.setenv("FLOTTA_SIGNING_KEY", KEY)
+    # What an upgrade request moves an agent onto when it names nothing.
+    monkeypatch.setenv("FLOTTA_FLY_IMAGE", FLEET_IMAGE)
     monkeypatch.setattr(backend_mod, "backend_for", lambda endpoint: Fake())
     return calls
+
+
+FLEET_IMAGE = "registry/x:fleet"
+
+
+def _asked(api, ref, headers):
+    """The agent's open upgrade request, as the console reads it."""
+    return api.get(f"/api/boxes/{ref}/upgrade", headers=headers).json()["open"]
 
 
 def _token(**claims):
@@ -115,12 +125,14 @@ ROUTES = (
 @pytest.mark.parametrize(("method", "path", "body"), ROUTES)
 def test_the_operator_reaches_an_agency_agent(api, substrate, method, path, body):
     response = api.request(method, path, json=body, headers=OPERATOR)
-    assert response.status_code == 200, response.text
+    # An upgrade is a request now (FLOTTA-319), answered 202.
+    assert response.status_code in (200, 202), response.text
 
 
 def test_the_operator_upgrades_an_agency_agent_onto_the_fleet_image(api, substrate):
-    assert api.post(f"/api/boxes/{AGENCY_BOX}/upgrade", headers=OPERATOR).status_code == 200
-    assert substrate == [("upgrade", None)]
+    assert api.post(f"/api/boxes/{AGENCY_BOX}/upgrade", headers=OPERATOR).status_code == 202
+    assert _asked(api, AGENCY_BOX, OPERATOR)["image"] == FLEET_IMAGE
+    assert substrate == [], "queued, and applied while the agent sleeps"
 
 
 @pytest.mark.parametrize(("method", "path", "body"), ROUTES)
@@ -150,17 +162,17 @@ def test_only_the_operator_chooses_the_image_an_agent_boots(api, substrate, flee
     assert "image" in response.json()["detail"]
     # Moving onto the fleet's own image is still the agency's to do.
     assert (
-        api.post(f"/api/boxes/{AGENCY_BOX}/upgrade", json={}, headers=agency_x).status_code == 200
+        api.post(f"/api/boxes/{AGENCY_BOX}/upgrade", json={}, headers=agency_x).status_code == 202
     )
-    assert substrate == [("upgrade", None)]
+    assert _asked(api, AGENCY_BOX, agency_x)["image"] == FLEET_IMAGE
 
 
 def test_the_operator_may_name_an_image(api, substrate):
     response = api.post(
         "/api/boxes/eng-a/upgrade", json={"image": "registry/flotta:new"}, headers=OPERATOR
     )
-    assert response.status_code == 200
-    assert substrate == [("upgrade", "registry/flotta:new")]
+    assert response.status_code == 202
+    assert _asked(api, "eng-a", OPERATOR)["image"] == "registry/flotta:new"
 
 
 def test_the_operator_repairs_an_agency_agents_connection(api, substrate, fleet):
@@ -235,15 +247,19 @@ def test_the_operators_cli_moves_an_agency_agent_onto_the_gateway(cli_on, moves,
 def test_the_operators_cli_upgrades_an_agency_agent(cli_on, substrate):
     """`flotta upgrade` asked the same scoped lookup first (FLOTTA-162).
 
-    It reads the machine first (FLOTTA-176: an agent already on the image is
-    answered without posting), so that read has to reach an agency's agent too.
+    Now it queues a request and follows it (FLOTTA-319); an agent that is
+    awake is still waiting when the follow ends, which is not a failure.
     """
     from typer.testing import CliRunner
 
-    result = CliRunner().invoke(cli_on.app, ["upgrade", AGENCY_BOX])
+    result = CliRunner().invoke(cli_on.app, ["upgrade", AGENCY_BOX, "--timeout-s", "0"])
     assert result.exit_code == 0, result.output
-    assert [call[0] for call in substrate] == ["inspect", "upgrade"]
-    assert substrate[-1] == ("upgrade", None)
+    assert "still queued" in result.output
+    assert substrate == []
+
+    queued = CliRunner().invoke(cli_on.app, ["upgrade", AGENCY_BOX, "--no-wait"])
+    assert queued.exit_code == 0, queued.output
+    assert "queued" in queued.output
 
 
 def test_the_operators_cli_refreshes_an_agency_agents_author(cli_on, fleet, monkeypatch):

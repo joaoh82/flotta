@@ -40,7 +40,10 @@ jobs:
   python:
     name: python (ruff + pytest + postgres)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The suite took 37-43 minutes on main by mid-December and FLOTTA-319
+    # was cancelled at 44.5 with every test passed. Its cost is setup spread
+    # over ~8,900 tests, not one slow test (`--durations` shows none over 8s).
+    timeout-minutes: 60
 
     # The store runs on SQLite or Postgres, and one claim about it cannot be
     # checked on SQLite: that the Postgres dialect's

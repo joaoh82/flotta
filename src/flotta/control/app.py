@@ -4438,19 +4438,16 @@ def create_app(
 
         **Answers 202 and works on a thread.** A cold image build is minutes
         and a proxy in front of this cuts at 60 seconds — the same reason
-        create and upgrade are backgrounded. Progress is a `builds` row plus
-        the usual `reimaged` / `upgrade_failed` events on each agent.
+        create is backgrounded. Progress is a `builds` row, then a rollout.
 
-        **Agents are rolled one at a time and it stops at the first failure.**
-        Not for tidiness: the first agent *is* the canary. A Hermes that will
-        not serve should cost one agent a restart, not the whole fleet — and a
-        failed upgrade leaves that agent exactly as it was, which is what makes
-        stopping a real recovery rather than a half-migrated fleet.
+        **Moving agents is a rollout** (FLOTTA-319, `flotta.upgrades`): each
+        agent is upgraded only while it sleeps, checked on the new image and
+        moved back if the check fails. The operator's own agents go first, and
+        client agents wait until those pass; one that does not pass stops it.
+        An agent someone is using, or whose screen a person holds, waits.
 
-        **An agent a person is using the screen of is passed by** (FLOTTA-211),
-        not stopped at: re-imaging it would end their sign-in, and nothing is
-        wrong with the image. Its timeline says `upgrade_skipped`, and the
-        build lists it as `skipped`; an upgrade of that agent alone moves it.
+        **Staging first** where `$FLOTTA_IMAGES_STAGED_IN` is set (production):
+        only the pinned Hermes, since that is what staging ran.
         """
         _require_operator(token, "update every agent's Hermes")
         from fastapi.responses import JSONResponse
@@ -4458,11 +4455,36 @@ def create_app(
         from flotta.box.image import HERMES_REF
 
         ref = str((body or {}).get("hermes_ref") or "").strip() or HERMES_REF
+        requested_by = token.subject if token else None
 
         from flotta.store import BuildInProgressError
+        from flotta.upgrades import STAGED_IN_ENV
+
+        if (os.environ.get(STAGED_IN_ENV) or "").strip() and ref != HERMES_REF:
+            # Staging first (FLOTTA-319): production takes only an image staging
+            # has passed, and staging runs the Hermes a commit pins. Refused
+            # before a build is spent on an image no agent could be given.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"this fleet pins Hermes {HERMES_REF}. To move to {ref}, change the pin in a "
+                    "pull request, so staging runs it before production does."
+                ),
+            )
 
         store = store_factory()
         try:
+            rolling = store.active_rollout()
+            if rolling is not None:
+                # One image moving through the fleet at a time: a second would
+                # queue every agent onto another image behind the first's back.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"agents are still being moved onto {rolling.image} (since "
+                        f"{rolling.created_at}); wait for that rollout to finish"
+                    ),
+                )
             # The check lives inside `start_build`'s transaction. Read here and
             # insert after — which is what this did — lets two POSTs pass the
             # same check and both start, because the guard serialises the write
@@ -4478,13 +4500,6 @@ def create_app(
 
         def roll() -> None:
             from flotta.images import BuildError, build_box_image
-            from flotta.provision import (
-                UPGRADE_SKIPPED_EVENT,
-                ProvisionError,
-                UpgradeFailed,
-                held_screen,
-                upgrade_box,
-            )
 
             inner = store_factory()
             try:
@@ -4503,57 +4518,22 @@ def create_app(
                 except BuildError as exc:
                     inner.finish_build(build.id, error=str(exc))
                     return
-                # Not `finish_build`: the operation is not over. Marking it
-                # done here made "one update at a time" true for the build
-                # minutes and false for the roll — a second update could start
-                # while agents were still moving, and the app re-offered its
-                # button mid-roll.
-                inner.mark_rolling(build.id)
-
-                for box in inner.list_boxes():
-                    if is_terminal("box", box.status) or box.status == "provisioning":
-                        continue
-                    if box.runtime != "hermes":
-                        # The agency's own image (M17.1): there is no Hermes in
-                        # it to update, and the fleet's image would replace it.
-                        # Said on its timeline and the build's, as a held screen is.
-                        inner.add_event(
-                            "box",
-                            box.id,
-                            UPGRADE_SKIPPED_EVENT,
-                            {"build_id": build.id, "to": image, "reason": "own_image"},
-                        )
-                        continue
-                    # A person on its screen (FLOTTA-211): passed by, not stopped
-                    # at. Nothing is wrong with the image, and one sign-in must
-                    # not hold back the fleet. Said on its timeline and the build's.
-                    hold = held_screen(inner, box)
-                    if hold is not None:
-                        inner.add_event(
-                            "box",
-                            box.id,
-                            UPGRADE_SKIPPED_EVENT,
-                            {
-                                "build_id": build.id,
-                                "to": image,
-                                "reason": "screen_held",
-                                **hold.details(),
-                            },
-                        )
-                        continue
-                    try:
-                        upgrade_box(box.id, store=inner, image=image, reason="hermes-update")
-                    except (UpgradeFailed, ProvisionError) as exc:
-                        # `upgrade_box` has already written `upgrade_failed`
-                        # against the box, so the app can say which agent and
-                        # why. Stopping here is the point: see the docstring.
-                        _log.warning("rolling stopped at %s: %s", box.name, exc)
-                        inner.finish_build(
-                            build.id, error=f"{box.name} could not be upgraded: {exc}"
-                        )
-                        return
-
+                # The build is done; moving agents is a rollout now (FLOTTA-319):
+                # each agent while it sleeps, checked, the operator's own first.
                 inner.finish_build(build.id, image=image)
+                from flotta.upgrades import ImageNotStaged, UpgradeRefused, start_rollout
+
+                try:
+                    rollout, _ = start_rollout(
+                        inner,
+                        image=image,
+                        hermes_ref=ref,
+                        build_id=build.id,
+                        requested_by=requested_by,
+                    )
+                    _log.info("hermes %s built as %s; rollout %s", ref, image, rollout.id)
+                except (UpgradeRefused, ImageNotStaged, BuildInProgressError) as exc:
+                    _log.warning("hermes %s built, and no rollout started: %s", ref, exc)
             except Exception as exc:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     inner.finish_build(build.id, error=f"{type(exc).__name__}: {exc}")
@@ -7755,6 +7735,7 @@ def create_app(
                     "unavailable": "this agent has no machine yet",
                     "fleet_image": _fleet_image(stale_ok=True),
                     "image_current": None,
+                    "upgrade": _upgrade_view(store, box.id),
                 }
             asked = time.perf_counter()
             try:
@@ -7768,6 +7749,7 @@ def create_app(
                         (time.perf_counter() - asked) * 1000, "unavailable"
                     ),
                     "image_current": None,
+                    "upgrade": _upgrade_view(store, box.id),
                 }
             inspect_ms = (time.perf_counter() - asked) * 1000
             from dataclasses import asdict
@@ -7798,6 +7780,9 @@ def create_app(
                 # (FLOTTA-98): a stale address fails every box-side call
                 # with nothing on screen to say why.
                 "connection": connection_of(box, info),
+                # The agent's upgrade request, open and last finished
+                # (FLOTTA-319): what HQ shows instead of the newest event.
+                "upgrade": _upgrade_view(store, box.id),
             }
         finally:
             store.close()
@@ -8784,6 +8769,14 @@ def create_app(
         finally:
             store.close()
 
+    def _upgrade_view(store: Any, box_id: str) -> dict[str, Any]:
+        from flotta.upgrades import upgrade_dict
+
+        return {
+            "open": upgrade_dict(store.open_upgrade(box_id)),
+            "last": upgrade_dict(store.last_finished_upgrade(box_id)),
+        }
+
     @app.post("/api/boxes/{box_id}/upgrade")
     def upgrade_box_endpoint(
         box_id: str,
@@ -8791,40 +8784,28 @@ def create_app(
         token: Token | None = needs_write,
         force: bool = False,
     ) -> Any:
-        """Move an agent onto a new image, keeping its disk.
+        """Ask for an agent to move onto a new image, keeping its disk (FLOTTA-319).
 
         `fleet:write` rather than `box:destroy`: this is the *opposite* of
-        destroying — the volume is what it exists to preserve — and gating it
-        behind the destroy scope would mean handing out the ability to delete
-        an agent in order to update one.
+        destroying — the volume is what it exists to preserve.
 
-        **Synchronous, and that is a known limit rather than a decision.**
-        `flyctl machine update` waits up to 300s by default, and a proxy in
-        front of this cut `POST /api/boxes` at 60s once already — answering
-        `502 Application failed to respond` while the work carried on. The same
-        will happen here for an upgrade that pulls a large image, and the reply
-        will be wrong in the same way.
+        **A request, not a re-image.** It answers `202` with the agent's upgrade
+        request, and the reconcile loop applies it once the agent is asleep:
+        snapshot, new image, boot and check, asleep again, or back onto the old
+        image if the check fails (`flotta.upgrades`). Asking again returns the
+        same request, so a second click is harmless; asking for another image
+        replaces one still waiting. An agent that is awake is never restarted
+        by this. `force` is accepted and changes nothing: a held screen only
+        makes the request wait, like any agent that is awake.
 
-        **Backgrounded, because there is an Upgrade button now.** The note this
-        docstring used to carry — "anything that puts this behind a UI should
-        background it first, the way FLOTTA-27 did for create" — was the
-        instruction, and this is it being followed. `flyctl machine update`
-        waits up to 300s, and a proxy in front of this cut `POST /api/boxes` at
-        60s once already, answering `502 Application failed to respond` while
-        the work carried on.
-
-        What stays synchronous is everything the caller can *act* on: no such
-        box, a terminal or mid-provision one, no image to move to. Those are
-        409s worth having in the reply. Everything after is the substrate
-        taking as long as it takes, and the answer is `202` plus a timeline to
-        watch — `reimaged` on success, `upgrade_failed` on failure, both
-        written by `upgrade_box`.
-
-        `background=False` keeps the synchronous path, which is what the tests
-        assert against and what `flotta upgrade` gets when it talks to a local
-        store.
+        409 for what the caller can act on: an agent that can never be
+        upgraded, an image production may not take (`ImageNotStaged`), or an
+        upgrade to another image being applied right now.
         """
-        from flotta.provision import ProvisionError, UpgradeFailed, upgrade_box
+        from fastapi.responses import JSONResponse
+
+        from flotta.store import UpgradeBusyError
+        from flotta.upgrades import ImageNotStaged, UpgradeRefused, request, upgrade_dict
 
         image = str((body or {}).get("image") or "").strip() or None
         if image is not None and not _is_operator(token):
@@ -8842,90 +8823,102 @@ def create_app(
         try:
             box = _operated_box(store, token, box_id)
             _refuse_custom(box, "an upgrade onto the fleet's image (change its image instead)")
-            went_ahead = _refuse_screen_held(store, box, token, force=force, verb="re-image")
-            if background:
-                started = _upgrade_in_background(box, image)
-                went_ahead()
-                return started
             try:
-                upgraded = upgrade_box(box.id, store=store, image=image)
-                went_ahead()
-                return upgraded
-            except UpgradeFailed as exc:
-                # The substrate broke. 502, matching what `POST /api/boxes`
-                # answers for the same class of failure — and *not* 409, which
-                # would tell the caller they asked for the wrong thing when
-                # flyctl was simply having a bad minute.
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-            except ProvisionError as exc:
-                # 409: the caller asked for something this box cannot do right
-                # now — terminal, mid-provision, or no image named. Every one of
-                # them is actionable, which is what separates it from the above.
+                upgrade, created = request(
+                    store,
+                    box.id,
+                    image=image,
+                    requested_by=token.subject if token else None,
+                )
+            except (UpgradeRefused, ImageNotStaged) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except UpgradeBusyError as exc:
+                # A string, as every refusal here is: the web app shows `detail`.
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return JSONResponse(
+                {
+                    "box_id": box.id,
+                    "box": _box_dict(box),
+                    "image": upgrade.image,
+                    "started": False,
+                    "queued": True,
+                    "created": created,
+                    "upgrade": upgrade_dict(upgrade),
+                },
+                status_code=202,
+            )
         finally:
             store.close()
 
-    def _upgrade_in_background(box: Any, image: str | None) -> Any:
-        """Refuse what is refusable, answer, then re-image on a thread.
+    @app.get("/api/boxes/{box_id}/upgrade")
+    def get_box_upgrade(box_id: str, token: Token | None = needs_read) -> Any:
+        """The agent's upgrade request that is open, and the last that finished."""
+        store = store_factory()
+        try:
+            box = _operated_box(store, token, box_id)
+            return {"box_id": box.id, **_upgrade_view(store, box.id)}
+        finally:
+            store.close()
 
-        The refusals are checked here rather than in the thread because they
-        are the caller's to fix: a `202` for a box that can never be upgraded
-        is a lie the app would render as a spinner. `upgrade_box` checks them
-        again — it is also the CLI's entry point — and doing it twice is the
-        price of the early exit.
-        """
-        from fastapi.responses import JSONResponse
+    @app.delete("/api/boxes/{box_id}/upgrade")
+    def cancel_box_upgrade(box_id: str, token: Token | None = needs_write) -> Any:
+        """Call back the agent's queued upgrade. One being applied answers 409."""
+        from flotta.store import UpgradeBusyError
+        from flotta.upgrades import cancel, upgrade_dict
 
-        from flotta.provision import _fleet_image
-
-        if is_terminal("box", box.status):
-            raise HTTPException(
-                status_code=409,
-                detail=f"box {box.id} is {box.status!r}; there is no machine left to re-image.",
-            )
-        if box.status == "provisioning":
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"box {box.id} is still provisioning. Upgrading mid-create would race "
-                    "the thread building it; wait for it to settle."
-                ),
-            )
-        target = (image or "").strip() or _fleet_image()
-        if not target:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "no image to upgrade to. Pass one explicitly or set $FLOTTA_FLY_IMAGE "
-                    "on the control plane."
-                ),
-            )
-
-        def upgrade() -> None:
-            from flotta.provision import upgrade_box
-
-            inner = store_factory()
+        store = store_factory()
+        try:
+            box = _operated_box(store, token, box_id)
             try:
-                upgrade_box(box.id, store=inner, image=target)
-            except Exception as exc:  # noqa: BLE001
-                # `upgrade_box` writes `upgrade_failed` before raising, so the
-                # app learns about this from the timeline. This only stops a
-                # stray exception ending the thread in silence.
-                _log.warning("upgrading %s failed: %s: %s", box.name, type(exc).__name__, exc)
-            finally:
-                inner.close()
+                canceled = cancel(store, box.id, by=token.subject if token else None)
+            except UpgradeBusyError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"box_id": box.id, "canceled": upgrade_dict(canceled)}
+        finally:
+            store.close()
 
-        # A thread, for the same reason `_create_in_background` uses one: this
-        # endpoint is a sync `def`, so there is no running loop to schedule on,
-        # and the work is blocking subprocess calls end to end.
-        worker = threading.Thread(target=upgrade, name=f"upgrade-{box.name}", daemon=True)
-        _provisioning.add(worker)
-        worker.start()
+    @app.get("/api/rollouts")
+    def list_rollouts(token: Token | None = needs_read) -> Any:
+        """Every-agent upgrades, newest first, each with its agents (operator only)."""
+        _require_operator(token, "see the fleet's rollouts")
+        from flotta.upgrades import rollout_dict
 
-        return JSONResponse(
-            {"box_id": box.id, "box": _box_dict(box), "image": target, "started": True},
-            status_code=202,
-        )
+        store = store_factory()
+        try:
+            return {"rollouts": [rollout_dict(store, r) for r in store.list_rollouts(limit=5)]}
+        finally:
+            store.close()
+
+    @app.post("/api/rollouts", status_code=202)
+    def create_rollout(
+        body: dict[str, Any] | None = None, token: Token | None = needs_write
+    ) -> Any:
+        """Queue every agent onto the fleet's image, the operator's own first (FLOTTA-319).
+
+        Each agent is upgraded only while it sleeps, and checked. Client agents
+        wait until the operator's own have passed, and one that does not pass
+        stops the rollout. 409 when one is under way, when there is no agent of
+        the operator's own to try it on, or for an image staging has not passed.
+        """
+        _require_operator(token, "update every agent")
+        from flotta.provision import _fleet_image
+        from flotta.store import BuildInProgressError
+        from flotta.upgrades import ImageNotStaged, UpgradeRefused, rollout_dict, start_rollout
+
+        image = str((body or {}).get("image") or "").strip() or _fleet_image()
+        if not image:
+            raise HTTPException(status_code=409, detail="no fleet image to move agents onto")
+        store = store_factory()
+        try:
+            try:
+                rollout, report = start_rollout(
+                    store, image=image, requested_by=token.subject if token else None
+                )
+            except (UpgradeRefused, ImageNotStaged, BuildInProgressError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"rollout": rollout_dict(store, rollout), "agents": report}
+        finally:
+            store.close()
 
     def confine_to_box(token: Token | None, box: Any, action: str) -> None:
         """Refuse a box token acting on any box but its own.
@@ -12046,7 +12039,13 @@ def create_app(
         from datetime import UTC
 
         from flotta.budgets import paused_message
-        from flotta.provision import BoxPaused, ProvisionError, suspended_wake_message, wake_box
+        from flotta.provision import (
+            BoxPaused,
+            MachineBusy,
+            ProvisionError,
+            suspended_wake_message,
+            wake_box,
+        )
 
         store = store_factory()
         try:
@@ -12067,6 +12066,12 @@ def create_app(
                 result = wake_box(box.id, store=store, reason="front-door")
             except BoxPaused as exc:
                 raise HTTPException(status_code=402, detail=str(exc)) from exc
+            except MachineBusy as exc:
+                # Being upgraded or changed (FLOTTA-319), past the wait `wake_box`
+                # already gave it. Not broken: try again in a minute.
+                raise HTTPException(
+                    status_code=503, detail=str(exc), headers={"Retry-After": "60"}
+                ) from exc
             except ProvisionError as exc:
                 # 409 for an illegal state (a torn-down box cannot be woken),
                 # 502 for the substrate failing to start it. The caller can act

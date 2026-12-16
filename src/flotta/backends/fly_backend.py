@@ -599,6 +599,33 @@ class FlyBackend:
             memory if isinstance(memory, int) and not isinstance(memory, bool) else None,
         )
 
+    def snapshot_volume(self, box_id: str) -> str:
+        """Snapshot the box's volume now; the snapshot's id (FLOTTA-319).
+
+        Taken before an upgrade changes anything, so memory can be put back if
+        a new Hermes changes the agent's data in a way the old one cannot read.
+        Fly keeps a volume's snapshots for its retention period (5 days by
+        default); restoring is `flyctl volumes create --snapshot-id`, by hand.
+        """
+        import json as _json
+
+        app, _ = self._addr(box_id)
+        info = self.inspect(box_id)
+        if not info.volume_id:
+            raise BackendError(f"{box_id} has no volume to snapshot")
+        done = self._flyctl("volumes", "snapshots", "create", info.volume_id, "--json", app=app)
+        out = (getattr(done, "stdout", "") or "").strip()
+        try:
+            found = _json.loads(out) if out else {}
+        except ValueError:
+            found = {}
+        if isinstance(found, dict):
+            snapshot = found.get("id") or found.get("ID") or (found.get("snapshot") or {}).get("id")
+            if snapshot:
+                return str(snapshot)
+        # Fly took it and printed no id: the volume and the moment find it.
+        return f"{info.volume_id}@{datetime.now(UTC).isoformat(timespec='seconds')}"
+
     def image_of(self, box_id: str) -> str | None:
         """What image this machine is actually running, or None.
 

@@ -238,6 +238,8 @@ BOX_ROUTES = [
     # No image: naming one is refused to anyone but the operator before a box
     # is read (`test_operator_reach.py`), and this sweep is about the box.
     ("POST", "/api/boxes/{b}/upgrade", SCOPE_FLEET_WRITE, {}),
+    ("GET", "/api/boxes/{b}/upgrade", SCOPE_FLEET_READ, None),
+    ("DELETE", "/api/boxes/{b}/upgrade", SCOPE_FLEET_WRITE, None),
     ("GET", "/api/boxes/{b}/address", SCOPE_BOX_CHAT, None),
     ("POST", "/api/boxes/{b}/wake", SCOPE_BOX_CHAT, None),
     ("GET", "/api/boxes/{b}/conversation-model", SCOPE_FLEET_ROUTE, None),
