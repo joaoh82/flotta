@@ -179,6 +179,7 @@ async def run_reconcile_loop(
     suspension_enforcer: Callable[..., list[dict[str, Any]]] | None = None,
     machine_meter: Callable[..., list[dict[str, Any]]] | None = None,
     purger: Callable[..., list[dict[str, Any]]] | None = None,
+    upgrader: Callable[..., list[dict[str, Any]]] | None = None,
     sleep: Callable[[float], Any] = asyncio.sleep,
     max_sweeps: int | None = None,
 ) -> None:
@@ -221,6 +222,11 @@ async def run_reconcile_loop(
         from flotta.provision import purge_closed_orgs
 
         purger = purge_closed_orgs
+    if upgrader is None:
+        from flotta.upgrades import advance
+
+        def upgrader(store: Any) -> list[dict[str, Any]]:
+            return advance(store, store_factory=store_factory)
 
     state.started_at = state._clock()
     _log.info("reconcile loop started, interval=%.0fs", state.interval_s)
@@ -305,6 +311,17 @@ async def run_reconcile_loop(
                         _log.info("told %d founding org(s) their price is ending", len(noted))
                 except Exception as exc:
                     _log.warning("founding price notices failed: %s: %s", type(exc).__name__, exc)
+
+                # Upgrades (FLOTTA-319): requests applied only to an agent that
+                # is asleep, one machine change at a time, each on its own
+                # thread so a slow one does not hold the sweep. After idle sleep,
+                # so an agent put to sleep this sweep is updated in the same one.
+                try:
+                    started = [o for o in upgrader(store) if o.get("started")]
+                    if started:
+                        _log.info("upgrades started: %s", started)
+                except Exception as exc:
+                    _log.warning("upgrade sweep failed: %s: %s", type(exc).__name__, exc)
 
                 # Deletions (FLOTTA-224): expired sessions and links, a closed
                 # org's agents if their teardown failed, and a closed org's rows

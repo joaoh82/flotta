@@ -998,6 +998,9 @@ PURGED_BY_BOX = (
     "kb_chunks",
     "kb_docs",
     "kb_sources",
+    # A machine's lease and its upgrade requests (FLOTTA-319): an agent's own.
+    "box_leases",
+    "upgrades",
     "client_approvers",
     "client_conversations",
     "client_screen_control",
@@ -1076,6 +1079,9 @@ PURGED_BY: dict[str, str] = {
         for table in (
             "agent_templates",
             "builds",
+            # Every agent onto one image (FLOTTA-319): the fleet's, not an org's.
+            # Its agents' requests go with their boxes.
+            "rollouts",
             "eur_rates",
             # Counters keyed on a hash, not on an org: each row lasts a minute or
             # an hour, and `sweep_embed_retention` clears the old ones.
@@ -2210,6 +2216,14 @@ class BuildInProgressError(RuntimeError):
     """Another update is already running."""
 
 
+class UpgradeBusyError(RuntimeError):
+    """An upgrade of this agent is being applied now, so another cannot replace it."""
+
+    def __init__(self, message: str, upgrade: Upgrade) -> None:
+        super().__init__(message)
+        self.upgrade = upgrade
+
+
 #: Standing instructions are carried to the box as an environment value at
 #: creation, and Fly machine config is JSON with practical limits. A system
 #: prompt is a few KB; this is a ceiling, not a target.
@@ -2336,6 +2350,70 @@ class BoxGreeting:
     welcome: str | None
     starters: tuple[str, ...]
     updated_at: str
+
+
+#: An upgrade request that has not finished: waiting its turn, or being applied.
+UPGRADE_OPEN = ("queued", "snapshotting", "applying", "verifying", "rolling_back")
+#: Being applied right now. A control plane holds the agent's lease for these.
+UPGRADE_IN_FLIGHT = ("snapshotting", "applying", "verifying", "rolling_back")
+#: Finished, one way or another.
+UPGRADE_FINISHED = ("done", "rolled_back", "failed", "canceled", "superseded")
+
+
+@dataclass(frozen=True, slots=True)
+class Upgrade:
+    """One request to move one agent onto one image (FLOTTA-319, `flotta.upgrades`)."""
+
+    id: str
+    box_id: str
+    org_id: str
+    image: str
+    previous_image: str | None
+    reason: str
+    requested_by: str | None
+    rollout_id: str | None
+    canary: bool
+    state: str
+    waiting: str | None
+    waiting_since: str | None
+    attempts: int
+    snapshot_id: str | None
+    detail: str | None
+    error: str | None
+    created_at: str
+    updated_at: str
+    started_at: str | None
+    finished_at: str | None
+
+    @property
+    def open(self) -> bool:
+        return self.state in UPGRADE_OPEN
+
+
+@dataclass(frozen=True, slots=True)
+class Rollout:
+    """Every agent onto one image, the operator's own first (FLOTTA-319)."""
+
+    id: str
+    image: str
+    hermes_ref: str | None
+    build_id: str | None
+    state: str
+    requested_by: str | None
+    error: str | None
+    created_at: str
+    finished_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    """Who is changing an agent's machine right now, and until when."""
+
+    box_id: str
+    holder: str
+    what: str
+    acquired_at: str
+    expires_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -5044,6 +5122,327 @@ class FleetStore:
             (limit,),
         ).fetchall()
         return [_build_from_row(r) for r in rows]
+
+    # -- upgrades (FLOTTA-319) ------------------------------------------------
+
+    _UPGRADE_COLUMNS = (
+        "id, box_id, org_id, image, previous_image, reason, requested_by, rollout_id, "
+        "canary, state, waiting, waiting_since, attempts, snapshot_id, detail, error, "
+        "created_at, updated_at, started_at, finished_at"
+    )
+
+    def request_upgrade(
+        self,
+        box_id: str,
+        *,
+        org_id: str,
+        image: str,
+        reason: str = "requested",
+        requested_by: str | None = None,
+        rollout_id: str | None = None,
+        canary: bool = False,
+        waiting: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[Upgrade, bool]:
+        """Ask for `box_id` to move onto `image`: `(the request, whether it is new)`.
+
+        **One open request per agent**, decided in one guarded transaction, so
+        a second click cannot start a second upgrade (FLOTTA-319: two clicks
+        thirty seconds apart, and Fly refused one of them):
+
+        - one already open for the same image is the answer, unchanged;
+        - one still queued for another image is `superseded` by this one;
+        - one being applied raises `UpgradeBusyError`: it cannot be called back
+          halfway, and the caller can ask again once it has finished.
+        """
+        moment = (now or datetime.now(UTC)).isoformat()
+        with self._conn.transaction(guard="upgrades"):
+            current = self._open_upgrade(box_id)
+            if current is not None:
+                if _same_image_ref(current.image, image):
+                    return current, False
+                if current.state in UPGRADE_IN_FLIGHT:
+                    raise UpgradeBusyError(
+                        f"an upgrade of this agent to {current.image} is being applied "
+                        f"({current.state}); ask again once it has finished",
+                        current,
+                    )
+                self._conn.execute(
+                    "UPDATE upgrades SET state = 'superseded', detail = ?, updated_at = ?, "
+                    "finished_at = ? WHERE id = ?",
+                    (f"replaced by a request for {image}", moment, moment, current.id),
+                )
+            upgrade_id = f"upg-{uuid.uuid4().hex[:12]}"
+            self._conn.execute(
+                "INSERT INTO upgrades (id, box_id, org_id, image, reason, requested_by, "
+                "rollout_id, canary, state, waiting, waiting_since, attempts, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?, ?)",
+                (
+                    upgrade_id,
+                    box_id,
+                    org_id,
+                    image,
+                    reason,
+                    requested_by,
+                    rollout_id,
+                    1 if canary else 0,
+                    waiting,
+                    moment if waiting else None,
+                    moment,
+                    moment,
+                ),
+            )
+        made = self.get_upgrade(upgrade_id)
+        assert made is not None
+        return made, True
+
+    def _open_upgrade(self, box_id: str) -> Upgrade | None:
+        marks = ", ".join("?" for _ in UPGRADE_OPEN)
+        row = self._conn.execute(
+            f"SELECT {self._UPGRADE_COLUMNS} FROM upgrades WHERE box_id = ? "
+            f"AND state IN ({marks}) ORDER BY created_at DESC, id DESC LIMIT 1",
+            (box_id, *UPGRADE_OPEN),
+        ).fetchone()
+        return _upgrade_from_row(row) if row else None
+
+    def open_upgrade(self, box_id: str) -> Upgrade | None:
+        """The agent's request that has not finished, if it has one."""
+        return self._open_upgrade(box_id)
+
+    def last_finished_upgrade(self, box_id: str) -> Upgrade | None:
+        """The agent's newest request that ended, `superseded` ones aside."""
+        row = self._conn.execute(
+            f"SELECT {self._UPGRADE_COLUMNS} FROM upgrades WHERE box_id = ? "
+            "AND state IN ('done', 'rolled_back', 'failed', 'canceled') "
+            "ORDER BY finished_at DESC, id DESC LIMIT 1",
+            (box_id,),
+        ).fetchone()
+        return _upgrade_from_row(row) if row else None
+
+    def get_upgrade(self, upgrade_id: str) -> Upgrade | None:
+        row = self._conn.execute(
+            f"SELECT {self._UPGRADE_COLUMNS} FROM upgrades WHERE id = ?", (upgrade_id,)
+        ).fetchone()
+        return _upgrade_from_row(row) if row else None
+
+    def list_upgrades(
+        self,
+        *,
+        box_id: str | None = None,
+        rollout_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int = 200,
+    ) -> list[Upgrade]:
+        """Requests, oldest first: the order the loop takes them in."""
+        where: list[str] = []
+        params: list[Any] = []
+        if box_id is not None:
+            where.append("box_id = ?")
+            params.append(box_id)
+        if rollout_id is not None:
+            where.append("rollout_id = ?")
+            params.append(rollout_id)
+        if states:
+            where.append(f"state IN ({', '.join('?' for _ in states)})")
+            params.extend(states)
+        clause = f"WHERE {' AND '.join(where)} " if where else ""
+        rows = self._conn.execute(
+            f"SELECT {self._UPGRADE_COLUMNS} FROM upgrades {clause}"
+            "ORDER BY canary DESC, created_at, id LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [_upgrade_from_row(r) for r in rows]
+
+    def claim_upgrade(
+        self, upgrade_id: str, *, from_states: tuple[str, ...], to_state: str
+    ) -> bool:
+        """Move a request on only if it is still where the caller saw it.
+
+        Two control planes overlap for a minute on every deploy, and each runs
+        the loop: this is what stops both applying the same request.
+        """
+        moment = _utcnow()
+        marks = ", ".join("?" for _ in from_states)
+        with self._conn.transaction(guard="upgrades"):
+            row = self._conn.execute(
+                f"SELECT state FROM upgrades WHERE id = ? AND state IN ({marks})",
+                (upgrade_id, *from_states),
+            ).fetchone()
+            if row is None:
+                return False
+            started = ", started_at = ?" if to_state == "snapshotting" else ""
+            values: tuple[Any, ...] = (to_state, moment)
+            if started:
+                values += (moment,)
+            self._conn.execute(
+                f"UPDATE upgrades SET state = ?, waiting = NULL, waiting_since = NULL, "
+                f"updated_at = ?{started} WHERE id = ?",
+                (*values, upgrade_id),
+            )
+        return True
+
+    def update_upgrade(self, upgrade_id: str, **fields: Any) -> Upgrade:
+        """Set some of a request's fields. A finishing state stamps `finished_at`.
+
+        `waiting` keeps the `waiting_since` it already had when the reason is the
+        same, so "waiting since" means since the agent first had to wait for it.
+        """
+        allowed = {
+            "state",
+            "waiting",
+            "attempts",
+            "previous_image",
+            "snapshot_id",
+            "detail",
+            "error",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"not an upgrade field: {', '.join(sorted(unknown))}")
+        current = self.get_upgrade(upgrade_id)
+        if current is None:
+            raise KeyError(upgrade_id)
+        moment = _utcnow()
+        sets = [f"{key} = ?" for key in fields]
+        values = list(fields.values())
+        if "waiting" in fields:
+            if fields["waiting"] is None:
+                sets.append("waiting_since = NULL")
+            elif fields["waiting"] != current.waiting or current.waiting_since is None:
+                sets.append("waiting_since = ?")
+                values.append(moment)
+        if fields.get("state") in UPGRADE_FINISHED:
+            sets.append("finished_at = ?")
+            values.append(moment)
+            if "waiting" not in fields:
+                sets.append("waiting = NULL, waiting_since = NULL")
+        sets.append("updated_at = ?")
+        values.append(moment)
+        self._conn.execute(
+            f"UPDATE upgrades SET {', '.join(sets)} WHERE id = ?", (*values, upgrade_id)
+        )
+        updated = self.get_upgrade(upgrade_id)
+        assert updated is not None
+        return updated
+
+    # -- rollouts -------------------------------------------------------------
+
+    _ROLLOUT_COLUMNS = (
+        "id, image, hermes_ref, build_id, state, requested_by, error, created_at, finished_at"
+    )
+
+    def start_rollout(
+        self,
+        image: str,
+        *,
+        hermes_ref: str | None = None,
+        build_id: str | None = None,
+        requested_by: str | None = None,
+    ) -> Rollout:
+        """A rollout of `image`, in its `canary` stage; raises if one is under way."""
+        rollout_id = f"rol-{uuid.uuid4().hex[:12]}"
+        moment = _utcnow()
+        with self._conn.transaction(guard="rollouts"):
+            active = self.active_rollout()
+            if active is not None:
+                raise BuildInProgressError(
+                    f"a rollout of {active.image} is under way ({active.id}, {active.state})"
+                )
+            self._conn.execute(
+                "INSERT INTO rollouts (id, image, hermes_ref, build_id, state, requested_by, "
+                "created_at) VALUES (?, ?, ?, ?, 'canary', ?, ?)",
+                (rollout_id, image, hermes_ref, build_id, requested_by, moment),
+            )
+        made = self.get_rollout(rollout_id)
+        assert made is not None
+        return made
+
+    def active_rollout(self) -> Rollout | None:
+        row = self._conn.execute(
+            f"SELECT {self._ROLLOUT_COLUMNS} FROM rollouts WHERE state IN ('canary', 'rolling') "
+            "ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        return _rollout_from_row(row) if row else None
+
+    def get_rollout(self, rollout_id: str) -> Rollout | None:
+        row = self._conn.execute(
+            f"SELECT {self._ROLLOUT_COLUMNS} FROM rollouts WHERE id = ?", (rollout_id,)
+        ).fetchone()
+        return _rollout_from_row(row) if row else None
+
+    def list_rollouts(self, limit: int = 10) -> list[Rollout]:
+        rows = self._conn.execute(
+            f"SELECT {self._ROLLOUT_COLUMNS} FROM rollouts ORDER BY created_at DESC, id DESC "
+            "LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_rollout_from_row(r) for r in rows]
+
+    def set_rollout_state(self, rollout_id: str, state: str, *, error: str | None = None) -> None:
+        finished = state in ("done", "failed", "canceled")
+        self._conn.execute(
+            "UPDATE rollouts SET state = ?, error = COALESCE(?, error), "
+            "finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE id = ?",
+            (state, error, 1 if finished else 0, _utcnow(), rollout_id),
+        )
+
+    # -- machine leases -------------------------------------------------------
+
+    def acquire_lease(
+        self,
+        box_id: str,
+        *,
+        holder: str,
+        what: str,
+        ttl_s: float,
+        now: datetime | None = None,
+    ) -> Lease | None:
+        """Take the agent's machine for `ttl_s`, or answer the lease in the way.
+
+        `None` means it is ours (taken, or renewed when `holder` already held
+        it). A lease past `expires_at` is anybody's: its holder died.
+        """
+        moment = now or datetime.now(UTC)
+        with self._conn.transaction(guard="box_leases"):
+            row = self._conn.execute(
+                "SELECT box_id, holder, what, acquired_at, expires_at FROM box_leases "
+                "WHERE box_id = ?",
+                (box_id,),
+            ).fetchone()
+            if row is not None:
+                held = _lease_from_row(row)
+                if held.holder != holder and _parse_utc(held.expires_at) > moment:
+                    return held
+                self._conn.execute("DELETE FROM box_leases WHERE box_id = ?", (box_id,))
+            self._conn.execute(
+                "INSERT INTO box_leases (box_id, holder, what, acquired_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    box_id,
+                    holder,
+                    what,
+                    moment.isoformat(),
+                    (moment + timedelta(seconds=ttl_s)).isoformat(),
+                ),
+            )
+        return None
+
+    def release_lease(self, box_id: str, *, holder: str) -> None:
+        self._conn.execute(
+            "DELETE FROM box_leases WHERE box_id = ? AND holder = ?", (box_id, holder)
+        )
+
+    def current_lease(self, box_id: str, *, now: datetime | None = None) -> Lease | None:
+        """The live lease on the agent's machine, if any: an expired one is none."""
+        row = self._conn.execute(
+            "SELECT box_id, holder, what, acquired_at, expires_at FROM box_leases WHERE box_id = ?",
+            (box_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        held = _lease_from_row(row)
+        moment = now or datetime.now(UTC)
+        return held if _parse_utc(held.expires_at) > moment else None
 
     def set_settings(self, values: dict[str, str]) -> None:
         """Apply several overrides at once, all or nothing.
@@ -13549,6 +13948,76 @@ def _meta_from_row(row: db.Row) -> BoxMeta:
         instructions=row["instructions"],
         updated_at=row["updated_at"],
     )
+
+
+def _upgrade_from_row(row: db.Row) -> Upgrade:
+    return Upgrade(
+        id=row["id"],
+        box_id=row["box_id"],
+        org_id=row["org_id"],
+        image=row["image"],
+        previous_image=row["previous_image"],
+        reason=row["reason"],
+        requested_by=row["requested_by"],
+        rollout_id=row["rollout_id"],
+        canary=bool(row["canary"]),
+        state=row["state"],
+        waiting=row["waiting"],
+        waiting_since=row["waiting_since"],
+        attempts=int(row["attempts"] or 0),
+        snapshot_id=row["snapshot_id"],
+        detail=row["detail"],
+        error=row["error"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def _rollout_from_row(row: db.Row) -> Rollout:
+    return Rollout(
+        id=row["id"],
+        image=row["image"],
+        hermes_ref=row["hermes_ref"],
+        build_id=row["build_id"],
+        state=row["state"],
+        requested_by=row["requested_by"],
+        error=row["error"],
+        created_at=row["created_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def _lease_from_row(row: db.Row) -> Lease:
+    return Lease(
+        box_id=row["box_id"],
+        holder=row["holder"],
+        what=row["what"],
+        acquired_at=row["acquired_at"],
+        expires_at=row["expires_at"],
+    )
+
+
+def _parse_utc(value: str) -> datetime:
+    """An ISO timestamp as an aware UTC moment; an unreadable one is the far past."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=UTC)
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _same_image_ref(a: str, b: str) -> bool:
+    """Two image references name the same image: digests if both have one, else the tag.
+
+    The store's copy of `provision._same_image`, which the store cannot import.
+    Fly reports `repo:tag@sha256:...` where a request may say `repo:tag`.
+    """
+    a, b = a.strip(), b.strip()
+    if "@" in a and "@" in b:
+        return a.split("@", 1)[1] == b.split("@", 1)[1]
+    return a.split("@", 1)[0] == b.split("@", 1)[0]
 
 
 def _build_from_row(row: db.Row) -> Build:

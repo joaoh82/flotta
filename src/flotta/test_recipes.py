@@ -265,6 +265,7 @@ def test_a_full_host_retries_the_deploy_once(tmp_path):
             "APP": "flotta-staging-images",
             "REF": "v0.22.5",
             "REGION": "ams",
+            "LABEL": "f0000000-hv0.22.5-20261216000000",
             "RECOVER_CODE": recover_code,
         }
         if keep is not None:

@@ -10,7 +10,6 @@ delete sixteen tests from it.
 from __future__ import annotations
 
 import sys
-import threading
 import time
 from types import SimpleNamespace
 
@@ -1673,50 +1672,77 @@ def test_a_nonsense_volume_is_422_before_anything_is_provisioned(client, monkeyp
 # -- FLOTTA-38: upgrading an agent through the API --------------------------
 
 
-def test_upgrade_moves_the_box_and_reports_both_images(client, monkeypatch):
+def _no_direct_upgrade(monkeypatch):
+    """Nothing re-images an agent from a request any more (FLOTTA-319)."""
     import flotta.provision as provision
 
-    seen = {}
+    def never(*args, **kwargs):
+        raise AssertionError("an upgrade request must not re-image the agent there and then")
 
-    def fake_upgrade(box_id, *, store, image=None, **kwargs):
-        seen["box_id"] = box_id
-        seen["image"] = image
-        return {"box_id": box_id, "image": image, "previous_image": "old", "already_current": False}
+    monkeypatch.setattr(provision, "upgrade_box", never)
 
-    monkeypatch.setattr(provision, "upgrade_box", fake_upgrade)
+
+def test_an_upgrade_is_a_request_the_loop_applies_while_the_agent_sleeps(client, monkeypatch):
+    _no_direct_upgrade(monkeypatch)
 
     response = client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/flotta:new"})
-    assert response.status_code == 200
-    assert seen["image"] == "registry/flotta:new"
-    assert response.json()["previous_image"] == "old"
+
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["queued"] is True and body["started"] is False
+    assert body["upgrade"]["state"] == "queued"
+    assert body["upgrade"]["image"] == "registry/flotta:new"
+    view = client.get("/api/boxes/eng-a/upgrade").json()
+    assert view["open"]["id"] == body["upgrade"]["id"]
+
+
+def test_asking_twice_is_the_same_request(client, monkeypatch):
+    """The second click on 16 Dec 2026 started a second upgrade."""
+    _no_direct_upgrade(monkeypatch)
+    first = client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/flotta:new"})
+    again = client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/flotta:new"})
+    assert again.status_code == 202
+    assert again.json()["upgrade"]["id"] == first.json()["upgrade"]["id"]
+    assert again.json()["created"] is False
 
 
 def test_upgrade_without_a_body_uses_the_fleet_image(client, monkeypatch):
     import flotta.provision as provision
 
-    seen = {}
-
-    def fake_upgrade(box_id, *, store, image=None, **kwargs):
-        seen["image"] = image
-        return {"box_id": box_id, "image": "fleet", "previous_image": None}
-
-    monkeypatch.setattr(provision, "upgrade_box", fake_upgrade)
-    assert client.post("/api/boxes/eng-a/upgrade").status_code == 200
-    assert seen["image"] is None, "an absent body means the fleet decides, not an empty string"
+    _no_direct_upgrade(monkeypatch)
+    monkeypatch.setattr(provision, "_fleet_image", lambda env=None, **kw: "registry/x:fleet")
+    response = client.post("/api/boxes/eng-a/upgrade")
+    assert response.status_code == 202
+    assert response.json()["upgrade"]["image"] == "registry/x:fleet"
 
 
-def test_a_refused_upgrade_is_409_not_502(client, monkeypatch):
-    """Terminal, mid-provision, or no image named — all actionable by the
-    caller, which is what separates them from a substrate failure."""
-    import flotta.provision as provision
+def test_a_refused_upgrade_is_409(client, fleet):
+    """An agent that is gone is something the caller can act on."""
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name("eng-a")
+        store.update_box_status(box.id, "torn_down")
+    response = client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/x:new"})
+    assert response.status_code in (404, 409)
 
-    def refuse(box_id, *, store, image=None, **kwargs):
-        raise provision.ProvisionError("box b-1 is 'torn_down'; there is no machine left")
 
-    monkeypatch.setattr(provision, "upgrade_box", refuse)
-    response = client.post("/api/boxes/eng-a/upgrade", json={})
+def test_another_image_while_one_is_applied_is_409(client, fleet):
+    with FleetStore(fleet) as store:
+        box = store.get_box_by_name("eng-a")
+        first, _ = store.request_upgrade(box.id, org_id=box.org, image="registry/x:1", reason="t")
+        store.claim_upgrade(first.id, from_states=("queued",), to_state="applying")
+    response = client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/x:2"})
     assert response.status_code == 409
-    assert "no machine left" in response.json()["detail"]
+    assert "being applied" in response.json()["detail"]
+    assert client.delete("/api/boxes/eng-a/upgrade").status_code == 409
+
+
+def test_a_queued_upgrade_can_be_called_back(client):
+    client.post("/api/boxes/eng-a/upgrade", json={"image": "registry/x:new"})
+    canceled = client.delete("/api/boxes/eng-a/upgrade")
+    assert canceled.status_code == 200
+    assert canceled.json()["canceled"]["state"] == "canceled"
+    view = client.get("/api/boxes/eng-a/upgrade").json()
+    assert view["open"] is None and view["last"]["state"] == "canceled"
 
 
 def test_upgrading_an_unknown_agent_is_404(client):
@@ -1735,21 +1761,7 @@ def test_upgrade_needs_write_not_destroy(secured):
     # `fleet:write` gets past auth; 404/409 afterwards is the endpoint working.
     assert secured.post(
         "/api/boxes/eng-a/upgrade", json={}, headers=_bearer("fleet:write")
-    ).status_code in (200, 404, 409)
-
-
-def test_a_substrate_failure_upgrading_is_502_not_409(client, monkeypatch):
-    """Matching `POST /api/boxes`, which answers the same class of failure the
-    same way. 409 would tell the caller they asked for the wrong thing."""
-    import flotta.provision as provision
-
-    def explode(box_id, *, store, image=None, **kwargs):
-        raise provision.UpgradeFailed("could not upgrade box b-1: flyctl exploded")
-
-    monkeypatch.setattr(provision, "upgrade_box", explode)
-    response = client.post("/api/boxes/eng-a/upgrade", json={})
-    assert response.status_code == 502
-    assert "flyctl exploded" in response.json()["detail"]
+    ).status_code in (202, 404, 409)
 
 
 # -- the machine panel ------------------------------------------------------
@@ -1966,31 +1978,6 @@ def async_client(fleet):
     app = create_app(store_factory=lambda: FleetStore(fleet), run_loop=False, background=True)
     with TestClient(app) as c:
         yield c
-
-
-def test_an_upgrade_answers_before_the_substrate_does(async_client, monkeypatch):
-    """`flyctl machine update` waits up to 300s and the proxy in front of this
-    cuts at 60. Held open, this answers `502 Application failed to respond`
-    while the upgrade carries on — the exact failure `POST /api/boxes` had."""
-    import flotta.provision as provision
-
-    started = threading.Event()
-
-    def slow(box_id, **kwargs):
-        started.set()
-        time.sleep(0.2)
-        return {"box_id": box_id}
-
-    monkeypatch.setattr(provision, "upgrade_box", slow)
-    monkeypatch.setattr(provision, "_fleet_image", lambda env=None, **kw: "registry/x:new")
-
-    response = async_client.post("/api/boxes/eng-a/upgrade")
-
-    assert response.status_code == 202
-    body = response.json()
-    assert body["image"] == "registry/x:new"
-    assert body["started"] is True
-    assert started.wait(timeout=5), "the upgrade should be running on a thread"
 
 
 def test_the_upgrade_waits_for_a_fresh_fleet_image(async_client, monkeypatch):
@@ -2224,52 +2211,31 @@ def test_the_update_answers_immediately_and_builds_on_a_thread(async_client, fle
         assert store.latest_build().image == "registry/x:built"
 
 
-def test_every_live_agent_is_rolled_onto_the_new_image(async_client, fleet, monkeypatch):
+def test_a_finished_build_queues_every_agent_your_own_first(async_client, fleet, monkeypatch):
+    """The build ends in a rollout (FLOTTA-319), not a roll: nothing restarts here."""
     _no_build(monkeypatch)
     monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
+    _no_direct_upgrade(monkeypatch)
     import flotta.provision as provision
 
-    rolled: list[str] = []
-    monkeypatch.setattr(
-        provision,
-        "upgrade_box",
-        lambda box_id, **kw: rolled.append(kw.get("image")) or {"box_id": box_id},
-    )
-
-    async_client.post("/api/hermes/update", json={"hermes_ref": "v1"})
-
-    assert _wait(lambda: rolled), "no agent was rolled"
-    assert rolled == ["registry/x:built"]
-
-
-def test_rolling_stops_at_the_first_agent_that_fails(async_client, fleet, monkeypatch):
-    """The first agent is the canary.
-
-    A Hermes that will not serve should cost one agent a restart, not the
-    fleet — and `upgrade_box` leaves a failed agent exactly as it was, which is
-    what makes stopping a recovery rather than a half-migrated fleet.
-    """
-    _no_build(monkeypatch)
-    monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
-    import flotta.provision as provision
-    from flotta.provision import UpgradeFailed
-
-    attempts: list[str] = []
-
-    def refuse(box_id, **kw):
-        attempts.append(box_id)
-        raise UpgradeFailed("the substrate said no")
-
-    monkeypatch.setattr(provision, "upgrade_box", refuse)
+    # Which image each agent runs is asked of the substrate; nothing here may run flyctl.
+    monkeypatch.setattr(provision, "_peek_image", lambda impl, endpoint: None)
     with FleetStore(fleet) as store:
-        second = store.create_box("eng-second")
-        store.update_box_status(second.id, "running", endpoint="fly://app/m2")
+        store.create_org("agency-z", "Agency Z")
+        store.create_client("agency-z", "acme", "Acme")
+        theirs = store.create_box("theirs", org="agency-z", client="acme")
+        store.update_box_status(theirs.id, "running", endpoint="fly://app/m9")
 
     async_client.post("/api/hermes/update", json={"hermes_ref": "v1"})
 
-    assert _wait(lambda: attempts)
-    time.sleep(0.3)
-    assert len(attempts) == 1, f"rolling continued past a failure: {attempts}"
+    with FleetStore(fleet) as store:
+        assert _wait(lambda: store.active_rollout() is not None), "no rollout started"
+        rollout = store.active_rollout()
+        assert rollout.image == "registry/x:built"
+        by_box = {u.box_id: u for u in store.list_upgrades(rollout_id=rollout.id)}
+        own = store.get_box_by_name("eng-a")
+        assert by_box[own.id].canary and by_box[own.id].waiting != "canary"
+        assert by_box[theirs.id].waiting == "canary", "a client's agent waits for yours"
 
 
 def test_a_failed_build_touches_no_agent(async_client, fleet, monkeypatch):
@@ -2325,54 +2291,16 @@ def test_builds_are_listed_newest_first(client, fleet):
     assert builds[0]["status"] == "building"
 
 
-def test_a_second_update_during_the_roll_is_refused_too(async_client, fleet, monkeypatch):
-    """The lock has to cover the whole operation.
-
-    `finish_build` used to run the moment the image existed, so "one update at
-    a time" was true for the build minutes and false for the roll — a second
-    POST could start while agents were still moving.
-    """
+def test_a_second_update_during_a_rollout_is_refused(client, fleet, monkeypatch):
+    """One image moving through the fleet at a time."""
     _no_build(monkeypatch)
     monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
-    import flotta.provision as provision
-
-    rolling = threading.Event()
-    release = threading.Event()
-
-    def slow_roll(box_id, **kw):
-        rolling.set()
-        release.wait(timeout=5)
-        return {"box_id": box_id}
-
-    monkeypatch.setattr(provision, "upgrade_box", slow_roll)
-    async_client.post("/api/hermes/update", json={"hermes_ref": "v1"})
-
-    assert rolling.wait(timeout=5), "the roll never started"
-    try:
-        second = async_client.post("/api/hermes/update", json={"hermes_ref": "v2"})
-        assert second.status_code == 409, "a second update started while agents were moving"
-        assert "rolling" in second.json()["detail"]
-    finally:
-        release.set()
-
-
-def test_a_roll_that_fails_records_which_agent(async_client, fleet, monkeypatch):
-    """Otherwise the build row says `rolling` forever and the only trace is a
-    per-agent event somebody has to go looking for."""
-    _no_build(monkeypatch)
-    monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
-    import flotta.provision as provision
-    from flotta.provision import UpgradeFailed
-
-    monkeypatch.setattr(
-        provision, "upgrade_box", lambda box_id, **kw: (_ for _ in ()).throw(UpgradeFailed("nope"))
-    )
-
-    async_client.post("/api/hermes/update", json={"hermes_ref": "v1"})
-
     with FleetStore(fleet) as store:
-        assert _wait(lambda: _status(store) == "failed")
-        assert "eng-a" in store.latest_build().error
+        store.start_rollout("registry/x:1", hermes_ref="v1")
+
+    second = client.post("/api/hermes/update", json={"hermes_ref": "v2"})
+    assert second.status_code == 409
+    assert "rollout" in second.json()["detail"]
 
 
 def test_an_abandoned_build_stops_blocking_after_an_hour(fleet):

@@ -240,6 +240,7 @@ def build_box_image(
             "--remote-only",
             "--ha=false",
             "--yes",
+            *_label_args(ref),
             str(context),
             runner=runner,
             timeout=timeout_s,
@@ -260,6 +261,15 @@ def build_box_image(
             "Nothing has been changed for any agent."
         )
     return image
+
+
+def _label_args(ref: str) -> list[str]:
+    """`--image-label` naming the commit and Hermes ref, when this process knows
+    its commit (FLOTTA-319: what production checks staging has passed)."""
+    from flotta.box.image import build_commit, image_label
+
+    commit = build_commit()
+    return ["--image-label", image_label(commit, ref)] if commit else []
 
 
 def _released_image(app: str, runner: Runner | None) -> str | None:

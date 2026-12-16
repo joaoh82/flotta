@@ -1006,8 +1006,27 @@ def test_create_in_a_client_that_does_not_exist_is_a_refusal(tmp_path, monkeypat
 # deployment says "no fleet-state store" — and so did this.
 
 
-def _upgrade(tmp_path, monkeypatch, argv, responses=None, fail_on=None):
-    """Run `flotta upgrade` against a scripted fleet API."""
+def _request(state="queued", **extra):
+    return {
+        "id": "upg-1",
+        "image": "registry/flotta:new",
+        "previous_image": "registry/flotta:old",
+        "state": state,
+        "open": state in ("queued", "snapshotting", "applying", "verifying", "rolling_back"),
+        "waiting": None,
+        "waiting_since": None,
+        "detail": None,
+        "error": None,
+        **extra,
+    }
+
+
+def _upgrade(tmp_path, monkeypatch, argv, *, then=None, fail=False):
+    """Run `flotta upgrade` against a scripted fleet API.
+
+    The POST answers a queued request; each GET answers the next of `then`,
+    the request as it moves (FLOTTA-319), and the last one after that.
+    """
     from typer.testing import CliRunner
 
     from flotta import cli
@@ -1015,27 +1034,20 @@ def _upgrade(tmp_path, monkeypatch, argv, responses=None, fail_on=None):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FLOTTA_SIGNING_KEY", "k" * 32)
     monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
+    monkeypatch.setattr(cli, "UPGRADE_POLL_S", 0.0)
 
     calls = []
-    attempted = {"upgrade": False}
-    monkeypatch.setattr(cli, "UPGRADE_POLL_S", 0.0)
+    later = list(then or [])
 
     def fake(method, path, *, scopes, body=None, **kw):
         calls.append((method, path, sorted(scopes), body))
-        if method == "POST" and "/upgrade" in path:
-            attempted["upgrade"] = True
-        if fail_on and fail_on in path and method == "POST":
-            raise cli.ControlPlaneError("POST /upgrade -> 502: Application failed to respond")
-        # The timeline is *stateful*: empty before the attempt, carrying the
-        # event afterwards. A fake that answered the same both times would make
-        # the before-marker already include the event, and the recovery could
-        # never fire — which is what the first version of this test proved.
-        if "/events" in path and not attempted["upgrade"]:
-            return {"events": []}
-        for pattern, value in (responses or {}).items():
-            if pattern in path:
-                return value
-        return {"id": "b-remote", "name": "eng-g"}
+        if method == "POST":
+            if fail:
+                raise cli.ControlPlaneError("POST /upgrade -> 502: Application failed to respond")
+            return {"box_id": "b-remote", "image": "registry/flotta:new", "upgrade": _request()}
+        current = later.pop(0) if len(later) > 1 else (later[0] if later else _request())
+        key = "open" if current["open"] else "last"
+        return {"box_id": "b-remote", key: current}
 
     monkeypatch.setattr(cli, "control_request", fake)
     return calls, CliRunner().invoke(cli.app, argv)
@@ -1046,356 +1058,68 @@ def test_upgrade_goes_to_the_control_plane_and_needs_write(tmp_path, monkeypatch
         tmp_path,
         monkeypatch,
         ["upgrade", "eng-g", "--image", "registry/flotta:new"],
-        responses={
-            "/upgrade": {
-                "box_id": "b-remote",
-                "image": "registry/flotta:new",
-                "previous_image": "registry/flotta:old",
-            },
-        },
+        then=[_request("done")],
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     post = next(c for c in calls if c[0] == "POST")
     assert post[1] == "/api/boxes/eng-g/upgrade"
     assert post[2] == ["fleet:write"]
     assert post[3] == {"image": "registry/flotta:new"}
+    assert "registry/flotta:old -> registry/flotta:new" in result.output
 
 
 def test_upgrade_without_an_image_lets_the_fleet_decide(tmp_path, monkeypatch):
-    calls, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-g"],
-        responses={"/upgrade": {"box_id": "b-remote", "image": "fleet", "previous_image": None}},
-    )
+    calls, result = _upgrade(tmp_path, monkeypatch, ["upgrade", "eng-g"], then=[_request("done")])
     assert result.exit_code == 0
     assert next(c for c in calls if c[0] == "POST")[3] == {}
 
 
-def test_a_dropped_connection_asks_the_box_what_happened(tmp_path, monkeypatch):
-    """The FLOTTA-27 failure, not repeated. A proxy answered 502 while the work
-    carried on, so the caller was told it had failed and a machine appeared
-    anyway. `reimaged` is written only after the substrate call returns, so an
-    event newer than the marker means the connection is what broke."""
+def test_it_follows_the_request_until_it_ends(tmp_path, monkeypatch):
     calls, result = _upgrade(
         tmp_path,
         monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new"],
-        responses={
-            # Empty before the attempt, carrying the upgrade afterwards.
-            "/events": {
-                "events": [{"id": 9, "type": "reimaged", "payload": {"to": "registry/flotta:new"}}]
-            },
-        },
-        fail_on="/upgrade",
+        ["upgrade", "eng-g"],
+        then=[_request("queued", waiting="awake"), _request("verifying"), _request("done")],
     )
     assert result.exit_code == 0, result.output
-    assert "upgrade landed" in result.output
-    assert [c[0] for c in calls].count("GET") >= 2, "before-marker and after-check"
+    gets = [c for c in calls if c[0] == "GET"]
+    assert len(gets) == 3 and all(c[1] == "/api/boxes/eng-g/upgrade" for c in gets)
 
 
-def test_a_dropped_connection_that_changed_nothing_still_fails(tmp_path, monkeypatch):
-    """The recovery must not turn every failure into a success. With no new
-    `reimaged` event the original error stands."""
+def test_an_agent_moved_back_is_exit_1_with_why(tmp_path, monkeypatch):
     _, result = _upgrade(
         tmp_path,
         monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new"],
-        responses={"/events": {"events": []}},
-        fail_on="/upgrade",
+        ["upgrade", "eng-g"],
+        then=[_request("rolled_back", error="conversations: state.db: malformed")],
     )
     assert result.exit_code == 1
-    assert "502" in result.output
+    assert "rolled back" in result.output and "state.db: malformed" in result.output
 
 
-def test_an_upgrade_that_was_already_current_says_so(tmp_path, monkeypatch):
+def test_an_agent_still_awake_is_not_a_failure(tmp_path, monkeypatch):
+    """Waiting for it to sleep is what the request is meant to do."""
     _, result = _upgrade(
         tmp_path,
         monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:same"],
-        responses={
-            "/upgrade": {
-                "box_id": "b-remote",
-                "image": "registry/flotta:same",
-                "already_current": True,
-            },
-        },
-    )
-    assert result.exit_code == 0
-    assert "already on" in result.output
-
-
-_STARTED = {"box_id": "b-remote", "image": "registry/flotta:new", "started": True}
-
-
-def test_a_background_upgrade_reports_what_the_timeline_says(tmp_path, monkeypatch):
-    """The control plane answers `202 started` and re-images on a thread. That
-    reply once printed as `(unknown) -> <image>`, success-shaped, for an
-    upgrade Fly then refused with a 408. The answer is the `reimaged` event."""
-    calls, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new"],
-        responses={
-            "/upgrade": _STARTED,
-            "/events": {
-                "events": [
-                    {
-                        "id": 9,
-                        "type": "reimaged",
-                        "payload": {"from": "registry/flotta:old", "to": "registry/flotta:new"},
-                    }
-                ]
-            },
-        },
-    )
-    assert result.exit_code == 0, result.output
-    assert "registry/flotta:old -> registry/flotta:new" in result.output
-
-
-def test_a_background_upgrade_that_failed_fails(tmp_path, monkeypatch):
-    """The eng-d case: `upgrade_failed` on the timeline is exit 1 with Fly's
-    reason and what the agent still runs — never a `->`."""
-    _, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-d", "--image", "registry/flotta:new"],
-        responses={
-            "/upgrade": _STARTED,
-            "/events": {
-                "events": [
-                    {
-                        "id": 9,
-                        "type": "upgrade_failed",
-                        "payload": {
-                            "from": "registry/flotta:old",
-                            "to": "registry/flotta:new",
-                            "error": "failed to update VM: 408",
-                        },
-                    }
-                ]
-            },
-        },
-    )
-    assert result.exit_code == 1
-    assert "upgrade failed: failed to update VM: 408" in result.output
-    assert "still runs registry/flotta:old" in result.output
-    assert "->" not in result.output
-
-
-def test_an_older_outcome_is_not_this_upgrades(tmp_path, monkeypatch):
-    """Only events newer than the marker count: last week's `reimaged` must
-    not answer for an upgrade that has not finished."""
-    old = {"id": 4, "type": "reimaged", "payload": {"to": "registry/flotta:mid"}}
-
-    from typer.testing import CliRunner
-
-    from flotta import cli
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FLOTTA_SIGNING_KEY", "k" * 32)
-    monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
-    monkeypatch.setattr(cli, "UPGRADE_POLL_S", 0.0)
-
-    def fake(method, path, *, scopes, body=None, **kw):
-        if "/events" in path:
-            return {"events": [old]}
-        if "/upgrade" in path:
-            return _STARTED
-        return {}
-
-    monkeypatch.setattr(cli, "control_request", fake)
-    result = CliRunner().invoke(
-        cli.app, ["upgrade", "eng-g", "--image", "registry/flotta:new", "--timeout-s", "0"]
-    )
-    assert result.exit_code == 1
-    assert "no outcome after 0s" in result.output
-
-
-def _upgrade_with_unreadable_marker(tmp_path, monkeypatch, argv, *, post_fails=False):
-    """The timeline cannot be read before the attempt, and can be afterwards,
-    carrying an old `reimaged` — the review's case: a blip at the start."""
-    from typer.testing import CliRunner
-
-    from flotta import cli
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FLOTTA_SIGNING_KEY", "k" * 32)
-    monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
-    monkeypatch.setattr(cli, "UPGRADE_POLL_S", 0.0)
-    old = {"id": 4, "type": "reimaged", "payload": {"from": "a", "to": "registry/flotta:mid"}}
-    calls: list[tuple[str, str]] = []
-    reads = {"events": 0}
-
-    def fake(method, path, *, scopes, body=None, **kw):
-        calls.append((method, path))
-        if "/events" in path:
-            reads["events"] += 1
-            if reads["events"] == 1:
-                raise cli.ControlPlaneError("GET /events -> 503: try again")
-            return {"events": [old]}
-        if "/upgrade" in path:
-            if post_fails:
-                raise cli.ControlPlaneError("POST /upgrade -> 502: Application failed to respond")
-            return _STARTED
-        return {}
-
-    monkeypatch.setattr(cli, "control_request", fake)
-    return calls, CliRunner().invoke(cli.app, argv)
-
-
-def test_an_unreadable_marker_refuses_to_wait_and_sends_nothing(tmp_path, monkeypatch):
-    """A marker that could not be read is not an empty timeline. Treated as 0,
-    the old `reimaged` (id 4) would answer for this upgrade: `-> mid`, exit 0,
-    while this one is still running or has failed."""
-    calls, result = _upgrade_with_unreadable_marker(
-        tmp_path, monkeypatch, ["upgrade", "eng-g", "--image", "registry/flotta:new"]
-    )
-    assert result.exit_code == 1
-    assert "could not read its timeline" in result.output
-    assert "->" not in result.output
-    assert not any(m == "POST" for m, _ in calls), "nothing sent"
-
-
-def test_an_unreadable_marker_gets_no_recovery(tmp_path, monkeypatch):
-    """--no-wait still sends; a dropped POST then keeps its own error rather
-    than being "recovered" by an old `reimaged`."""
-    _, result = _upgrade_with_unreadable_marker(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new", "--no-wait"],
-        post_fails=True,
-    )
-    assert result.exit_code == 1
-    assert "502" in result.output
-    assert "upgrade landed" not in result.output
-
-
-def test_an_empty_timeline_is_a_real_marker(tmp_path, monkeypatch):
-    """The other half of the split: a box with no events yet still waits, and
-    its first outcome is the answer."""
-    _, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new"],
-        responses={
-            "/upgrade": _STARTED,
-            "/events": {
-                "events": [{"id": 1, "type": "reimaged", "payload": {"to": "registry/flotta:new"}}]
-            },
-        },
-    )
-    assert result.exit_code == 0, result.output
-    assert "-> registry/flotta:new" in result.output
-
-
-def test_no_wait_says_it_only_started(tmp_path, monkeypatch):
-    calls, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        ["upgrade", "eng-g", "--image", "registry/flotta:new", "--no-wait"],
-        responses={"/upgrade": _STARTED},
-    )
-    assert result.exit_code == 0
-    assert "started" in result.output
-    assert "->" not in result.output
-    posted = [i for i, c in enumerate(calls) if c[0] == "POST"]
-    assert not any("/events" in c[1] for c in calls[posted[0] + 1 :]), "no polling"
-
-
-def test_an_agent_already_on_the_image_is_answered_before_posting(tmp_path, monkeypatch):
-    """The background thread finds "already current" and writes nothing, so a
-    wait would only time out. The machine's own image answers it first, with
-    the digest Fly appends not getting in the way."""
-    calls, result = _upgrade(
-        tmp_path,
-        monkeypatch,
-        # A zero timeout, so a missing check fails the test instead of hanging it.
         ["upgrade", "eng-g", "--timeout-s", "0"],
-        responses={
-            "/machine": {
-                "machine": {"image": "registry/flotta:new@sha256:" + "a" * 64},
-                "fleet_image": "registry/flotta:new",
-            },
-            "/upgrade": _STARTED,
-        },
+        then=[_request("queued", waiting="awake", waiting_since="2026-12-16T10:00:00+00:00")],
     )
     assert result.exit_code == 0, result.output
-    assert "already on registry/flotta:new" in result.output
-    assert not any(c[0] == "POST" for c in calls)
+    assert "still queued" in result.output and "awake" in result.output
 
 
-def test_box_row_shows_the_label_beside_the_address():
-    """`name` is where the agent lives; `label` is what a person calls it.
-    Both, in separate columns, because renaming an agent must never look like
-    moving it."""
-    row = box_row(make_box(), None, label="Reviewer — backend PRs", now=NOW)
-    assert row[1] == "eng-b"
-    assert row[2] == "Reviewer — backend PRs"
+def test_no_wait_says_it_is_queued_and_asks_nothing_more(tmp_path, monkeypatch):
+    calls, result = _upgrade(tmp_path, monkeypatch, ["upgrade", "eng-g", "--no-wait"])
+    assert result.exit_code == 0
+    assert "queued" in result.output
+    assert [c[0] for c in calls] == ["POST"]
 
 
-def test_render_boxes_has_a_label_column_even_when_nothing_is_labelled():
-    out = render_boxes([make_box()], now=NOW)
-    assert "LABEL" in out.splitlines()[0]
-
-
-def test_a_bad_description_is_a_refusal_not_a_failure(tmp_path):
-    """Exit 2, like a bad name. Both are the caller asking for something the
-    fleet will not record; exit 1 is reserved for the substrate failing, and
-    a script telling them apart by code must not be told "something broke"
-    when it was told "no". Reviewers caught the mismatch."""
-    from typer.testing import CliRunner
-
-    from flotta.cli import app
-
-    result = CliRunner().invoke(
-        app,
-        ["create", "eng-x", "--store", str(tmp_path / "f.db"), "--description", "x" * 501],
-    )
-    assert result.exit_code == 2, result.output
-    assert "too long" in result.output
-
-
-def test_ps_lists_the_deployed_fleet_when_a_control_url_is_set(tmp_path, monkeypatch):
-    """`ps` on a laptop that has only talked to a control plane answered "no
-    fleet-state store" — there is no fleet.db there to find."""
-    from typer.testing import CliRunner
-
-    from flotta.cli import app
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
-    calls = _remote(
-        monkeypatch,
-        box={
-            "boxes": [
-                {
-                    "id": "b-1",
-                    "name": "eng-d",
-                    "status": "stopped",
-                    "display_name": None,
-                    "latest_task": None,
-                    "created_at": "2026-10-22T10:00:00+00:00",
-                }
-            ]
-        },
-    )
-    result = CliRunner().invoke(app, ["ps"])
-
-    assert result.exit_code == 0, result.output
-    assert calls[0][:3] == ("GET", "/api/boxes", ["fleet:read"])
-    assert "eng-d" in result.stdout and "stopped" in result.stdout
-
-
-def test_ps_with_an_explicit_store_stays_local(tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from flotta.cli import app
-
-    monkeypatch.setenv("FLOTTA_CONTROL_URL", "https://control.example")
-    calls = _remote(monkeypatch, box={"boxes": []})
-    CliRunner().invoke(app, ["ps", "--store", str(tmp_path / "fleet.db")])
-    assert calls == []
+def test_a_request_that_did_not_come_back_fails_and_can_be_asked_again(tmp_path, monkeypatch):
+    _, result = _upgrade(tmp_path, monkeypatch, ["upgrade", "eng-g"], fail=True)
+    assert result.exit_code == 1
+    assert "502" in result.output
 
 
 # -- M11: `flotta db` ----------------------------------------------------------

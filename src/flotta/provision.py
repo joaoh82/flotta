@@ -278,6 +278,119 @@ class ProvisionError(Exception):
     """Base error for provisioning operations."""
 
 
+# --- one change to an agent's machine at a time (FLOTTA-319) ------------------
+#
+# Fly runs one `machine update` at a time on a machine and refuses a second
+# ("concurrent update in progress"). An upgrade, a repair, a resize, a model
+# change and a screen switch are each one, and nothing stopped two of them
+# meeting: on 16 Dec 2026 two clicks on Upgrade and one on Repair landed within
+# thirty seconds on eng-r, and the timeline ended on Fly's refusal although the
+# first upgrade had worked. So each of them now holds the agent's lease
+# (`box_leases`) while it changes the machine. It is in the store, not the
+# process, because two control planes overlap on every deploy.
+
+#: How long a lease lasts unless renewed. Longer than any one step (flyctl's
+#: own limit is 300s), so it ends only when its holder has died.
+MACHINE_LEASE_TTL_S = 900.0
+#: How often a waiting caller asks again.
+MACHINE_LEASE_POLL_S = 2.0
+#: How long a wake waits for a change to finish before giving up: inside the
+#: door's 240s budget for a wake.
+WAKE_LEASE_WAIT_S = 180.0
+
+_HELD = threading.local()
+
+
+class MachineBusy(ProvisionError):
+    """Another change to this agent's machine is under way.
+
+    The API answers 409 with this message, which says what is running and since
+    when, so the person can try again rather than meet Fly's refusal later.
+    """
+
+    def __init__(self, box_id: str, what: str, since: str) -> None:
+        super().__init__(
+            f"this agent's machine is being changed right now ({what}, since {since}); "
+            "try again in a few minutes"
+        )
+        self.box_id = box_id
+        self.what = what
+        self.since = since
+
+
+def _held_here() -> dict[str, str]:
+    held = getattr(_HELD, "boxes", None)
+    if held is None:
+        held = {}
+        _HELD.boxes = held
+    return held
+
+
+@contextlib.contextmanager
+def machine_change(
+    store: FleetStore,
+    box_id: str,
+    what: str,
+    *,
+    wait_s: float = 0.0,
+    holder: str | None = None,
+) -> Any:
+    """Hold `box_id`'s machine for one change, or raise `MachineBusy`.
+
+    **Re-entrant within a thread**: `repair_connection` rotates the identity,
+    and `set_custom_image` upgrades, and each of those holds it too. `wait_s`
+    is how long to wait for another holder to finish first.
+    """
+    held = _held_here()
+    if box_id in held:
+        yield held[box_id]
+        return
+    mine = holder or f"{what}:{secrets_module.token_hex(6)}"
+    deadline = time.monotonic() + wait_s
+    while True:
+        busy = store.acquire_lease(box_id, holder=mine, what=what, ttl_s=MACHINE_LEASE_TTL_S)
+        if busy is None:
+            break
+        if time.monotonic() >= deadline:
+            raise MachineBusy(box_id, busy.what, busy.acquired_at)
+        time.sleep(MACHINE_LEASE_POLL_S)
+    held[box_id] = mine
+    try:
+        yield mine
+    finally:
+        held.pop(box_id, None)
+        with contextlib.suppress(Exception):
+            store.release_lease(box_id, holder=mine)
+
+
+def renew_machine_change(store: FleetStore, box_id: str, what: str) -> None:
+    """Push this thread's lease on `box_id` out by another `MACHINE_LEASE_TTL_S`."""
+    mine = _held_here().get(box_id)
+    if mine is not None:
+        store.acquire_lease(box_id, holder=mine, what=what, ttl_s=MACHINE_LEASE_TTL_S)
+
+
+def _changes_machine(
+    what: str, *, wait_s: float = 0.0
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Run the decorated `f(box_id, *, store, ...)` holding the agent's machine."""
+    import functools
+
+    def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        def held(*args: Any, **kwargs: Any) -> Any:
+            box_id = args[0] if args else kwargs.get("box_id")
+            store = kwargs.get("store")
+            if store is None or not isinstance(box_id, str):
+                return func(*args, **kwargs)
+            with machine_change(store, box_id, what, wait_s=wait_s):
+                return func(*args, **kwargs)
+
+        return held
+
+    return decorate
+
+
 class BoxOccupied(ProvisionError):
     """Another live box already claims the machine this one would adopt.
 
@@ -866,6 +979,7 @@ COMMIT_AUTHOR = "commit_author"
 COMMIT_AUTHOR_REFRESH_FAILED = "commit_author_refresh_failed"
 
 
+@_changes_machine("its commit author", wait_s=30.0)
 def refresh_author(
     box_id: str,
     *,
@@ -2078,6 +2192,7 @@ def _observed_state(impl: Backend, endpoint: str, *, assume: str) -> str:
         return assume
 
 
+@_changes_machine("putting it to sleep")
 def stop_box(
     box_id: str,
     *,
@@ -2173,6 +2288,7 @@ class UpgradeFailed(ProvisionError):
 SOUL_PATH = "/data/hermes/SOUL.md"
 
 
+@_changes_machine("writing its instructions", wait_s=30.0)
 def set_instructions(
     box_id: str,
     instructions: str | None,
@@ -2267,6 +2383,7 @@ def set_instructions(
     }
 
 
+@_changes_machine("reading its skills", wait_s=30.0)
 def read_agent_skills(
     box_id: str,
     *,
@@ -2359,6 +2476,7 @@ def _config_command(changes: list[list[Any]]) -> str:
     return f"printf %s {script} | base64 -d | {BOX_PYTHON} - {HERMES_HOME} {payload}"
 
 
+@_changes_machine("writing its rules", wait_s=30.0)
 def set_rules(
     box_id: str,
     rules: Rules,
@@ -2705,6 +2823,7 @@ def set_mcp_grants(
     }
 
 
+@_changes_machine("writing its MCP config", wait_s=30.0)
 def rewrite_mcp_config(
     box_id: str,
     *,
@@ -2783,6 +2902,7 @@ def mcp_grants_of(box_id: str, *, store: FleetStore) -> dict[str, Any]:
     }
 
 
+@_changes_machine("changing its image")
 def set_custom_image(
     box_id: str,
     image: str,
@@ -2836,6 +2956,7 @@ def _image_lock(box_id: str) -> threading.Lock:
         return _IMAGE_LOCKS.setdefault(box_id, threading.Lock())
 
 
+@_changes_machine("upgrade")
 def upgrade_box(
     box_id: str,
     *,
@@ -2925,6 +3046,31 @@ def upgrade_box(
     except NotSupported as exc:
         raise ProvisionError(f"this substrate cannot re-image a box: {exc}") from exc
     except BackendError as exc:
+        # **Ask the machine, not flyctl** (FLOTTA-177). Fly answers 408 when it
+        # stops waiting, and the update carries on and lands minutes later;
+        # "nothing was changed" was then a lie on the timeline for good. So
+        # wait for the machine to settle and read what it runs.
+        landed = _image_after_error(impl, target)
+        if landed and _same_image(landed, target_image):
+            store.add_event(
+                "box",
+                box_id,
+                "reimaged",
+                {
+                    "reason": reason,
+                    "from": before,
+                    "to": landed,
+                    "note": f"the substrate answered an error, and the update landed: {exc}"[:500],
+                },
+            )
+            return {
+                "box_id": box_id,
+                "image": landed,
+                "previous_image": before,
+                "already_current": False,
+            }
+        if landed:
+            peeked = landed
         # The row is untouched, so the agent is exactly as it was. That is the
         # acceptance criterion that matters: a failed upgrade must not leave a
         # half-migrated box.
@@ -2974,11 +3120,31 @@ def upgrade_box(
     }
 
 
+#: How long to wait, after the substrate answered an error, for the machine to
+#: settle before reading what it runs (FLOTTA-177: Fly finished one 31 minutes
+#: after answering 408, but most land within a few).
+SETTLE_AFTER_ERROR_S = 300.0
+SETTLE_POLL_S = 5.0
+_STABLE_STATES = ("started", "stopped", "suspended", "gone")
+
+
+def _image_after_error(impl: Backend, target: str, *, timeout_s: float | None = None) -> str | None:
+    """What the machine runs once it has settled, or None when it cannot be read."""
+    deadline = time.monotonic() + (SETTLE_AFTER_ERROR_S if timeout_s is None else timeout_s)
+    while True:
+        state = _observed_state(impl, target, assume="unknown")
+        if state in _STABLE_STATES or state == "unknown" or time.monotonic() >= deadline:
+            break
+        time.sleep(SETTLE_POLL_S)
+    return _peek_image(impl, target)
+
+
 #: The event a rotation writes. The token is never in it — only when it ends
 #: and what it may do.
 IDENTITY_ROTATED = "identity_rotated"
 
 
+@_changes_machine("a new identity")
 def rotate_identity(
     box_id: str,
     *,
@@ -3153,6 +3319,7 @@ def connection_of(box: Any, info: Any, *, env: Mapping[str, str] | None = None) 
     return out
 
 
+@_changes_machine("repairing its connection")
 def repair_connection(
     box_id: str,
     *,
@@ -3343,6 +3510,7 @@ def _rewrite_provider(
         raise UpgradeFailed(f"{remove_failed}: {exc}") from exc
 
 
+@_changes_machine("moving it onto the gateway")
 def join_gateway(
     box_id: str,
     *,
@@ -3393,6 +3561,7 @@ def join_gateway(
     return {"box_id": box.id, "name": box.name, "model": model, "via": via}
 
 
+@_changes_machine("moving it off the gateway")
 def leave_gateway(
     box_id: str,
     *,
@@ -3607,6 +3776,7 @@ def begin_model_change(box_id: str, model: str | None, *, store: FleetStore) -> 
     return {"box_id": box.id, "name": box.name, "model": effective, "source": source}
 
 
+@_changes_machine("a model change")
 def set_model(
     box_id: str,
     model: str | None,
@@ -3811,6 +3981,7 @@ def begin_resize(
     return out
 
 
+@_changes_machine("a size change")
 def resize_box(
     box_id: str,
     memory_mb: object,
@@ -4009,6 +4180,7 @@ def begin_screen_change(
     return out
 
 
+@_changes_machine("switching its screen")
 def set_screen(
     box_id: str,
     screen: bool,
@@ -4375,6 +4547,7 @@ def _peek_image(impl: Backend, target: str) -> str | None:
         return None
 
 
+@_changes_machine("starting it")
 def start_box(
     box_id: str,
     *,
@@ -4460,6 +4633,7 @@ def suspended_wake_message(box: Box, org: Org) -> str:
     return f"{box.name} was not woken: org {org.id!r} is suspended. {SUSPENDED_HINT.capitalize()}."
 
 
+@_changes_machine("waking it", wait_s=WAKE_LEASE_WAIT_S)
 def wake_box(
     box_id: str,
     *,
@@ -5051,7 +5225,18 @@ UPGRADE_SKIPPED_EVENT = "upgrade_skipped"
 #: these moves its idle clock or the hold's cap, or every press of "Update
 #: agents" would buy a forgotten takeover four more hours.
 NOT_ACTIVITY = frozenset(
-    {UPGRADE_SKIPPED_EVENT, SCREEN_HOLD_FORCED_EVENT, SCREEN_HOLD_LAPSED_EVENT}
+    {
+        UPGRADE_SKIPPED_EVENT,
+        SCREEN_HOLD_FORCED_EVENT,
+        SCREEN_HOLD_LAPSED_EVENT,
+        # FLOTTA-319: an upgrade the fleet applied while the agent slept is not
+        # the agent being used, and must not show as its last activity.
+        "upgrade_requested",
+        "upgrade_canceled",
+        "upgrade_rolled_back",
+        "upgrade_failed",
+        "reimaged",
+    }
 )
 #: Hermes's holders. Anything else the door reports is refused.
 SCREEN_HUMAN = "human"

@@ -982,9 +982,13 @@ fly-up: fly-whoami
     # started again, unless a clone may still be running — then it stays
     # stopped and the error says so. Then deploy once more so the release
     # completes. Any other deploy error is left alone.
+    # The image is tagged with the commit and the Hermes ref it is built from
+    # (FLOTTA-319), which is how production tells an image staging passed.
+    COMMIT=${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 0000000)}
+    LABEL=$(uv run python -c "from flotta.box.image import image_label; print(image_label('$COMMIT', '$REF'))")
     deploy() {
       flyctl deploy --config "$TMP/fly.toml" --dockerfile "$TMP/Dockerfile" \
-        --app "$APP" --ha=false --yes .
+        --app "$APP" --ha=false --yes --image-label "$LABEL" .
     }
 
     echo "deploying (Hermes pinned at $REF)"
