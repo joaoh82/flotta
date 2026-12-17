@@ -675,3 +675,17 @@ def test_a_per_key_rate_limit_holds_across_connections_in_a_real_race(pg_store):
 
     outcomes = _race(pg_store, hit, count=8)
     assert sorted(outcomes) == ["RuntimeError"] * 5 + ["created"] * 3, outcomes
+
+
+def test_a_rollout_moves_through_its_states_on_postgres(pg_store):
+    """FLOTTA-327: `set_rollout_state` once passed 1 or 0 to `CASE WHEN`, which
+    SQLite takes and Postgres refuses, so every upgrade sweep on production
+    failed as soon as a rollout moved on from its canary."""
+    rollout = pg_store.start_rollout("registry/x:1", hermes_ref="v1.0.6")
+    pg_store.set_rollout_state(rollout.id, "rolling")
+    moved = pg_store.get_rollout(rollout.id)
+    assert moved.state == "rolling" and moved.finished_at is None
+    pg_store.set_rollout_state(rollout.id, "failed", error="an agent failed its check")
+    ended = pg_store.get_rollout(rollout.id)
+    assert ended.state == "failed" and ended.finished_at is not None
+    assert ended.error == "an agent failed its check"
