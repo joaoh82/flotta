@@ -5684,10 +5684,13 @@ class FleetStore:
 
     def set_rollout_state(self, rollout_id: str, state: str, *, error: str | None = None) -> None:
         finished = state in ("done", "failed", "canceled")
+        # Decided here, not in SQL: `CASE WHEN ?` with 1 or 0 is fine on SQLite
+        # and refused by Postgres (integer is not boolean), which failed every
+        # upgrade sweep on production once a rollout moved on (FLOTTA-327).
         self._conn.execute(
             "UPDATE rollouts SET state = ?, error = COALESCE(?, error), "
-            "finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE id = ?",
-            (state, error, 1 if finished else 0, _utcnow(), rollout_id),
+            "finished_at = COALESCE(?, finished_at) WHERE id = ?",
+            (state, error, _utcnow() if finished else None, rollout_id),
         )
 
     # -- machine leases -------------------------------------------------------
