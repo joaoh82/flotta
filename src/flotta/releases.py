@@ -78,6 +78,17 @@ TEST_WORD = "release-ok"
 #: starts a staging test again after one.
 RESTARTED = "the control plane restarted"
 TEST_RESTARTS = 3
+#: What staging says when it could not run a test at all: busy with another
+#: update, its test agent busy, or none configured. Not a verdict on the
+#: Hermes, so production asks again, and a build ended this way is tried again.
+NO_VERDICT = "staging could not run the test"
+#: How long staging waits for its own other work before it says so, and how
+#: often production tries to reach staging before it gives up for this time.
+TEST_BUSY_WAIT_S = 45 * 60.0
+START_TRIES = 5
+#: Who a staging test's build is requested by. Nobody joins it: it moves no
+#: agent when it ends, so an update joined to it would never happen.
+HERMES_TEST_BY = "hermes-test"
 
 #: How often automatic updates look for work.
 AUTO_EVERY_S = 300.0
@@ -102,6 +113,10 @@ def valid_ref(ref: str) -> bool:
 
 class UpdateRefused(Exception):
     """An update that cannot start, with a sentence a person can act on."""
+
+
+class StagingUnavailable(Exception):
+    """Staging gave no verdict: unreachable, busy, or not set up. Ask again later."""
 
 
 # --- what up to date is ----------------------------------------------------------
@@ -269,13 +284,39 @@ def ensure(
 
     commit = current_commit()
     image = image_for(store, ref, commit)
+    if image and after.get("all"):
+        # Every agent: a look at each machine, which on a large fleet is longer
+        # than the proxy in front of this waits. What could refuse it at once is
+        # asked here; the rest runs on a thread, as a build does.
+        _can_roll_out(store, image)
+
+        def roll() -> None:
+            own = store_factory()
+            try:
+                apply_after(own, after, image, ref, requested_by=requested_by)
+            except Exception as exc:  # noqa: BLE001 - a thread reports in the log
+                _log.warning("update of every agent onto %s failed: %s", image, exc)
+            finally:
+                own.close()
+
+        (hooks.spawn or _spawn)(roll, f"rollout-{ref}")
+        return {"state": "ready", "hermes_ref": ref, "image": image, "queued": []}
     if image:
-        queued = apply_after(store, after, image, ref, requested_by=requested_by)
+        refused: list[str] = []
+        queued = apply_after(store, after, image, ref, requested_by=requested_by, refused=refused)
+        if not queued and refused:
+            # Nothing moved, and something said why: a 202 here would be a
+            # button that reports success and does nothing.
+            raise UpdateRefused(refused[0])
         return {"state": "ready", "hermes_ref": ref, "image": image, "queued": queued}
 
     active = store.active_build()
     if active is not None:
-        if active.hermes_ref == ref and active.status in ("testing", "building"):
+        if (
+            active.hermes_ref == ref
+            and active.status in ("testing", "building")
+            and active.requested_by != HERMES_TEST_BY
+        ):
             joined = store.add_build_after(active.id, after)
             return {"state": joined.status, "hermes_ref": ref, "build": joined}
         raise UpdateRefused(
@@ -337,6 +378,11 @@ def run_pipeline(
         if build.status == "testing":
             try:
                 passed, detail = (hooks.test or staging_test)(ref)
+            except StagingUnavailable as exc:
+                # Not the Hermes's fault: the build ends saying so, and it is
+                # tried again (`ended_build_for` passes over it).
+                store.finish_build(build_id, error=f"{NO_VERDICT}, so no agent was changed: {exc}")
+                return
             except Exception as exc:  # noqa: BLE001 - a test that broke did not pass
                 passed, detail = False, f"{type(exc).__name__}: {exc}"
             if _canceled(store, build_id):
@@ -348,7 +394,8 @@ def run_pipeline(
                     error=f"Hermes {ref} failed its safety test, so no agent was changed: {detail}",
                 )
                 return
-            store.set_build_stage(build_id, "building", test_state="passed", tested=detail)
+            if not store.set_build_stage(build_id, "building", test_state="passed", tested=detail):
+                return  # closed meanwhile: stopped, or a newer process took over
         try:
             image = (hooks.build or _build_image)(ref)
         except Exception as exc:  # noqa: BLE001
@@ -357,7 +404,8 @@ def run_pipeline(
             return
         if _canceled(store, build_id):
             return
-        store.finish_build(build_id, image=image)
+        if not store.finish_build(build_id, image=image):
+            return  # closed meanwhile: whoever closed it decides what moves
         done = store.get_build(build_id)
         apply_after(
             store,
@@ -404,25 +452,33 @@ def apply_after(
     *,
     requested_by: str | None = None,
     build_id: str | None = None,
+    refused: list[str] | None = None,
 ) -> list[str]:
-    """Queue whoever `after` names onto `image`. Returns the upgrade ids queued."""
+    """Queue whoever `after` names onto `image`. Returns the upgrade ids queued.
+
+    Why an agent or a rollout was not queued goes into `refused` when given:
+    the caller who can still answer someone says it.
+    """
+    refused = [] if refused is None else refused
     from flotta.upgrades import ImageNotStaged, UpgradeRefused, request, start_rollout
 
     queued: list[str] = []
-    if after.get("all"):
-        set_fleet_hermes_ref(store, ref)
-        if store.active_rollout() is None:
-            try:
-                _, report = start_rollout(
-                    store,
-                    image=image,
-                    hermes_ref=ref,
-                    build_id=build_id,
-                    requested_by=requested_by,
-                )
-                queued += [r["upgrade_id"] for r in report if r.get("upgrade_id")]
-            except (UpgradeRefused, ImageNotStaged, BuildInProgressError) as exc:
-                _log.warning("no rollout of %s: %s", image, exc)
+    # The fleet's Hermes is not moved here: it moves when the rollout ends
+    # with every agent through (`upgrades._advance_rollout`), or when every
+    # automatic agent is on it (`auto_update`), never on a promise.
+    if after.get("all") and store.active_rollout() is None:
+        try:
+            _, report = start_rollout(
+                store,
+                image=image,
+                hermes_ref=ref,
+                build_id=build_id,
+                requested_by=requested_by,
+            )
+            queued += [r["upgrade_id"] for r in report if r.get("upgrade_id")]
+        except (UpgradeRefused, ImageNotStaged, BuildInProgressError) as exc:
+            _log.warning("no rollout of %s: %s", image, exc)
+            refused.append(str(exc))
     for box_id in after.get("boxes") or []:
         try:
             upgrade, _ = request(
@@ -431,9 +487,28 @@ def apply_after(
             queued.append(upgrade.id)
         except Exception as exc:  # noqa: BLE001 - one agent's refusal is not the others'
             _log.warning("could not queue %s onto %s: %s", box_id, image, exc)
-    if after.get("auto") and auto_on(store):
-        set_fleet_hermes_ref(store, ref)
+            refused.append(str(exc))
     return queued
+
+
+def _can_roll_out(store: FleetStore, image: str) -> None:
+    """What would refuse a rollout of `image` before it starts: asked at once."""
+    from flotta.upgrades import ImageNotStaged, UpgradeRefused, check_staged
+
+    try:
+        check_staged(image)
+    except (UpgradeRefused, ImageNotStaged) as exc:
+        raise UpdateRefused(str(exc)) from exc
+    live = [
+        b
+        for b in store.list_boxes()
+        if not is_terminal("box", b.status) and b.status != "provisioning" and b.runtime == "hermes"
+    ]
+    if any(b.org != DEFAULT_ORG for b in live) and not any(b.org == DEFAULT_ORG for b in live):
+        raise UpdateRefused(
+            "there is no agent of your own to try this on first. Create one in your own "
+            "agency, then update every agent."
+        )
 
 
 def stop(store: FleetStore, *, by: str | None = None) -> dict[str, Any]:
@@ -447,9 +522,15 @@ def stop(store: FleetStore, *, by: str | None = None) -> dict[str, Any]:
     if rollout is not None:
         store.set_rollout_state(rollout.id, "canceled", error=f"stopped by {by or 'the operator'}")
         stopped["rollout"] = rollout.id
-        for upgrade in store.list_upgrades(rollout_id=rollout.id, states=("queued",)):
-            if store.claim_upgrade(upgrade.id, from_states=("queued",), to_state="canceled"):
-                stopped["upgrades"] += 1
+    # Every update still waiting, the rollout's and those a button or the
+    # automatic updates queued alone; a staging test's own are left to it.
+    for upgrade in store.list_upgrades(states=("queued",), limit=10_000):
+        ours = (rollout is not None and upgrade.rollout_id == rollout.id) or upgrade.reason in (
+            "update",
+            "automatic",
+        )
+        if ours and store.claim_upgrade(upgrade.id, from_states=("queued",), to_state="canceled"):
+            stopped["upgrades"] += 1
     return stopped
 
 
@@ -474,15 +555,28 @@ def staging_test(
     headers = {"Authorization": f"Bearer {token}"}
     post = post or (lambda u, **kw: httpx.post(u, timeout=30.0, **kw))
     get = get or (lambda u, **kw: httpx.get(u, timeout=30.0, **kw))
-    started = post(f"{url}/api/hermes/tests", json={"hermes_ref": ref}, headers=headers)
-    if started.status_code not in (200, 202):
-        return (
-            False,
-            f"staging would not start the test: {started.status_code} {started.text[:300]}",
-        )
-    test_id = (started.json().get("test") or {}).get("id")
-    if not test_id:
-        return False, "staging started no test"
+
+    def start() -> str:
+        """A test id from staging, asking a few times: it deploys and sleeps."""
+        why = "no answer"
+        for attempt in range(START_TRIES):
+            if attempt:
+                sleep(TEST_POLL_S)
+            try:
+                answer = post(f"{url}/api/hermes/tests", json={"hermes_ref": ref}, headers=headers)
+            except Exception as exc:  # noqa: BLE001 - unreachable is not a verdict
+                why = f"{type(exc).__name__}: {exc}"
+                continue
+            if answer.status_code in (200, 202):
+                found = (answer.json().get("test") or {}).get("id")
+                if found:
+                    return str(found)
+                why = "it started no test"
+                continue
+            why = f"it answered {answer.status_code} {answer.text[:300]}"
+        raise StagingUnavailable(f"staging could not be asked to test it: {why}")
+
+    test_id = start()
     deadline = time.monotonic() + timeout_s
     misses = 0
     restarts = 0
@@ -493,29 +587,29 @@ def staging_test(
         except Exception as exc:  # noqa: BLE001 - staging deploys; keep asking a while
             misses += 1
             if misses > 20:
-                return False, f"staging stopped answering: {exc}"
+                raise StagingUnavailable(f"staging stopped answering: {exc}") from exc
             continue
         if answer.status_code != 200:
             misses += 1
             if misses > 20:
-                return False, f"staging answered {answer.status_code}"
+                raise StagingUnavailable(f"staging answered {answer.status_code}")
             continue
         misses = 0
         test = answer.json().get("test") or {}
         if test.get("state") == "passed":
             return True, test.get("detail") or "passed on staging"
         if test.get("state") == "failed":
-            why = test.get("error") or test.get("detail") or "failed on staging"
+            why = str(test.get("error") or test.get("detail") or "failed on staging")
             # Staging deploys on every merge, and a deploy ends the test it was
-            # running. That is not a verdict on the Hermes: start it again.
-            if str(why).startswith(RESTARTED) and restarts < TEST_RESTARTS:
-                restarts += 1
-                again = post(f"{url}/api/hermes/tests", json={"hermes_ref": ref}, headers=headers)
-                if again.status_code in (200, 202):
-                    test_id = (again.json().get("test") or {}).get("id") or test_id
+            # running; or it was busy. Neither is a verdict on the Hermes.
+            if why.startswith((RESTARTED, NO_VERDICT)):
+                if restarts < TEST_RESTARTS:
+                    restarts += 1
+                    test_id = start()
                     continue
+                raise StagingUnavailable(why)
             return False, why
-    return False, f"staging had no verdict after {timeout_s / 60:.0f} minutes"
+    raise StagingUnavailable(f"staging had no verdict after {timeout_s / 60:.0f} minutes")
 
 
 def test_token_matches(authorization: str | None) -> bool:
@@ -601,7 +695,8 @@ def _hermes_test(
     put_to_sleep: Callable[[FleetStore, Box], None] | None,
     env: Mapping[str, str] | None,
 ) -> None:
-    from flotta.upgrades import request
+    from flotta.store import UpgradeBusyError
+    from flotta.upgrades import ImageNotStaged, UpgradeRefused, request
 
     ref = test.hermes_ref
     agents = test_agents(store, env)
@@ -609,14 +704,37 @@ def _hermes_test(
         store.update_hermes_test(
             test.id,
             state="failed",
-            error=f"no test agents here: set {TEST_AGENTS_ENV} to the agents a test may move",
+            error=f"{NO_VERDICT}: no test agents here. Set {TEST_AGENTS_ENV} to the agents a "
+            "test may move",
         )
         return
+
+    def wait_for(busy: Callable[[], bool], what: str) -> bool:
+        """Wait while staging's own work holds what the test needs. Whether it let go."""
+        deadline = time.monotonic() + TEST_BUSY_WAIT_S
+        while busy():
+            if time.monotonic() > deadline:
+                store.update_hermes_test(
+                    test.id,
+                    state="failed",
+                    error=f"{NO_VERDICT}: {what} for {TEST_BUSY_WAIT_S / 60:.0f} minutes",
+                )
+                return False
+            sleep(TEST_STEP_S)
+        return True
 
     commit = current_commit()
     image = image_for(store, ref, commit)
     if image is None:
-        build = store.start_build(ref, commit=commit, requested_by="hermes-test")
+        if not wait_for(
+            lambda: store.active_build() is not None, "another update was building here"
+        ):
+            return
+        try:
+            build = store.start_build(ref, commit=commit, requested_by=HERMES_TEST_BY)
+        except BuildInProgressError as exc:
+            store.update_hermes_test(test.id, state="failed", error=f"{NO_VERDICT}: {exc}")
+            return
         try:
             image = (hooks.build or _build_image)(ref)
         except Exception as exc:  # noqa: BLE001
@@ -633,7 +751,20 @@ def _hermes_test(
     lull = put_to_sleep or _put_to_sleep
     ids: list[str] = []
     for box in agents:
-        upgrade, _ = request(store, box.id, image=image, requested_by="hermes-test", reason="test")
+        # Staging's own check upgrades the same agent on every merge: wait for
+        # that to end rather than count it against this Hermes.
+        if not wait_for(
+            lambda b=box: (o := store.open_upgrade(b.id)) is not None and o.image != image,
+            f"{box.name} was being moved onto another image",
+        ):
+            return
+        try:
+            upgrade, _ = request(
+                store, box.id, image=image, requested_by=HERMES_TEST_BY, reason="test"
+            )
+        except (UpgradeBusyError, UpgradeRefused, ImageNotStaged) as exc:
+            store.update_hermes_test(test.id, state="failed", error=f"{NO_VERDICT}: {exc}")
+            return
         ids.append(upgrade.id)
         lull(store, box)
     store.update_hermes_test(test.id, upgrade_ids=ids)
@@ -702,6 +833,19 @@ def _hermes_test(
     )
 
 
+def fleet_image(store: FleetStore) -> str | None:
+    """The image new agents start from: the fleet's Hermes at this commit.
+
+    Not merely the newest release: one agent's update, or a staging test,
+    releases an image no rollout has passed yet, and a new agent should start
+    where the fleet is, not where one agent is being tried.
+    """
+    try:
+        return image_for(store, fleet_hermes_ref(store), current_commit())
+    except Exception:  # noqa: BLE001 - the newest release is the answer then
+        return None
+
+
 def _names(boxes: list[Box]) -> str:
     return ", ".join(b.name for b in boxes)
 
@@ -753,7 +897,9 @@ def auto_update(
     commit = current_commit()
     image = image_for(store, ref, commit)
     if image is None:
-        if store.active_build() is None and store.failed_build_for(ref, commit) is None:
+        # One that failed, or that the operator stopped, is not started again
+        # by itself: Stop has to stick.
+        if store.active_build() is None and store.ended_build_for(ref, commit) is None:
             try:
                 ensure(
                     store,
@@ -781,24 +927,49 @@ def auto_update(
             return False
         return not (box.seen_image and _same_image(box.seen_image, image))
 
+    def queue(box: Box, canary: bool) -> None:
+        # One agent that cannot be queued now (busy, or the image not yet
+        # staged) is asked again next time, and does not stop the others.
+        try:
+            upgrade, _ = request(
+                store, box.id, image=image, requested_by="automatic", reason="automatic"
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log.info("automatic update of %s waits: %s", box.name, exc)
+            return
+        queued.append({"box_id": box.id, "upgrade_id": upgrade.id, "canary": canary})
+
     own = [b for b in auto if b.org == DEFAULT_ORG]
     clients = [b for b in auto if b.org != DEFAULT_ORG]
     queued: list[dict[str, Any]] = []
     for box in own:
         if wants(box):
-            upgrade, _ = request(
-                store, box.id, image=image, requested_by="automatic", reason="automatic"
-            )
-            queued.append({"box_id": box.id, "upgrade_id": upgrade.id, "canary": True})
+            queue(box, True)
+    # A client's agent moves only onto an image one of the operator's own has
+    # run: moved onto it and passed its check, or running it already. No own
+    # agent on it yet, and the clients wait: the canary rule `start_rollout`
+    # holds the whole-fleet button to.
+    every_own = [b for b in boxes if b.org == DEFAULT_ORG]
+    passed = {u.box_id for u in ended if u.image == image and u.state == "done"}
+    proven = any(
+        b.id in passed or (b.seen_image and _same_image(b.seen_image, image)) for b in every_own
+    )
     own_moving = any((u := store.open_upgrade(b.id)) is not None and u.image == image for b in own)
-    if own_moving:
-        return queued
-    for box in clients:
-        if wants(box):
-            upgrade, _ = request(
-                store, box.id, image=image, requested_by="automatic", reason="automatic"
-            )
-            queued.append({"box_id": box.id, "upgrade_id": upgrade.id, "canary": False})
+    if proven and not own_moving:
+        for box in clients:
+            if wants(box):
+                queue(box, False)
+    # Every automatic agent through: this Hermes is the fleet's now, and the
+    # next deploy builds new agents' image at it.
+    through = all(
+        not wants(b)
+        and store.open_upgrade(b.id) is None
+        and b.seen_image
+        and _same_image(b.seen_image, image)
+        for b in auto
+    )
+    if not queued and through:
+        set_fleet_hermes_ref(store, ref)
     return queued
 
 

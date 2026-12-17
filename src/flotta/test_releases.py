@@ -130,7 +130,7 @@ def test_updating_every_agent_moves_the_fleets_hermes_and_starts_a_rollout(fleet
         own, theirs = _box(store, "eng-a"), _box(store, "theirs")
         assert by_box[own.id].canary, "your own agents go first"
         assert by_box[theirs.id].waiting == "canary", "a client's agent waits for yours"
-        assert releases.fleet_hermes_ref(store) == LATEST
+        assert releases.fleet_hermes_ref(store) != LATEST, "not before any agent is through"
 
 
 def test_a_second_click_for_the_same_hermes_joins_the_one_under_way(fleet):
@@ -276,12 +276,14 @@ def test_production_asks_staging_and_waits_for_its_verdict(monkeypatch, staged):
     assert headers == {"Authorization": "Bearer shared-test-token"}
 
 
-def test_a_staging_that_refuses_the_test_is_a_failed_test(staged):
+def test_a_staging_that_will_not_test_gives_no_verdict(staged):
+    """Unreachable or refusing is not the Hermes failing: it is tried again later."""
+
     class Refused:
         status_code, text = 401, "not allowed"
 
-    passed, detail = releases.staging_test(LATEST, post=lambda url, **kw: Refused())
-    assert not passed and "401" in detail
+    with pytest.raises(releases.StagingUnavailable, match="401"):
+        releases.staging_test(LATEST, post=lambda url, **kw: Refused(), sleep=lambda s: None)
 
 
 def test_only_the_shared_token_is_accepted(monkeypatch):
@@ -412,10 +414,32 @@ def test_an_agents_own_setting_wins_over_the_platform(fleet):
         own, theirs = _box(store, "eng-a"), _box(store, "theirs")
         store.set_box_auto_update(theirs.id, True)
         store.set_box_auto_update(own.id, False)
+        # Your own agent runs it already: the canary rule is met.
+        store.note_box_image(own.id, _image(LATEST))
 
         queued = releases.auto_update(store, store_factory=_factory(fleet), force=True)
 
         assert [q["box_id"] for q in queued] == [theirs.id]
+
+
+def test_automatic_updates_wait_for_one_of_your_own_before_a_clients(fleet):
+    with FleetStore(fleet) as store:
+        _ready(store)
+        own, theirs = _box(store, "eng-a"), _box(store, "theirs")
+        store.set_box_auto_update(theirs.id, True)
+        store.set_box_auto_update(own.id, False)
+
+        assert releases.auto_update(store, store_factory=_factory(fleet), force=True) == []
+
+
+def test_the_fleets_hermes_moves_when_the_rollout_is_through(fleet):
+    from flotta.upgrades import _advance_rollout
+
+    with FleetStore(fleet) as store:
+        rollout = store.start_rollout(_image(LATEST), hermes_ref=LATEST)
+        store.set_rollout_state(rollout.id, "rolling")
+        _advance_rollout(store)
+        assert releases.fleet_hermes_ref(store) == LATEST
 
 
 def test_an_agent_already_on_the_newest_image_is_left_alone(fleet):
@@ -583,3 +607,137 @@ def test_an_update_that_failed_before_reaching_an_agent_is_on_its_page(fleet):
         assert releases.agent_view(store, other, _image(OLD_HERMES))["stopped"] is None, (
             "an update meant for another agent is not this one's news"
         )
+
+
+def test_a_build_the_operator_stopped_is_not_started_again_by_itself(fleet):
+    with FleetStore(fleet) as store:
+        store.set_setting("FLOTTA_AUTO_UPDATE", "on")
+        stopped = store.start_build(LATEST, status="testing", commit=COMMIT)
+        store.cancel_build(stopped.id, "stopped by op")
+        assert releases.auto_update(store, store_factory=_factory(fleet), force=True) == []
+        assert store.active_build() is None
+
+
+def test_a_ready_update_that_queues_nobody_says_why(fleet):
+    with FleetStore(fleet) as store:
+        _ready(store)
+        with pytest.raises(releases.UpdateRefused):
+            releases.ensure(
+                store,
+                after={"boxes": ["b-nosuchagent"]},
+                store_factory=_factory(fleet),
+                hooks=_hooks(),
+            )
+
+
+# --- what the review of #312 found ----------------------------------------------
+
+
+def test_staging_giving_no_verdict_changes_no_agent_and_is_tried_again(fleet, staged):
+    def unreachable(ref):
+        raise releases.StagingUnavailable("staging answered 503")
+
+    with FleetStore(fleet) as store:
+        own = _box(store, "eng-a")
+        releases.ensure(
+            store,
+            after={"boxes": [own.id]},
+            store_factory=_factory(fleet),
+            hooks=_hooks(test=unreachable),
+        )
+        build = store.latest_build()
+        assert build.status == "failed" and build.error.startswith(releases.NO_VERDICT)
+        assert store.open_upgrade(own.id) is None
+        assert store.ended_build_for(LATEST, COMMIT) is None, "not a verdict on the Hermes"
+
+
+def test_a_build_a_newer_process_closed_is_not_reopened(fleet):
+    with FleetStore(fleet) as store:
+        build = store.start_build(LATEST, status="testing", commit=COMMIT)
+        releases.interrupt(store)
+        assert not store.set_build_stage(build.id, "building", test_state="passed")
+        assert not store.finish_build(build.id, image=_image(LATEST))
+        assert store.get_build(build.id).status == "failed"
+
+
+def test_a_long_staging_test_does_not_make_its_build_look_abandoned(fleet):
+    from datetime import UTC, datetime, timedelta
+
+    with FleetStore(fleet) as store:
+        build = store.start_build(LATEST, status="testing", commit=COMMIT)
+        long_ago = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+        store._conn.execute(
+            "UPDATE builds SET started_at = ?, stage_at = ? WHERE id = ?",
+            (long_ago, long_ago, build.id),
+        )
+        store.set_build_stage(build.id, "building", test_state="passed")
+        assert store.active_build() is not None, "it moved on just now"
+
+
+def test_stop_also_calls_back_updates_queued_by_a_button_or_automatically(fleet):
+    from flotta.upgrades import request
+
+    with FleetStore(fleet) as store:
+        own, theirs = _box(store, "eng-a"), _box(store, "theirs")
+        by_hand, _ = request(store, own.id, image=_image(LATEST), reason="update")
+        automatic, _ = request(store, theirs.id, image=_image(LATEST), reason="automatic")
+
+        assert releases.stop(store)["upgrades"] == 2
+        assert store.get_upgrade(by_hand.id).state == "canceled"
+        assert store.get_upgrade(automatic.id).state == "canceled"
+
+
+def test_an_update_does_not_join_a_staging_tests_build(fleet):
+    with FleetStore(fleet) as store:
+        store.start_build(LATEST, commit=COMMIT, requested_by=releases.HERMES_TEST_BY)
+        with pytest.raises(releases.UpdateRefused, match="already running"):
+            releases.ensure(
+                store,
+                after={"boxes": [_box(store, "eng-a").id]},
+                store_factory=_factory(fleet),
+                hooks=_hooks(),
+            )
+
+
+def test_staging_says_it_was_busy_rather_than_failing_the_hermes(fleet, monkeypatch):
+    monkeypatch.setattr(releases, "TEST_BUSY_WAIT_S", 0)
+    monkeypatch.setenv(releases.TEST_AGENTS_ENV, "eng-a")
+    with FleetStore(fleet) as store:
+        store.start_build("v0.30.0", commit=COMMIT)  # somebody else's update
+        test = store.start_hermes_test(LATEST)
+        releases.run_hermes_test(
+            test.id, store_factory=_factory(fleet), hooks=_hooks(), sleep=lambda s: None
+        )
+        found = store.get_hermes_test(test.id)
+        assert found.state == "failed" and found.error.startswith(releases.NO_VERDICT)
+
+
+def test_production_asks_again_when_staging_was_busy(monkeypatch, staged):
+    monkeypatch.setattr(releases, "TEST_POLL_S", 0)
+    posts: list[str] = []
+
+    class Answer:
+        def __init__(self, code, body):
+            self.status_code, self._body, self.text = code, body, str(body)
+
+        def json(self):
+            return self._body
+
+    def post(url, **kw):
+        posts.append(url)
+        return Answer(202, {"test": {"id": f"ht-{len(posts)}"}})
+
+    busy = {"test": {"state": "failed", "error": f"{releases.NO_VERDICT}: busy"}}
+    answers = iter([Answer(200, busy), Answer(200, {"test": {"state": "passed"}})])
+    passed, _ = releases.staging_test(
+        LATEST, post=post, get=lambda url, **kw: next(answers), sleep=lambda s: None
+    )
+    assert passed and len(posts) == 2
+
+
+def test_new_agents_start_on_the_fleets_hermes_not_one_agents_trial(fleet):
+    with FleetStore(fleet) as store:
+        _ready(store)  # LATEST built for one agent's update: not the fleet's yet
+        assert releases.fleet_image(store) is None
+        releases.set_fleet_hermes_ref(store, LATEST)
+        assert releases.fleet_image(store) == _image(LATEST)

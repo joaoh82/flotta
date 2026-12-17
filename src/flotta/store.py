@@ -5099,7 +5099,7 @@ class FleetStore:
                 )
             self._conn.execute(
                 "INSERT INTO builds (id, hermes_ref, status, started_at, after_json, commit_sha, "
-                "requested_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "requested_by, stage_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     build_id,
                     hermes_ref,
@@ -5108,6 +5108,7 @@ class FleetStore:
                     json.dumps(after) if after else None,
                     commit,
                     requested_by,
+                    moment.isoformat(),
                 ),
             )
         now_s = moment.isoformat()
@@ -5153,16 +5154,27 @@ class FleetStore:
         *,
         test_state: str | None = None,
         tested: str | None = None,
-    ) -> None:
-        """Move a build on (`testing` → `building` → `rolling`), noting staging's test."""
-        sets, args = ["status = ?"], [status]
+    ) -> bool:
+        """Move a build on (`testing` → `building` → `rolling`), noting staging's test.
+
+        Only a build still at work moves: one a newer process closed, or the
+        operator stopped, stays closed. Whether it moved.
+        """
+        stamp = _utcnow()
+        sets, args = ["status = ?", "stage_at = ?"], [status, stamp]
         if test_state is not None:
             sets.append("test_state = ?")
             args.append(test_state)
         if tested is not None:
             sets.append("tested = ?")
             args.append(tested)
-        self._conn.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id = ?", (*args, build_id))
+        self._conn.execute(
+            f"UPDATE builds SET {', '.join(sets)} "
+            "WHERE id = ? AND status IN ('testing', 'building', 'rolling')",
+            (*args, build_id),
+        )
+        row = self._conn.execute("SELECT stage_at FROM builds WHERE id = ?", (build_id,)).fetchone()
+        return row is not None and row["stage_at"] == stamp
 
     def cancel_build(self, build_id: str, reason: str) -> None:
         """Stop a build from doing anything once its image exists."""
@@ -5201,7 +5213,24 @@ class FleetStore:
             # One a restart cut short is not a verdict: try it again.
             "SELECT * FROM builds WHERE status = 'failed' AND hermes_ref = ? "
             "AND (commit_sha = ? OR commit_sha IS NULL AND ? IS NULL) "
-            "AND (error IS NULL OR error NOT LIKE 'the control plane restarted%') "
+            "AND (error IS NULL OR (error NOT LIKE 'the control plane restarted%' "
+            "AND error NOT LIKE 'staging could not run the test%')) "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (hermes_ref, commit, commit),
+        ).fetchone()
+        return _build_from_row(row) if row else None
+
+    def ended_build_for(self, hermes_ref: str, commit: str | None) -> Build | None:
+        """The newest attempt at this Hermes and commit that failed or was stopped.
+
+        What automatic updates ask before starting one: neither is tried again
+        by itself. A restart cutting one short is not a verdict.
+        """
+        row = self._conn.execute(
+            "SELECT * FROM builds WHERE status IN ('failed', 'canceled') AND hermes_ref = ? "
+            "AND (commit_sha = ? OR commit_sha IS NULL AND ? IS NULL) "
+            "AND (error IS NULL OR (error NOT LIKE 'the control plane restarted%' "
+            "AND error NOT LIKE 'staging could not run the test%')) "
             "ORDER BY started_at DESC, id DESC LIMIT 1",
             (hermes_ref, commit, commit),
         ).fetchone()
@@ -5265,8 +5294,11 @@ class FleetStore:
         if state in ("passed", "failed"):
             sets.append("finished_at = ?")
             args.append(_utcnow())
+        # A test a newer process closed stays closed (see `finish_build`).
         self._conn.execute(
-            f"UPDATE hermes_tests SET {', '.join(sets)} WHERE id = ?", (*args, test_id)
+            f"UPDATE hermes_tests SET {', '.join(sets)} "
+            "WHERE id = ? AND state NOT IN ('passed', 'failed')",
+            (*args, test_id),
         )
         found = self.get_hermes_test(test_id)
         assert found is not None
@@ -5323,7 +5355,7 @@ class FleetStore:
             return None
         build = _build_from_row(row)
         try:
-            started = datetime.fromisoformat(build.started_at)
+            started = datetime.fromisoformat(row.get("stage_at") or build.started_at)
         except ValueError:
             # An unparseable timestamp is not evidence of abandonment; leaving
             # the lock in place is the safe reading.
@@ -5342,14 +5374,23 @@ class FleetStore:
 
     def finish_build(
         self, build_id: str, *, image: str | None = None, error: str | None = None
-    ) -> None:
+    ) -> bool:
         """Close a build. `image` on success, `error` on failure — never both."""
         if (image is None) == (error is None):
             raise ValueError("a finished build has exactly one of an image or an error")
+        stamp = _utcnow()
+        # Only one still at work: a build a newer process already closed (a
+        # deploy's new instance, `interrupt_builds`) is not reopened by the old
+        # instance's thread finishing late.
         self._conn.execute(
-            "UPDATE builds SET status = ?, image = ?, error = ?, finished_at = ? WHERE id = ?",
-            ("done" if image else "failed", image, error, _utcnow(), build_id),
+            "UPDATE builds SET status = ?, image = ?, error = ?, finished_at = ? "
+            "WHERE id = ? AND status IN ('testing', 'building', 'rolling')",
+            ("done" if image else "failed", image, error, stamp, build_id),
         )
+        row = self._conn.execute(
+            "SELECT finished_at FROM builds WHERE id = ?", (build_id,)
+        ).fetchone()
+        return row is not None and row["finished_at"] == stamp
 
     def latest_build(self) -> Build | None:
         row = self._conn.execute(

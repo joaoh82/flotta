@@ -2167,6 +2167,13 @@ MIGRATIONS: tuple[Migration, ...] = (
         # on staging first, and an agent can be kept up to date by itself.
         _easy_updates(),
     ),
+    Migration(
+        61,
+        "when a build last moved on",
+        # FLOTTA-320 review: a staging test can outlast the hour a build may
+        # take, so a build's staleness is measured from when it moved on.
+        ("ALTER TABLE builds ADD COLUMN stage_at TEXT",),
+    ),
 )
 
 

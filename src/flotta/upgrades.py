@@ -341,6 +341,12 @@ def _advance_rollout(store: FleetStore) -> None:
         return
     if all(u.state in UPGRADE_FINISHED for u in upgrades):
         store.set_rollout_state(rollout.id, "done")
+        # Every agent through: the fleet's Hermes is this one now (FLOTTA-320),
+        # and the next deploy builds new agents' image at it.
+        if rollout.hermes_ref:
+            from flotta.releases import set_fleet_hermes_ref
+
+            set_fleet_hermes_ref(store, rollout.hermes_ref)
 
 
 # --- the loop's part -------------------------------------------------------------

@@ -171,3 +171,16 @@ def test_health_says_which_hermes_a_new_image_is_built_at(fleet):
     )
     with TestClient(app) as c:
         assert c.get("/health").json()["fleet_hermes_ref"] == LATEST
+
+
+def test_an_agents_update_line_is_read_from_the_store_for_polling(api, fleet):
+    """`/machine` asks Fly each time; this one is what a page polls while it waits."""
+    with FleetStore(fleet) as store:
+        store.note_box_image(_id(fleet, "eng-a"), _image(LATEST))
+
+    line = api.get(f"/api/boxes/{_id(fleet, 'eng-a')}/update", headers=OPERATOR)
+
+    assert line.status_code == 200, line.text
+    assert line.json()["hermes"] == LATEST and line.json()["up_to_date"] is True
+    agency = _bearer("fleet:read", org="agency-z")
+    assert api.get(f"/api/boxes/{_id(fleet, 'eng-a')}/update", headers=agency).status_code == 404

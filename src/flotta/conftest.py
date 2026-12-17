@@ -113,3 +113,4 @@ def _github_is_unreachable(monkeypatch):
 
     monkeypatch.setattr(hermes, "_fetch", offline)
     monkeypatch.setattr(hermes, "_cache", None)
+    monkeypatch.setattr(hermes, "_failed", None)

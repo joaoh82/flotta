@@ -4524,6 +4524,24 @@ def create_app(
             store.close()
         return _ensure_update({"boxes": [box.id]}, token)
 
+    @app.get("/api/boxes/{box_id}/update")
+    def read_update(box_id: str, token: Token | None = needs_read) -> Any:
+        """This agent's update line from the store alone, for polling (FLOTTA-320).
+
+        `/machine` asks Fly each time and must not be polled; this answers from
+        what the agent was last seen running, which every finished upgrade
+        records, so a page can watch an update without a call to Fly per look.
+        """
+        from flotta import releases
+
+        store = store_factory()
+        try:
+            box = _operated_box(store, token, box_id)
+            _refuse_custom(box, "a Hermes update")
+            return releases.agent_view(store, box, box.seen_image)
+        finally:
+            store.close()
+
     @app.put("/api/boxes/{box_id}/auto-update")
     def set_auto_update(
         box_id: str, body: dict[str, Any] | None = None, token: Token | None = needs_write
