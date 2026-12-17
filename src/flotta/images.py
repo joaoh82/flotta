@@ -128,13 +128,14 @@ def _reason(result: subprocess.CompletedProcess) -> str:
     return (lines[-1] if lines else f"flyctl exited {result.returncode}")[:400]
 
 
-def _machine_ids(app: str, runner: Runner | None, *, strict: bool) -> set[str]:
+def _machines(app: str, runner: Runner | None, *, strict: bool) -> list[dict]:
     """The app's machines. Two callers, two opposite failure policies.
 
-    **Before the deploy, `strict=True`.** If this cannot be read, an empty set
+    **Before the deploy, `strict=True`.** If this cannot be read, an empty list
     makes every machine afterwards look new — including the fleet's box on an
-    app with no prefix, which is the agent the diff exists to protect. A
-    `flyctl` blip must stop the build, not silently widen what gets destroyed.
+    app with no prefix, which is the agent the diff exists to protect. It would
+    also hide a mounted machine from `_refuse_mounted_machines`. A `flyctl`
+    blip must stop the build, not silently widen what gets destroyed.
 
     **After the deploy, `strict=False`.** The worst case there is an orphan
     machine left behind: it costs money and is recoverable, and raising would
@@ -153,15 +154,64 @@ def _machine_ids(app: str, runner: Runner | None, *, strict: bool) -> set[str]:
                 "Refusing to continue: without that list the cleanup afterwards cannot "
                 "tell a machine it created from one that was already there."
             )
-        return set()
+        return []
     try:
-        return {m["id"] for m in json.loads(result.stdout or "[]") if m.get("id")}
+        machines = json.loads(result.stdout or "[]")
+        return [m for m in machines if isinstance(m, dict) and m.get("id")]
     except (json.JSONDecodeError, TypeError) as exc:
         if strict:
             raise BuildError(
                 f"could not read the machine list on {app}: {exc}. Nothing was built."
             ) from exc
-        return set()
+        return []
+
+
+def _refuse_mounted_machines(app: str, machines: Sequence[dict]) -> None:
+    """Stop here, before the build, if the deploy could only fail (FLOTTA-324).
+
+    `_fly_toml` has no `[mounts]`. When a machine in the app has a volume,
+    flyctl asks whether to detach it and replace the machine. It asks even with
+    `--yes`, and with no terminal the question becomes `Error: yes flag must be
+    specified when not running interactively`. That arrives after the remote
+    build has run and been paid for, every time, so the only cheap refusal is
+    this one.
+
+    Not answered by writing a matching `[mounts]` section either. Boxes are
+    tagged the way `fly deploy` tags its own machines (`FlyBackend.create`), so
+    in an app that hosts an agent that deploy would put the agent on the new
+    image outside `provision.upgrade_box`: no snapshot, no check, no way back.
+    A machine with a volume in the build app is always a problem for a person
+    to settle, never one for the build to settle by itself.
+    """
+    mounted = [m for m in machines if (m.get("config") or {}).get("mounts")]
+    if not mounted:
+        return
+    lines = []
+    for machine in mounted:
+        config = machine.get("config") or {}
+        mount = config["mounts"][0] if isinstance(config["mounts"][0], dict) else {}
+        env = config.get("env") if isinstance(config.get("env"), dict) else {}
+        box = env.get("FLOTTA_BOX_ID")
+        what = (
+            f"the agent {box}"
+            if box
+            else f"not an agent (no FLOTTA_BOX_ID): flyctl machine destroy {machine['id']} "
+            f"--app {app} --force"
+        )
+        lines.append(
+            f"{machine['id']} ({machine.get('name') or 'no name'}) has volume "
+            f"{mount.get('volume') or mount.get('name') or '?'} at "
+            f"{mount.get('path') or '?'}: {what}"
+        )
+    raise BuildError(
+        f"cannot build into {app}: it has a machine with a volume, and a deploy there "
+        "would have to detach it, which flyctl will not do without asking. Nothing was "
+        "built. " + "; ".join(lines) + ". Build into an app with no agents in it."
+    )
+
+
+def _machine_ids(app: str, runner: Runner | None, *, strict: bool) -> set[str]:
+    return {m["id"] for m in _machines(app, runner, strict=strict)}
 
 
 def _fly_toml(app: str, region: str, hermes_ref: str) -> str:
@@ -223,8 +273,10 @@ def build_box_image(
             "commit — letters, digits, and . _ - / only."
         )
 
-    # Fail-closed, and before anything is built: see `_machine_ids`.
-    before = _machine_ids(app, runner, strict=True)
+    # Fail-closed, and before anything is built: see `_machines`.
+    existing = _machines(app, runner, strict=True)
+    _refuse_mounted_machines(app, existing)
+    before = {m["id"] for m in existing}
 
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "fly.toml"
