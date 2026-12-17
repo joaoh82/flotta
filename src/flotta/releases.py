@@ -100,6 +100,12 @@ _last_auto = 0.0
 _releases_cache: dict[str, tuple[float, list[str]]] = {}
 #: Pipelines and tests at work in this process; tests join them.
 _threads: set[threading.Thread] = set()
+#: Updates of every agent whose rollout is being started on a thread, by
+#: Hermes ref, with when (FLOTTA-326). The rollout row appears only once the
+#: thread has looked at every machine, and a page that asked in between saw
+#: nothing under way: no progress, and a second press that was then refused.
+_starting: dict[str, str] = {}
+_starting_lock = threading.Lock()
 
 
 #: A Hermes release tag: `v0.22.5`, `v1.0.5`, `v2026.4.1`. It reaches a build
@@ -278,9 +284,15 @@ def ensure(
             # One image moving through every agent at a time: a second rollout
             # would queue them onto another image behind the first's back.
             raise UpdateRefused(
-                f"agents are still being moved onto {rolling.image} (since "
-                f"{rolling.created_at}); wait for that rollout to finish, or stop it"
+                f"An update to Hermes {rolling.hermes_ref or ref} is already under way. "
+                "Its progress is on the Platform page; stop it there to start another."
             )
+        with _starting_lock:
+            if _starting:
+                raise UpdateRefused(
+                    f"An update to Hermes {next(iter(_starting))} is starting. "
+                    "Its progress is on the Platform page in a moment."
+                )
 
     commit = current_commit()
     image = image_for(store, ref, commit)
@@ -298,8 +310,19 @@ def ensure(
                 _log.warning("update of every agent onto %s failed: %s", image, exc)
             finally:
                 own.close()
+                with _starting_lock:
+                    _starting.pop(ref, None)
 
-        (hooks.spawn or _spawn)(roll, f"rollout-{ref}")
+        # Said before the thread starts, so the page the answer revalidates
+        # already shows the update as under way.
+        with _starting_lock:
+            _starting[ref] = _now_iso()
+        try:
+            (hooks.spawn or _spawn)(roll, f"rollout-{ref}")
+        except Exception:
+            with _starting_lock:
+                _starting.pop(ref, None)
+            raise
         return {"state": "ready", "hermes_ref": ref, "image": image, "queued": []}
     if image:
         refused: list[str] = []
@@ -1083,6 +1106,40 @@ def _counts(upgrades: list[Any]) -> dict[str, int]:
     }
 
 
+def _now_iso() -> str:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).isoformat()
+
+
+def starting() -> dict[str, str] | None:
+    """An update of every agent this process is starting, if any (FLOTTA-326)."""
+    with _starting_lock:
+        for ref, since in _starting.items():
+            return {"hermes_ref": ref, "since": since}
+    return None
+
+
+def automatic_view(store: FleetStore, ref: str, commit: str | None) -> dict[str, Any] | None:
+    """Automatic updates onto the newest image, while any is still open.
+
+    They are one request per agent, not a rollout, so without this the card
+    said nothing while they ran (FLOTTA-326). Each agent counts once: its
+    newest automatic request onto that image.
+    """
+    image = image_for(store, ref, commit)
+    if image is None:
+        return None
+    newest: dict[str, Any] = {}
+    for upgrade in store.list_upgrades(limit=10_000):
+        if upgrade.reason == "automatic" and upgrade.image == image:
+            newest[upgrade.box_id] = upgrade
+    upgrades = list(newest.values())
+    if not any(u.state in UPGRADE_OPEN for u in upgrades):
+        return None
+    return {"hermes_ref": ref, "image": image, **_counts(upgrades)}
+
+
 def rollout_view(store: FleetStore, rollout: Any) -> dict[str, Any] | None:
     if rollout is None:
         return None
@@ -1153,6 +1210,8 @@ def summary(store: FleetStore) -> dict[str, Any]:
             "hermes": runs,
         },
         "current": build_view(store, active),
+        "starting": starting(),
+        "automatic": automatic_view(store, ref, commit),
         "rollout": rollout_view(store, rollout),
         "history": [build_view(store, b) for b in builds],
     }

@@ -9,6 +9,8 @@ kept up to date automatically are moved, each only while it sleeps.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from flotta import releases
@@ -36,6 +38,7 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.delenv("FLOTTA_IMAGES_STAGED_IN", raising=False)
     monkeypatch.delenv("FLOTTA_AUTO_UPDATE", raising=False)
     monkeypatch.setattr(releases, "_last_auto", 0.0)
+    monkeypatch.setattr(releases, "_starting", {})
     with FleetStore(path) as store:
         own = store.create_box("eng-a")
         store.update_box_status(own.id, "stopped", endpoint="fly://app/m1")
@@ -589,10 +592,77 @@ def test_update_all_during_a_rollout_is_refused_even_with_the_image_ready(fleet)
     with FleetStore(fleet) as store:
         _ready(store)
         store.start_rollout("registry/x:older", hermes_ref=OLD_HERMES)
-        with pytest.raises(releases.UpdateRefused, match="still being moved"):
+        with pytest.raises(releases.UpdateRefused, match="already under way") as refused:
             releases.ensure(
                 store, after={"all": True}, store_factory=_factory(fleet), hooks=_hooks()
             )
+        # Said to a person: no image address, no timestamp (FLOTTA-326).
+        said = str(refused.value)
+        assert "registry" not in said and OLD_HERMES in said
+        assert not re.search(r"\d{4}-\d{2}-\d{2}T", said)
+
+
+# --- what the card sees at once (FLOTTA-326) -------------------------------------
+
+
+def test_an_update_of_every_agent_shows_as_starting_before_its_thread_runs(fleet):
+    held: list = []
+    with FleetStore(fleet) as store:
+        _ready(store)
+        hooks = releases.Hooks(spawn=lambda work, name: held.append(work))
+        releases.ensure(store, after={"all": True}, store_factory=_factory(fleet), hooks=hooks)
+
+        # The answer revalidates HQ's page now, before the rollout row exists.
+        seen = releases.summary(store)
+        assert store.active_rollout() is None
+        assert seen["starting"]["hermes_ref"] == LATEST
+        # A second press in that gap is told what is happening, not queued twice.
+        with pytest.raises(releases.UpdateRefused, match="is starting"):
+            releases.ensure(store, after={"all": True}, store_factory=_factory(fleet), hooks=hooks)
+        assert len(held) == 1
+
+        held[0]()
+        after = releases.summary(store)
+        assert after["starting"] is None
+        assert after["rollout"]["state"] in ("canary", "rolling")
+
+
+def test_a_start_that_cannot_spawn_does_not_leave_it_starting(fleet):
+    def broken(work, name):
+        raise RuntimeError("no threads")
+
+    with FleetStore(fleet) as store:
+        _ready(store)
+        with pytest.raises(RuntimeError):
+            releases.ensure(
+                store,
+                after={"all": True},
+                store_factory=_factory(fleet),
+                hooks=releases.Hooks(spawn=broken),
+            )
+        assert releases.summary(store)["starting"] is None
+
+
+def test_automatic_updates_in_flight_are_counted_for_the_card(fleet):
+    with FleetStore(fleet) as store:
+        assert releases.summary(store)["automatic"] is None
+        _ready(store)
+        store.set_setting("FLOTTA_AUTO_UPDATE", "on")
+        releases.auto_update(store, store_factory=_factory(fleet), force=True)
+
+        seen = releases.summary(store)["automatic"]
+        assert seen["hermes_ref"] == LATEST
+        assert seen["total"] == 1 and seen["waiting"] == 1 and seen["done"] == 0
+
+        own = _box(store, "eng-a")
+        store.update_upgrade(store.open_upgrade(own.id).id, state="done")
+        releases.auto_update(store, store_factory=_factory(fleet), force=True)
+        seen = releases.summary(store)["automatic"]
+        assert seen["total"] == 2 and seen["done"] == 1 and seen["waiting"] == 1
+
+        theirs = _box(store, "theirs")
+        store.update_upgrade(store.open_upgrade(theirs.id).id, state="done")
+        assert releases.summary(store)["automatic"] is None, "nothing open: nothing to show"
 
 
 def test_an_update_that_failed_before_reaching_an_agent_is_on_its_page(fleet):
