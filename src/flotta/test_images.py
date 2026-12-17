@@ -43,18 +43,44 @@ class Fly:
                 return subprocess.CompletedProcess(
                     cmd, 1, "", "Warning: metrics\nError: build failed: no space left\n"
                 )
+            # What flyctl v0.4.94 does when a machine has a mount the config
+            # lacks: it asks, even with `--yes`, and with no terminal the
+            # question is this error — after the remote build (FLOTTA-324).
+            if any(_machine(m).get("config", {}).get("mounts") for m in self.before):
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "Error: yes flag must be specified when not running interactively\n"
+                )
             self.deployed = True
             return _ok()
         if cmd[1:3] == ["machines", "list"]:
             ids = self.after if self.deployed else self.before
-            return _ok(json.dumps([{"id": i} for i in ids]))
+            return _ok(json.dumps([_machine(i) for i in ids]))
         if cmd[1:3] == ["machine", "destroy"]:
             self.destroyed.append(cmd[3])
-            self.after = [i for i in self.after if i != cmd[3]]
+            self.after = [i for i in self.after if _machine(i)["id"] != cmd[3]]
             return _ok()
         if cmd[1] == "releases":
             return _ok(json.dumps([{"Status": "complete", "ImageRef": self.released}]))
         return _ok("[]")
+
+
+def _machine(entry) -> dict:
+    """A machine as `flyctl machines list --json` gives it, from an id or a dict."""
+    return entry if isinstance(entry, dict) else {"id": entry}
+
+
+def _mounted(machine_id: str, *, box: str | None = None) -> dict:
+    """A machine with a volume, shaped like the one FLOTTA-324 found on staging."""
+    env = {"FLOTTA_BOX_ID": box} if box else {}
+    return {
+        "id": machine_id,
+        "name": "still-night-1485",
+        "config": {
+            "env": env,
+            "mounts": [{"volume": "vol_vde961d59j0d1p34", "name": "flotta_data", "path": "/data"}],
+            "metadata": {"fly_platform_version": "v2", "fly_process_group": "app"},
+        },
+    }
 
 
 def _build(fly, **kwargs):
@@ -117,6 +143,52 @@ def test_a_build_that_creates_nothing_destroys_nothing(monkeypatch):
     _build(fly)
 
     assert fly.destroyed == []
+
+
+def test_a_mounted_machine_is_refused_before_anything_is_built(monkeypatch):
+    """FLOTTA-324. The build config has no `[mounts]`, so a machine with a
+    volume in the app makes flyctl ask to detach it — after the remote build
+    has run and been paid for — and with no terminal that is always an error.
+    The refusal has to come first: no deploy, no destroy, and a way out."""
+    fly = Fly(before=[_mounted("853474b42d0748")])
+    monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
+
+    with pytest.raises(BuildError) as raised:
+        _build(fly)
+
+    message = str(raised.value)
+    assert "853474b42d0748" in message and "vol_vde961d59j0d1p34" in message
+    assert "Nothing was built" in message
+    # Not an agent, so the way out is to destroy it, spelled out.
+    assert "flyctl machine destroy 853474b42d0748 --app build-app --force" in message
+    assert not any("deploy" in c for c in fly.calls), "deployed into a build that could only fail"
+    assert fly.destroyed == []
+
+
+def test_a_mounted_agent_is_named_and_never_offered_for_destruction(monkeypatch):
+    """On an app that hosts an agent, a matching `[mounts]` would re-image the
+    agent outside the upgrade path, and the destroy line would delete it. Name
+    it instead, and point at a build app with no agents."""
+    fly = Fly(before=["m-plain", _mounted("m-box", box="box_123")])
+    monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
+
+    with pytest.raises(BuildError) as raised:
+        _build(fly)
+
+    message = str(raised.value)
+    assert "the agent box_123" in message
+    assert "machine destroy" not in message
+    assert "app with no agents" in message
+    assert not any("deploy" in c for c in fly.calls)
+
+
+def test_a_machine_without_a_volume_does_not_stop_a_build(monkeypatch):
+    """Only a mount makes the deploy unanswerable. A plain machine left by an
+    earlier build is replaced by the deploy, as it always was."""
+    fly = Fly(before=[{"id": "m-plain", "config": {"mounts": []}}])
+    monkeypatch.setenv("FLOTTA_FLY_APP", "build-app")
+
+    assert _build(fly) == "registry/x:new"
 
 
 def test_a_failed_deploy_raises_with_flyctls_own_reason(monkeypatch):

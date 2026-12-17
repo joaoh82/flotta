@@ -547,6 +547,16 @@ orphan billing for nothing when all you wanted was the image. `fly-build`
 destroys the machine it created — only that one, never a machine that existed
 before it ran.
 
+**The app the control plane builds into must hold no machine with a volume.**
+"Update agents" and a Hermes test build with a config that has no `[mounts]`,
+and against a machine that has one, flyctl asks whether to detach the volume.
+It asks even with `--yes`, and the control plane has no terminal to answer
+with. So the build refuses before it starts, naming the machine. A machine
+that is not an agent (no `FLOTTA_BOX_ID` in its environment, typically one
+`just fly-up` or a `fly-build` that recovered from a full host left behind)
+can be destroyed with the command the error gives. If it is an agent, build
+into a separate app: set `FLOTTA_FLY_APP_PREFIX` so agents get their own apps.
+
 **`FLOTTA_FLY_IMAGE` is now optional, and leaving it unset is the better
 default.** With it unset, the control plane resolves the fleet image from the
 newest **complete** release on `$FLOTTA_FLY_APP` — the app `just fly-up`
