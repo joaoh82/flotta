@@ -240,6 +240,9 @@ BOX_ROUTES = [
     ("POST", "/api/boxes/{b}/upgrade", SCOPE_FLEET_WRITE, {}),
     ("GET", "/api/boxes/{b}/upgrade", SCOPE_FLEET_READ, None),
     ("DELETE", "/api/boxes/{b}/upgrade", SCOPE_FLEET_WRITE, None),
+    # FLOTTA-320: the newest Hermes for one agent, and its automatic updates.
+    ("POST", "/api/boxes/{b}/update", SCOPE_FLEET_WRITE, {}),
+    ("PUT", "/api/boxes/{b}/auto-update", SCOPE_FLEET_WRITE, {"auto": "on"}),
     ("GET", "/api/boxes/{b}/address", SCOPE_BOX_CHAT, None),
     ("POST", "/api/boxes/{b}/wake", SCOPE_BOX_CHAT, None),
     ("GET", "/api/boxes/{b}/conversation-model", SCOPE_FLEET_ROUTE, None),

@@ -726,6 +726,13 @@ class Box:
     #: The template it was made from, as whoever made it named it (FLOTTA-249).
     #: A label and nothing more: nothing here knows what a template sets.
     template: str | None = None
+    #: Its own say on automatic updates (FLOTTA-320): `None` follows the
+    #: platform's switch, `True` keeps it up to date by itself, `False` never.
+    auto_update: bool | None = None
+    #: The image the control plane last saw it run, and when. A note, not a
+    #: verdict: the machine's own answer wins wherever one is asked for.
+    seen_image: str | None = None
+    seen_image_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1079,6 +1086,8 @@ PURGED_BY: dict[str, str] = {
         for table in (
             "agent_templates",
             "builds",
+            # Staging trying a Hermes for production (FLOTTA-320): the fleet's.
+            "hermes_tests",
             # Every agent onto one image (FLOTTA-319): the fleet's, not an org's.
             # Its agents' requests go with their boxes.
             "rollouts",
@@ -1551,6 +1560,8 @@ class Event:
 #: so a timeout that fires early would let two updates run at once — the thing
 #: the lock exists to prevent. It only needs to be shorter than "forever".
 BUILD_STALE_S = 3600
+#: How long a build may wait on staging's test before it stops blocking others.
+BUILD_TESTING_STALE_S = 4 * 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -2427,6 +2438,56 @@ class Build:
     error: str | None
     started_at: str
     finished_at: str | None
+    #: What to do once the image exists (FLOTTA-320): `{"all": true}`,
+    #: `{"boxes": [...]}`, `{"auto": true}`, or any of them together.
+    after: dict | None = None
+    #: The flotta commit the image is built at.
+    commit: str | None = None
+    requested_by: str | None = None
+    #: How staging's test of this Hermes went: `passed`, `failed`, `skipped`,
+    #: or `None` before it ran; `tested` says what it saw.
+    test_state: str | None = None
+    tested: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HermesTest:
+    """A staging control plane trying a Hermes for a production that asked (FLOTTA-320)."""
+
+    id: str
+    hermes_ref: str
+    #: `building`, `upgrading`, `replying`, then `passed` or `failed`.
+    state: str
+    image: str | None
+    detail: str | None
+    error: str | None
+    upgrade_ids: list[str]
+    created_at: str
+    updated_at: str
+    finished_at: str | None
+
+
+#: A build still at work: one at a time (`start_build`).
+BUILD_ACTIVE = ("testing", "building", "rolling")
+#: Hermes tests still at work.
+HERMES_TEST_ACTIVE = ("building", "upgrading", "replying")
+
+
+def merge_after(first: dict | None, second: dict | None) -> dict:
+    """Two builds' follow-ups as one: every agent wins, agent lists join."""
+    merged: dict = {}
+    boxes: list[str] = []
+    for part in (first or {}, second or {}):
+        if part.get("all"):
+            merged["all"] = True
+        if part.get("auto"):
+            merged["auto"] = True
+        for box_id in part.get("boxes") or []:
+            if box_id not in boxes:
+                boxes.append(str(box_id))
+    if boxes:
+        merged["boxes"] = boxes
+    return merged
 
 
 @dataclass(frozen=True, slots=True)
@@ -5005,7 +5066,16 @@ class FleetStore:
 
     # -- builds -------------------------------------------------------------
 
-    def start_build(self, hermes_ref: str, *, now: datetime | None = None) -> Build:
+    def start_build(
+        self,
+        hermes_ref: str,
+        *,
+        now: datetime | None = None,
+        status: str = "building",
+        after: dict | None = None,
+        commit: str | None = None,
+        requested_by: str | None = None,
+    ) -> Build:
         """Claim the fleet for an update, or raise `BuildInProgressError`.
 
         The check and the insert are **one guarded transaction**. Read first
@@ -5028,18 +5098,212 @@ class FleetStore:
                     f"{active.status})"
                 )
             self._conn.execute(
-                "INSERT INTO builds (id, hermes_ref, status, started_at) VALUES (?, ?, ?, ?)",
-                (build_id, hermes_ref, "building", moment.isoformat()),
+                "INSERT INTO builds (id, hermes_ref, status, started_at, after_json, commit_sha, "
+                "requested_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    build_id,
+                    hermes_ref,
+                    status,
+                    moment.isoformat(),
+                    json.dumps(after) if after else None,
+                    commit,
+                    requested_by,
+                ),
             )
         now_s = moment.isoformat()
         return Build(
             id=build_id,
             hermes_ref=hermes_ref,
-            status="building",
+            status=status,
             image=None,
             error=None,
             started_at=now_s,
             finished_at=None,
+            after=after,
+            commit=commit,
+            requested_by=requested_by,
+        )
+
+    def active_build(self, *, now: datetime | None = None) -> Build | None:
+        """The update still at work, if any (FLOTTA-320)."""
+        return self._active_build(now or datetime.now(UTC))
+
+    def add_build_after(self, build_id: str, after: dict) -> Build:
+        """Add to what a running build does once its image exists.
+
+        A second click for the same Hermes while one is under way joins it,
+        rather than being refused: "update this agent too" is not a conflict.
+        """
+        with self._conn.transaction(guard="builds"):
+            build = self.get_build(build_id)
+            if build is None:
+                raise UnknownEntityError(f"no build {build_id!r}")
+            merged = merge_after(build.after, after)
+            self._conn.execute(
+                "UPDATE builds SET after_json = ? WHERE id = ?", (json.dumps(merged), build_id)
+            )
+        found = self.get_build(build_id)
+        assert found is not None
+        return found
+
+    def set_build_stage(
+        self,
+        build_id: str,
+        status: str,
+        *,
+        test_state: str | None = None,
+        tested: str | None = None,
+    ) -> None:
+        """Move a build on (`testing` → `building` → `rolling`), noting staging's test."""
+        sets, args = ["status = ?"], [status]
+        if test_state is not None:
+            sets.append("test_state = ?")
+            args.append(test_state)
+        if tested is not None:
+            sets.append("tested = ?")
+            args.append(tested)
+        self._conn.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id = ?", (*args, build_id))
+
+    def cancel_build(self, build_id: str, reason: str) -> None:
+        """Stop a build from doing anything once its image exists."""
+        self._conn.execute(
+            "UPDATE builds SET status = 'canceled', error = ?, finished_at = ? "
+            "WHERE id = ? AND status IN ('testing', 'building', 'rolling')",
+            (reason, _utcnow(), build_id),
+        )
+
+    def interrupt_builds(self, reason: str) -> int:
+        """Close every build still at work: its thread died with the process before."""
+        rows = self._conn.execute(
+            "SELECT id FROM builds WHERE status IN ('testing', 'building')"
+        ).fetchall()
+        self._conn.execute(
+            "UPDATE builds SET status = 'failed', error = ?, finished_at = ? "
+            "WHERE status IN ('testing', 'building')",
+            (reason, _utcnow()),
+        )
+        return len(rows)
+
+    def done_build_for(self, hermes_ref: str, commit: str | None) -> Build | None:
+        """The newest image built at this Hermes and this commit."""
+        if not commit:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM builds WHERE status IN ('done', 'rolling') AND hermes_ref = ? "
+            "AND commit_sha = ? AND image IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1",
+            (hermes_ref, commit),
+        ).fetchone()
+        return _build_from_row(row) if row else None
+
+    def failed_build_for(self, hermes_ref: str, commit: str | None) -> Build | None:
+        """The newest failed attempt at this Hermes and this commit, if any."""
+        row = self._conn.execute(
+            # One a restart cut short is not a verdict: try it again.
+            "SELECT * FROM builds WHERE status = 'failed' AND hermes_ref = ? "
+            "AND (commit_sha = ? OR commit_sha IS NULL AND ? IS NULL) "
+            "AND (error IS NULL OR error NOT LIKE 'the control plane restarted%') "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (hermes_ref, commit, commit),
+        ).fetchone()
+        return _build_from_row(row) if row else None
+
+    def hermes_passed_staging(self, hermes_ref: str) -> bool:
+        """Whether staging has passed this Hermes for any build of ours."""
+        row = self._conn.execute(
+            "SELECT 1 FROM builds WHERE hermes_ref = ? AND test_state = 'passed' LIMIT 1",
+            (hermes_ref,),
+        ).fetchone()
+        return row is not None
+
+    # -- staging's Hermes tests (FLOTTA-320) ---------------------------------
+
+    def start_hermes_test(self, hermes_ref: str) -> HermesTest:
+        test_id = f"ht-{uuid.uuid4().hex[:12]}"
+        now = _utcnow()
+        self._conn.execute(
+            "INSERT INTO hermes_tests (id, hermes_ref, state, upgrade_ids, created_at, "
+            "updated_at) VALUES (?, ?, 'building', '[]', ?, ?)",
+            (test_id, hermes_ref, now, now),
+        )
+        found = self.get_hermes_test(test_id)
+        assert found is not None
+        return found
+
+    def get_hermes_test(self, test_id: str) -> HermesTest | None:
+        row = self._conn.execute("SELECT * FROM hermes_tests WHERE id = ?", (test_id,)).fetchone()
+        return _hermes_test_from_row(row) if row else None
+
+    def active_hermes_test(self, hermes_ref: str) -> HermesTest | None:
+        row = self._conn.execute(
+            "SELECT * FROM hermes_tests WHERE hermes_ref = ? AND state IN "
+            "('building', 'upgrading', 'replying') ORDER BY created_at DESC, id DESC LIMIT 1",
+            (hermes_ref,),
+        ).fetchone()
+        return _hermes_test_from_row(row) if row else None
+
+    def update_hermes_test(
+        self,
+        test_id: str,
+        *,
+        state: str | None = None,
+        image: str | None = None,
+        detail: str | None = None,
+        error: str | None = None,
+        upgrade_ids: list[str] | None = None,
+    ) -> HermesTest:
+        sets, args = ["updated_at = ?"], [_utcnow()]
+        for column, value in (("state", state), ("image", image), ("detail", detail)):
+            if value is not None:
+                sets.append(f"{column} = ?")
+                args.append(value)
+        if error is not None:
+            sets.append("error = ?")
+            args.append(error)
+        if upgrade_ids is not None:
+            sets.append("upgrade_ids = ?")
+            args.append(json.dumps(upgrade_ids))
+        if state in ("passed", "failed"):
+            sets.append("finished_at = ?")
+            args.append(_utcnow())
+        self._conn.execute(
+            f"UPDATE hermes_tests SET {', '.join(sets)} WHERE id = ?", (*args, test_id)
+        )
+        found = self.get_hermes_test(test_id)
+        assert found is not None
+        return found
+
+    def interrupt_hermes_tests(self, reason: str) -> int:
+        rows = self._conn.execute(
+            "SELECT id FROM hermes_tests WHERE state IN ('building', 'upgrading', 'replying')"
+        ).fetchall()
+        self._conn.execute(
+            "UPDATE hermes_tests SET state = 'failed', error = ?, updated_at = ?, "
+            "finished_at = ? WHERE state IN ('building', 'upgrading', 'replying')",
+            (reason, _utcnow(), _utcnow()),
+        )
+        return len(rows)
+
+    # -- automatic updates and what an agent runs (FLOTTA-320) ----------------
+
+    def set_box_auto_update(self, box_id: str, auto: bool | None) -> Box:
+        """An agent's own say on automatic updates; `None` follows the platform."""
+        if self.get_box(box_id) is None:
+            raise UnknownEntityError(f"no box {box_id!r}")
+        self._conn.execute(
+            "UPDATE boxes SET auto_update = ? WHERE id = ?",
+            (None if auto is None else int(auto), box_id),
+        )
+        found = self.get_box(box_id)
+        assert found is not None
+        return found
+
+    def note_box_image(self, box_id: str, image: str | None) -> None:
+        """Remember the image an agent was last seen running."""
+        if not image:
+            return
+        self._conn.execute(
+            "UPDATE boxes SET seen_image = ?, seen_image_at = ? WHERE id = ?",
+            (image, _utcnow(), box_id),
         )
 
     def _active_build(self, now: datetime) -> Build | None:
@@ -5052,8 +5316,7 @@ class FleetStore:
         outcome nothing observed.
         """
         row = self._conn.execute(
-            "SELECT id, hermes_ref, status, image, error, started_at, finished_at "
-            "FROM builds WHERE status IN ('building', 'rolling') "
+            "SELECT * FROM builds WHERE status IN ('testing', 'building', 'rolling') "
             "ORDER BY started_at DESC, id DESC LIMIT 1"
         ).fetchone()
         if row is None:
@@ -5067,7 +5330,11 @@ class FleetStore:
             return build
         if started.tzinfo is None:
             started = started.replace(tzinfo=UTC)
-        return None if (now - started).total_seconds() > BUILD_STALE_S else build
+        # A build waiting on staging's test (FLOTTA-320) is waiting on agents
+        # that move only while asleep: hours, not minutes. A restart closes it
+        # (`interrupt_builds`), so the longer allowance hides nothing.
+        stale = BUILD_TESTING_STALE_S if build.status == "testing" else BUILD_STALE_S
+        return None if (now - started).total_seconds() > stale else build
 
     def mark_rolling(self, build_id: str) -> None:
         """The image exists; agents are moving. Still not finished."""
@@ -5086,8 +5353,7 @@ class FleetStore:
 
     def latest_build(self) -> Build | None:
         row = self._conn.execute(
-            "SELECT id, hermes_ref, status, image, error, started_at, finished_at "
-            "FROM builds ORDER BY started_at DESC, id DESC LIMIT 1"
+            "SELECT * FROM builds ORDER BY started_at DESC, id DESC LIMIT 1"
         ).fetchone()
         return _build_from_row(row) if row else None
 
@@ -5102,23 +5368,20 @@ class FleetStore:
         offering an update that had already been applied.
         """
         row = self._conn.execute(
-            "SELECT id, hermes_ref, status, image, error, started_at, finished_at "
-            "FROM builds WHERE status = 'done' ORDER BY finished_at DESC, id DESC LIMIT 1"
+            "SELECT * FROM builds WHERE status = 'done' ORDER BY finished_at DESC, id DESC LIMIT 1"
         ).fetchone()
         return _build_from_row(row) if row else None
 
     def get_build(self, build_id: str) -> Build | None:
         row = self._conn.execute(
-            "SELECT id, hermes_ref, status, image, error, started_at, finished_at "
-            "FROM builds WHERE id = ?",
+            "SELECT * FROM builds WHERE id = ?",
             (build_id,),
         ).fetchone()
         return _build_from_row(row) if row else None
 
     def list_builds(self, limit: int = 10) -> list[Build]:
         rows = self._conn.execute(
-            "SELECT id, hermes_ref, status, image, error, started_at, finished_at "
-            "FROM builds ORDER BY started_at DESC, id DESC LIMIT ?",
+            "SELECT * FROM builds ORDER BY started_at DESC, id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [_build_from_row(r) for r in rows]
@@ -13140,6 +13403,10 @@ def _box_from_row(row: db.Row) -> Box:
         image=row.get("image"),
         # Before 43, no agent says what it was made from.
         template=row.get("template"),
+        # Before 60, every agent follows the platform and nobody has looked.
+        auto_update=None if row.get("auto_update") is None else bool(row.get("auto_update")),
+        seen_image=row.get("seen_image"),
+        seen_image_at=row.get("seen_image_at"),
     )
 
 
@@ -14021,6 +14288,11 @@ def _same_image_ref(a: str, b: str) -> bool:
 
 
 def _build_from_row(row: db.Row) -> Build:
+    raw_after = row.get("after_json")
+    try:
+        after = json.loads(raw_after) if raw_after else None
+    except ValueError:
+        after = None
     return Build(
         id=row["id"],
         hermes_ref=row["hermes_ref"],
@@ -14028,6 +14300,31 @@ def _build_from_row(row: db.Row) -> Build:
         image=row["image"],
         error=row["error"],
         started_at=row["started_at"],
+        finished_at=row["finished_at"],
+        # Before 60, a build was every agent onto it, and nobody tested it.
+        after=after if isinstance(after, dict) else None,
+        commit=row.get("commit_sha"),
+        requested_by=row.get("requested_by"),
+        test_state=row.get("test_state"),
+        tested=row.get("tested"),
+    )
+
+
+def _hermes_test_from_row(row: db.Row) -> HermesTest:
+    try:
+        ids = json.loads(row["upgrade_ids"] or "[]")
+    except ValueError:
+        ids = []
+    return HermesTest(
+        id=row["id"],
+        hermes_ref=row["hermes_ref"],
+        state=row["state"],
+        image=row["image"],
+        detail=row["detail"],
+        error=row["error"],
+        upgrade_ids=[str(i) for i in ids] if isinstance(ids, list) else [],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
         finished_at=row["finished_at"],
     )
 

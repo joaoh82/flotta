@@ -69,6 +69,9 @@ def test_every_catalogued_setting_actually_changes_something():
     is not a property of the catalogue.
     """
     assert {s.key for s in SETTINGS} == {
+        # Read by `releases.auto_update`, through `layered`, on every loop sweep
+        # (FLOTTA-320): `test_releases.py` turns it on and sees an agent queued.
+        "FLOTTA_AUTO_UPDATE",
         "FLOTTA_IDLE_AFTER_S",
         "FLOTTA_RECONCILE_INTERVAL_S",
         # Read by `settings.starting_cap_eur_nano`, through `layered`, on every

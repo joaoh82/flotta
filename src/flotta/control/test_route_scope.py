@@ -97,6 +97,10 @@ OPERATOR_ROUTES = frozenset(
         "hermes_versions",
         "list_builds",
         "update_hermes",
+        # Keeping every agent up to date (FLOTTA-320).
+        "updates_summary",
+        "update_all",
+        "stop_updates",
         "create_org",
         "add_user",
         # Not `approve_org` (FLOTTA-185): billing approves too, holding

@@ -119,6 +119,13 @@ fi
 # `|| true` because a box that cannot tune this must still boot.
 "${HERMES_VENV:-/opt/hermes-venv}/bin/python3" -m flotta.box.screen "$HERMES_HOME" || true
 
+# What a newer Hermes needs to run the way a box runs it (FLOTTA-320): from
+# v1.0 `hermes serve` hands every conversation socket to a gateway process no
+# box runs, unless `dashboard.sessions` says `legacy`; and the browser's flags
+# moved into config. Written only for a Hermes that reads them, and never over
+# a value somebody set.
+"${HERMES_VENV:-/opt/hermes-venv}/bin/python3" -m flotta.box.hermes_compat "$HERMES_HOME" || true
+
 # Publish a file an agent names by its path in a reply (FLOTTA-316): nobody it
 # talks to can open a path on this box. A Hermes plugin that ships in flotta's
 # own package, so this only turns it on, and leaves it off where somebody did.

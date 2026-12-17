@@ -9,7 +9,16 @@ from pathlib import Path
 import pytest
 import yaml
 
-from flotta.box import approvals, config_file, inference, path_guard, rules, screen, skills
+from flotta.box import (
+    approvals,
+    config_file,
+    hermes_compat,
+    inference,
+    path_guard,
+    rules,
+    screen,
+    skills,
+)
 
 BOX = Path(config_file.__file__).resolve().parent
 NOTES = [["mcp_servers", "flotta-notes", {"url": "https://gw.example.test/mcp/notes"}]]
@@ -25,7 +34,16 @@ STEPS = {
     "inference": lambda home: inference.apply(home, MODEL_ENV),
     "screen": lambda home: screen.apply(home, {"FLOTTA_SCREEN": "1"}),
     "path_guard": lambda home: path_guard.apply(home),
+    "hermes_compat": lambda home: hermes_compat.apply(home, src=_relaying_hermes(home), env={}),
 }
+
+
+def _relaying_hermes(home: Path) -> Path:
+    """A Hermes source tree whose `hermes serve` relays sockets: v1.0 and later."""
+    src = home / "hermes-src"
+    (src / hermes_compat.RELAY_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (src / hermes_compat.RELAY_FILE).touch()
+    return src
 
 
 def _held(home: Path) -> bool:

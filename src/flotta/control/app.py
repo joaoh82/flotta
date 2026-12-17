@@ -484,6 +484,12 @@ def _record_activity(store: Any, box_id: str) -> bool:
     return True
 
 
+def _known_fleet_ref() -> str | None:
+    from flotta.releases import known_fleet_hermes_ref
+
+    return known_fleet_hermes_ref()
+
+
 def _build_region() -> str:
     """Where the throwaway build machine is created.
 
@@ -1413,6 +1419,17 @@ def create_app(
             with contextlib.suppress(Exception):
                 warm_release_cache()
         if run_loop:
+            # What the last process was doing on its threads died with it
+            # (FLOTTA-320): say so, rather than leave an update "under way".
+            with contextlib.suppress(Exception):
+                from flotta.releases import fleet_hermes_ref, interrupt
+
+                opened = store_factory()
+                try:
+                    interrupt(opened)
+                    fleet_hermes_ref(opened)
+                finally:
+                    opened.close()
             # `loop_runner` makes the *interesting* failure testable: a loop
             # that is configured and supposed to be running, but is not
             # sweeping. That is what a slept platform looks like from inside
@@ -1618,6 +1635,9 @@ def create_app(
             {
                 "status": "ok" if healthy else "degraded",
                 "build": _build(),
+                # The Hermes every agent was last updated to (FLOTTA-320): the
+                # deploy builds its image at this, so a new agent starts there.
+                "fleet_hermes_ref": _known_fleet_ref(),
                 "reconcile_loop": loop,
             },
             status_code=200 if healthy else 503,
@@ -4425,129 +4445,166 @@ def create_app(
         finally:
             store.close()
 
-    @app.post("/api/hermes/update", status_code=202)
-    def update_hermes(body: dict[str, Any] | None = None, token: Token | None = needs_write) -> Any:
-        """Build the box image at a Hermes ref, then move every agent onto it.
-
-        **This is the button.** Everything else in this API is a piece of it:
-        `/api/hermes` says a newer Hermes exists, `images.build_box_image`
-        makes an image carrying it, and `upgrade_box` moves an agent without
-        touching its disk. Until this endpoint they were three things a person
-        did from a terminal, which meant the window could report the problem
-        and not fix it.
-
-        **Answers 202 and works on a thread.** A cold image build is minutes
-        and a proxy in front of this cuts at 60 seconds — the same reason
-        create is backgrounded. Progress is a `builds` row, then a rollout.
-
-        **Moving agents is a rollout** (FLOTTA-319, `flotta.upgrades`): each
-        agent is upgraded only while it sleeps, checked on the new image and
-        moved back if the check fails. The operator's own agents go first, and
-        client agents wait until those pass; one that does not pass stops it.
-        An agent someone is using, or whose screen a person holds, waits.
-
-        **Staging first** where `$FLOTTA_IMAGES_STAGED_IN` is set (production):
-        only the pinned Hermes, since that is what staging ran.
-        """
-        _require_operator(token, "update every agent's Hermes")
-        from fastapi.responses import JSONResponse
-
-        from flotta.box.image import HERMES_REF
-
-        ref = str((body or {}).get("hermes_ref") or "").strip() or HERMES_REF
-        requested_by = token.subject if token else None
-
-        from flotta.store import BuildInProgressError
-        from flotta.upgrades import STAGED_IN_ENV
-
-        if (os.environ.get(STAGED_IN_ENV) or "").strip() and ref != HERMES_REF:
-            # Staging first (FLOTTA-319): production takes only an image staging
-            # has passed, and staging runs the Hermes a commit pins. Refused
-            # before a build is spent on an image no agent could be given.
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"this fleet pins Hermes {HERMES_REF}. To move to {ref}, change the pin in a "
-                    "pull request, so staging runs it before production does."
-                ),
-            )
+    def _ensure_update(after: dict[str, Any], token: Token | None, ref: str | None = None) -> Any:
+        """Start, join or finish an update (FLOTTA-320): one pipeline for every button."""
+        from flotta import releases
 
         store = store_factory()
         try:
-            rolling = store.active_rollout()
-            if rolling is not None:
-                # One image moving through the fleet at a time: a second would
-                # queue every agent onto another image behind the first's back.
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"agents are still being moved onto {rolling.image} (since "
-                        f"{rolling.created_at}); wait for that rollout to finish"
-                    ),
+            try:
+                started = releases.ensure(
+                    store,
+                    after=after,
+                    store_factory=store_factory,
+                    requested_by=token.subject if token else None,
+                    ref=ref,
                 )
-            # The check lives inside `start_build`'s transaction. Read here and
-            # insert after — which is what this did — lets two POSTs pass the
-            # same check and both start, because the guard serialises the write
-            # and not the decision behind it.
-            #
-            # Two concurrent updates race for one app's release history, and
-            # the loser's agents get rolled onto an image the winner replaced.
-            build = store.start_build(ref)
-        except BuildInProgressError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except releases.UpdateRefused as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            build = started.pop("build", None)
+            return {**started, "build": releases.build_view(store, build)}
         finally:
             store.close()
 
-        def roll() -> None:
-            from flotta.images import BuildError, build_box_image
+    @app.post("/api/hermes/update", status_code=202)
+    def update_hermes(body: dict[str, Any] | None = None, token: Token | None = needs_write) -> Any:
+        """Every agent onto the newest Hermes: kept for callers of FLOTTA-319's button.
 
-            inner = store_factory()
-            try:
-                app_name = (os.environ.get("FLOTTA_FLY_APP") or "").strip()
-                if not app_name:
-                    inner.finish_build(
-                        build.id,
-                        error=(
-                            "no build app configured. Set FLOTTA_FLY_APP on the control "
-                            "plane to the app the box image is released into."
-                        ),
-                    )
-                    return
-                try:
-                    image = build_box_image(ref, app=app_name, region=_build_region())
-                except BuildError as exc:
-                    inner.finish_build(build.id, error=str(exc))
-                    return
-                # The build is done; moving agents is a rollout now (FLOTTA-319):
-                # each agent while it sleeps, checked, the operator's own first.
-                inner.finish_build(build.id, image=image)
-                from flotta.upgrades import ImageNotStaged, UpgradeRefused, start_rollout
+        The same as `POST /api/updates` (FLOTTA-320). A Hermes this fleet has
+        not run is tried on staging first, automatically; nobody changes a pin.
+        """
+        _require_operator(token, "update every agent's Hermes")
+        ref = str((body or {}).get("hermes_ref") or "").strip() or None
+        return _ensure_update({"all": True}, token, ref)
 
-                try:
-                    rollout, _ = start_rollout(
-                        inner,
-                        image=image,
-                        hermes_ref=ref,
-                        build_id=build.id,
-                        requested_by=requested_by,
-                    )
-                    _log.info("hermes %s built as %s; rollout %s", ref, image, rollout.id)
-                except (UpgradeRefused, ImageNotStaged, BuildInProgressError) as exc:
-                    _log.warning("hermes %s built, and no rollout started: %s", ref, exc)
-            except Exception as exc:  # noqa: BLE001
-                with contextlib.suppress(Exception):
-                    inner.finish_build(build.id, error=f"{type(exc).__name__}: {exc}")
-                _log.warning("hermes update failed: %s: %s", type(exc).__name__, exc)
-            finally:
-                inner.close()
+    # --- keeping agents up to date (FLOTTA-320) ----------------------------------
 
-        worker = threading.Thread(target=roll, name=f"hermes-{ref}", daemon=True)
-        _provisioning.add(worker)
-        worker.start()
+    @app.get("/api/updates")
+    def updates_summary(token: Token | None = needs_read) -> Any:
+        """Everything the platform's update card says: the newest Hermes, how
+        many agents run it, what is under way, and the automatic switch."""
+        _require_operator(token, "see the fleet's updates")
+        from flotta import releases
 
-        return JSONResponse(
-            {"build_id": build.id, "hermes_ref": ref, "status": "building"}, status_code=202
-        )
+        store = store_factory()
+        try:
+            return releases.summary(store)
+        finally:
+            store.close()
+
+    @app.post("/api/updates", status_code=202)
+    def update_all(token: Token | None = needs_write) -> Any:
+        """Every agent onto the newest Hermes and flotta: tested on staging
+        first, the operator's own agents next, then the clients'. Each agent
+        only while it sleeps, backed up, checked, moved back if the check fails."""
+        _require_operator(token, "update every agent")
+        return _ensure_update({"all": True}, token)
+
+    @app.delete("/api/updates")
+    def stop_updates(token: Token | None = needs_write) -> Any:
+        """Stop what is under way. An agent being moved right now finishes its
+        move (or its move back): half an upgrade is worse than either."""
+        _require_operator(token, "stop the fleet's update")
+        from flotta import releases
+
+        store = store_factory()
+        try:
+            return releases.stop(store, by=token.subject if token else None)
+        finally:
+            store.close()
+
+    @app.post("/api/boxes/{box_id}/update", status_code=202)
+    def update_one(box_id: str, token: Token | None = needs_write) -> Any:
+        """This agent onto the newest Hermes and flotta, by the same safe path."""
+        store = store_factory()
+        try:
+            box = _operated_box(store, token, box_id)
+            _refuse_custom(box, "a Hermes update (change its image instead)")
+        finally:
+            store.close()
+        return _ensure_update({"boxes": [box.id]}, token)
+
+    @app.put("/api/boxes/{box_id}/auto-update")
+    def set_auto_update(
+        box_id: str, body: dict[str, Any] | None = None, token: Token | None = needs_write
+    ) -> Any:
+        """This agent's own say on automatic updates: `on`, `off`, or `platform`."""
+        from flotta import releases
+
+        choice = str((body or {}).get("auto") or "").strip().lower()
+        values = {"on": True, "off": False, "platform": None, "": None}
+        if choice not in values:
+            raise HTTPException(status_code=422, detail="auto is on, off or platform")
+        store = store_factory()
+        try:
+            box = _operated_box(store, token, box_id)
+            _refuse_custom(box, "automatic Hermes updates")
+            box = store.set_box_auto_update(box.id, values[choice])
+            platform = releases.auto_on(store)
+            return {
+                "box_id": box.id,
+                "auto": box.auto_update,
+                "auto_platform": platform,
+                "auto_effective": releases.follows_auto(box, platform),
+            }
+        finally:
+            store.close()
+
+    _fleet_writer = require(SCOPE_FLEET_WRITE)
+
+    def _tester(request: Request, authorization: str | None = Header(default=None)) -> str:
+        """Production's shared token, or the operator: who may test a Hermes here.
+
+        The shared token (`FLOTTA_RELEASE_TEST_TOKEN`) is checked first and
+        admits these two routes alone; it is not a fleet token, so production
+        holds nothing that could touch staging's agents another way. Answers
+        who asked, for the log.
+        """
+        from flotta import releases
+
+        if releases.test_token_matches(authorization):
+            return "production"
+        token = _fleet_writer(request, authorization)
+        _require_operator(token, "test a Hermes")
+        return token.subject if token else "operator"
+
+    needs_tester = Depends(_tester)
+
+    @app.post("/api/hermes/tests", status_code=202)
+    def start_hermes_test_route(
+        body: dict[str, Any] | None = None, caller: str = needs_tester
+    ) -> Any:
+        """Try a Hermes on this fleet's test agents (FLOTTA-320): staging's job,
+        asked by production before it builds a Hermes it has not run."""
+        from dataclasses import asdict
+
+        from flotta import releases
+
+        ref = str((body or {}).get("hermes_ref") or "").strip()
+        if not releases.valid_ref(ref):
+            raise HTTPException(status_code=422, detail="hermes_ref must be a Hermes release tag")
+        _log.info("hermes test of %s asked by %s", ref, caller)
+        store = store_factory()
+        try:
+            test = releases.start_hermes_test(store, ref, store_factory=store_factory)
+            return {"test": asdict(test)}
+        finally:
+            store.close()
+
+    @app.get("/api/hermes/tests/{test_id}")
+    def get_hermes_test_route(test_id: str, caller: str = needs_tester) -> Any:
+        """How a Hermes test is going, for whoever may start one."""
+        _log.debug("hermes test %s read by %s", test_id, caller)
+        from dataclasses import asdict
+
+        store = store_factory()
+        try:
+            test = store.get_hermes_test(test_id)
+            if test is None:
+                raise HTTPException(status_code=404, detail="no such test")
+            return {"test": asdict(test)}
+        finally:
+            store.close()
 
     @app.get("/api/boxes")
     def list_boxes(all_: bool = False, token: Token | None = needs_read) -> Any:
@@ -7767,7 +7824,11 @@ def create_app(
             current: bool | None = None
             if fleet_image and info.image:
                 current = _same_image(info.image, fleet_image)
-
+            # What it runs, remembered (FLOTTA-320): automatic updates and the
+            # platform's "n of m up to date" read it without asking Fly.
+            with contextlib.suppress(Exception):
+                store.note_box_image(box.id, info.image)
+            from flotta import releases
             from flotta.provision import connection_of
 
             return {
@@ -7783,6 +7844,11 @@ def create_app(
                 # The agent's upgrade request, open and last finished
                 # (FLOTTA-319): what HQ shows instead of the newest event.
                 "upgrade": _upgrade_view(store, box.id),
+                # Its update line (FLOTTA-320): the Hermes it runs, the newest,
+                # whether it is up to date, and what is under way for it.
+                "update": None
+                if box.runtime != "hermes"
+                else releases.agent_view(store, box, info.image),
             }
         finally:
             store.close()

@@ -181,7 +181,7 @@ def check_staged(
     status_of: Callable[[str, str], str] | None = None,
 ) -> None:
     """Refuse an image staging has not passed, where the gate is on."""
-    from flotta.box.image import HERMES_REF, image_origin, same_hermes
+    from flotta.box.image import image_origin
 
     source = env if env is not None else os.environ
     repo = (source.get(STAGED_IN_ENV) or "").strip()
@@ -193,11 +193,9 @@ def check_staged(
             f"{image} does not say which commit it was built from, so nothing shows staging "
             "ran it. Images released by production.yml and by HQ's Hermes update do."
         )
-    if not same_hermes(origin.hermes_ref, HERMES_REF):
-        raise ImageNotStaged(
-            f"{image} carries Hermes {origin.hermes_ref}, and this fleet pins {HERMES_REF}. "
-            "Change the pin in a pull request, so staging runs it before production does."
-        )
+    # Which Hermes is not asked here (FLOTTA-320): a Hermes this fleet has not
+    # run is tried on staging by `flotta.releases` before it is built at all,
+    # so nobody changes a pin in a pull request to update an agent.
     state = (status_of or _staging_status)(repo, origin.commit)
     if state != "success":
         raise ImageNotStaged(
@@ -531,6 +529,7 @@ def _apply_held(store: FleetStore, upgrade: Upgrade, backend: Backend | None) ->
         )
 
     previous = _peek_image(impl, target)
+    store.note_box_image(box.id, previous)
     if previous and _same_image(previous, upgrade.image):
         return store.update_upgrade(
             upgrade.id, state="done", previous_image=previous, detail="it already ran this image"
@@ -577,6 +576,7 @@ def _apply_held(store: FleetStore, upgrade: Upgrade, backend: Backend | None) ->
     done = store.update_upgrade(
         upgrade.id, state="done", detail="; ".join(x for x in (detail, note) if x)[:1000] or None
     )
+    store.note_box_image(box.id, upgrade.image)
     store.add_event(
         "box",
         box.id,
@@ -631,6 +631,7 @@ def _roll_back(
             f"{upgrade.snapshot_id or 'none'}.",
         )
     done = store.update_upgrade(upgrade.id, state="rolled_back", error=why[:1000])
+    store.note_box_image(upgrade.box_id, previous)
     store.add_event(
         "box",
         upgrade.box_id,

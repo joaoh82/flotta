@@ -82,7 +82,19 @@ jobs:
       - name: Agent image
         env:
           FLOTTA_FLY_REGION: ams
-        run: just fly-build
+        # At the Hermes every agent was last updated to (FLOTTA-320), so a new
+        # agent starts where the rest are; the pin when the control plane
+        # cannot say. `/health` is public and carries no secret.
+        run: |
+          ref=$(curl -fsS --max-time 20 "$FLOTTA_CONTROL_URL/health" \
+            | jq -r '.fleet_hermes_ref // ""' 2>/dev/null) || ref=""
+          if printf '%s' "$ref" | grep -Eq '^v[0-9]+(\.[0-9]+){0,3}$'; then
+            echo "building at the fleet's Hermes $ref"
+            export FLOTTA_HERMES_REF="$ref"
+          else
+            echo "building at the pinned Hermes"
+          fi
+          just fly-build
 
   check:
     name: check staging

@@ -223,10 +223,22 @@ async def run_reconcile_loop(
 
         purger = purge_closed_orgs
     if upgrader is None:
+        from flotta.releases import auto_update, fleet_hermes_ref, note_unseen
         from flotta.upgrades import advance
 
         def upgrader(store: Any) -> list[dict[str, Any]]:
-            return advance(store, store_factory=store_factory)
+            outcomes = advance(store, store_factory=store_factory)
+            # Automatic updates (FLOTTA-320) queue requests the next sweep
+            # applies; the fleet's Hermes is read for `/health`, which the
+            # deploy's image build asks; and a few agents' images are looked
+            # at, so the update card counts every agent.
+            try:
+                fleet_hermes_ref(store)
+                note_unseen(store)
+                auto_update(store, store_factory=store_factory)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("automatic updates failed: %s: %s", type(exc).__name__, exc)
+            return outcomes
 
     state.started_at = state._clock()
     _log.info("reconcile loop started, interval=%.0fs", state.interval_s)
