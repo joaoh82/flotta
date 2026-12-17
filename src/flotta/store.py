@@ -1985,6 +1985,25 @@ EMBED_ACTION_RUN_STATUSES = ("queued", "running", "succeeded", "failed")
 #: the whole embed at its day's cap.
 #: (`substr`, not `LIKE '...%'`: a literal `%` is a placeholder to psycopg.)
 _WENT_OUT = "(error IS NULL OR substr(error, 1, 7) <> 'capped:')"
+#: Why a build ended that is not a verdict on its Hermes: a restart cut it
+#: short, or staging could not run the test. Passed as parameters, never
+#: written into the SQL, for the same reason as above: psycopg read the `%`
+#: of `LIKE '...%'` as a placeholder, and automatic updates failed on
+#: production (FLOTTA-328).
+_NOT_A_VERDICT = ("the control plane restarted%", "staging could not run the test%")
+_A_VERDICT = "(error IS NULL OR (error NOT LIKE ? AND error NOT LIKE ?))"
+
+
+def _same_commit(commit: str | None) -> str:
+    """This commit, or none: chosen here, because Postgres cannot type a bare
+    `? IS NULL` and refused the query (FLOTTA-328)."""
+    return "commit_sha IS NULL" if commit is None else "commit_sha = ?"
+
+
+def _commit_params(commit: str | None) -> tuple[str, ...]:
+    return () if commit is None else (commit,)
+
+
 #: Why a run ended that its turn did not finish.
 INTERRUPTED_ACTION = "interrupted: it may or may not have reached the target"
 
@@ -5212,11 +5231,9 @@ class FleetStore:
         row = self._conn.execute(
             # One a restart cut short is not a verdict: try it again.
             "SELECT * FROM builds WHERE status = 'failed' AND hermes_ref = ? "
-            "AND (commit_sha = ? OR commit_sha IS NULL AND ? IS NULL) "
-            "AND (error IS NULL OR (error NOT LIKE 'the control plane restarted%' "
-            "AND error NOT LIKE 'staging could not run the test%')) "
+            f"AND {_same_commit(commit)} AND {_A_VERDICT} "
             "ORDER BY started_at DESC, id DESC LIMIT 1",
-            (hermes_ref, commit, commit),
+            (hermes_ref, *_commit_params(commit), *_NOT_A_VERDICT),
         ).fetchone()
         return _build_from_row(row) if row else None
 
@@ -5228,11 +5245,9 @@ class FleetStore:
         """
         row = self._conn.execute(
             "SELECT * FROM builds WHERE status IN ('failed', 'canceled') AND hermes_ref = ? "
-            "AND (commit_sha = ? OR commit_sha IS NULL AND ? IS NULL) "
-            "AND (error IS NULL OR (error NOT LIKE 'the control plane restarted%' "
-            "AND error NOT LIKE 'staging could not run the test%')) "
+            f"AND {_same_commit(commit)} AND {_A_VERDICT} "
             "ORDER BY started_at DESC, id DESC LIMIT 1",
-            (hermes_ref, commit, commit),
+            (hermes_ref, *_commit_params(commit), *_NOT_A_VERDICT),
         ).fetchone()
         return _build_from_row(row) if row else None
 

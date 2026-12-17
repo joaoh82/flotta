@@ -689,3 +689,20 @@ def test_a_rollout_moves_through_its_states_on_postgres(pg_store):
     ended = pg_store.get_rollout(rollout.id)
     assert ended.state == "failed" and ended.finished_at is not None
     assert ended.error == "an agent failed its check"
+
+
+def test_an_ended_build_is_found_on_postgres(pg_store):
+    """FLOTTA-328: these two queries wrote `LIKE '...%'` beside parameters, and
+    psycopg read the `%` as a placeholder, so automatic updates failed on
+    production every time they looked for a build that had ended."""
+    assert pg_store.ended_build_for("v1.0.6", "abc123") is None
+    assert pg_store.failed_build_for("v1.0.6", "abc123") is None
+
+    cut = pg_store.start_build("v1.0.6", commit="abc123")
+    pg_store.finish_build(cut.id, error="the control plane restarted mid-build")
+    assert pg_store.ended_build_for("v1.0.6", "abc123") is None, "a restart is no verdict"
+
+    failed = pg_store.start_build("v1.0.6", commit="abc123")
+    pg_store.finish_build(failed.id, error="building Hermes v1.0.6 failed: boom")
+    assert pg_store.ended_build_for("v1.0.6", "abc123").id == failed.id
+    assert pg_store.failed_build_for("v1.0.6", "abc123").id == failed.id
