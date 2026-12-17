@@ -1,10 +1,10 @@
 # AGENTS.md
 
 > **`CLAUDE.md` in this directory is the source of truth.** Read it in full
-> before doing any work here — it contains the working guidelines (git/branch
-> rules, knowledge base, task management, reserved ports, engineering
-> defaults). If anything in this file conflicts with `CLAUDE.md`, `CLAUDE.md`
-> wins.
+> before doing any work here — it holds this repo's architecture, rules and
+> commands, and points to `../CLAUDE.md` for the global working guidelines
+> (git/branch rules, task management, knowledge base, reserved ports). If
+> anything in this file conflicts with `CLAUDE.md`, `CLAUDE.md` wins.
 
 ## Harness-specific notes
 
