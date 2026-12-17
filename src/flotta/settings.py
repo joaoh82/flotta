@@ -103,9 +103,30 @@ ARCHITECT_MONTHLY_EUR_DEFAULT = "10"
 TOPICS_MONTHLY_EUR_DEFAULT = "2"
 KNOWLEDGE_MONTHLY_EUR_DEFAULT = "2"
 
+#: The platform's switch for automatic updates (FLOTTA-320): `on` or `off`.
+AUTO_UPDATE_KEY = "FLOTTA_AUTO_UPDATE"
+
+
+def auto_update_on(values: Mapping[str, str]) -> bool:
+    """Whether the platform keeps agents up to date by itself."""
+    return (values.get(AUTO_UPDATE_KEY) or "").strip().lower() in ("on", "true", "1", "yes")
+
+
 #: Every setting the fleet exposes. Adding one here is what makes it settable —
 #: there is deliberately no way to write a key that is not in this list.
 SETTINGS: tuple[Setting, ...] = (
+    Setting(
+        key="FLOTTA_AUTO_UPDATE",
+        label="Automatic updates",
+        help=(
+            "on keeps every agent up to date by itself: Flotta's updates and new Hermes "
+            "releases, each tried on staging first, applied only while the agent sleeps, "
+            "checked, and moved back if the check fails. An agent's own setting wins over "
+            "this one. off (the default) leaves updates to the Update buttons."
+        ),
+        kind="text",
+        default="off",
+    ),
     Setting(
         key="FLOTTA_IDLE_AFTER_S",
         label="Sleep agents after",
@@ -453,6 +474,13 @@ def validate(key: str, value: str) -> str:
             return validate_workdir(text)
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
+    elif key == AUTO_UPDATE_KEY:
+        lowered = text.lower()
+        if lowered in ("on", "true", "1", "yes"):
+            return "on"
+        if lowered in ("off", "false", "0", "no"):
+            return "off"
+        raise ValueError(f"{setting.label} is on or off, got {text!r}")
     elif setting.kind == "int":
         try:
             number = int(text)

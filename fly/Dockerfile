@@ -152,17 +152,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-# PM's pinned agent-browser (with its Chromium) and cua-driver, in a PM home on
-# the rootfs. Their directories carry versions (`chromium-1208`, ...), so stable
-# links in /opt/screen are what the env names; `hermes pm env` says where each
-# landed, which keeps the version out of this file. The checks fail the build
-# rather than every agent that later turns a screen on.
+# PM's pinned Chromium and cua-driver, in a PM home on the rootfs. Their
+# directories carry versions (`chromium-1208`, ...), so stable links in
+# /opt/screen are what the env names; `hermes pm env` says where each landed,
+# which keeps the version out of this file. The checks fail the build rather
+# than every agent that later turns a screen on.
+#
+# **Both sides of Hermes v0.23 build here** (FLOTTA-320). Up to v0.22.5 PM
+# shipped agent-browser and exported `AGENT_BROWSER_EXECUTABLE_PATH`; from
+# v0.23.0 agent-browser left Hermes, PM exports only `PLAYWRIGHT_BROWSERS_PATH`,
+# and Hermes finds Chromium through `browser.executable_path`, PM's store, or
+# /etc/hermes/chromium-executable-path. Every Hermes update after v0.22.5 failed
+# right here for weeks because this step only knew the first. So:
+#
+# - `HERMES_RUNTIME_DIR` points PM's store at the rootfs for every process, at
+#   build and at run time. Without it a v1 agent's first browser call installs
+#   Chromium into `$HERMES_HOME/tools`, which is the 1 GB volume.
+# - `screen_tools.py` takes Chromium from whichever the env names, and links
+#   agent-browser only where this Hermes still ships it.
+# - The baked path file is what v1's launcher reads when nothing else says.
 ENV FLOTTA_SCREEN_PM_HOME=/opt/hermes-pm
-RUN HERMES_HOME="$FLOTTA_SCREEN_PM_HOME" hermes pm install agent-browser cua-driver
+ENV HERMES_RUNTIME_DIR=/opt/hermes-pm/tools
+RUN HERMES_HOME="$FLOTTA_SCREEN_PM_HOME" hermes pm install agent-browser chromium cua-driver
 COPY fly/screen_tools.py /tmp/screen_tools.py
 RUN HERMES_HOME="$FLOTTA_SCREEN_PM_HOME" hermes pm env > /tmp/pm-env.json \
     && cat /tmp/pm-env.json | "$HERMES_VENV/bin/python" /tmp/screen_tools.py /opt/screen \
     && rm /tmp/pm-env.json /tmp/screen_tools.py \
+    && mkdir -p /etc/hermes \
+    && printf '%s' "$(readlink -f /opt/screen/chrome)" > /etc/hermes/chromium-executable-path \
     && /opt/screen/chrome --headless=new --no-sandbox --disable-gpu --dump-dom about:blank >/dev/null
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/opt/screen/chrome
 ENV HERMES_CUA_DRIVER_CMD=/opt/screen/bin/cua-driver
@@ -216,7 +233,7 @@ WORKDIR /workspace
 COPY pyproject.toml README.md /app/
 COPY src/ /app/src/
 RUN uv pip install --no-cache --python "$HERMES_VENV" -e /app \
-    && "$HERMES_VENV/bin/python" -c "import yaml, flotta.box.inference, flotta.box.approvals, flotta.box.skills, flotta.box.screen, flotta.box.path_guard"
+    && "$HERMES_VENV/bin/python" -c "import yaml, flotta.box.inference, flotta.box.approvals, flotta.box.skills, flotta.box.screen, flotta.box.path_guard, flotta.box.hermes_compat"
 
 COPY fly/box_entrypoint.sh /usr/local/bin/box_entrypoint.sh
 RUN chmod +x /usr/local/bin/box_entrypoint.sh

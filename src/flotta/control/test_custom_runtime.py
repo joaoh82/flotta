@@ -403,6 +403,10 @@ def test_the_fleets_hermes_update_passes_it_by(fleet, machine, own, monkeypatch)
         # overrun here; the build thread ends on its own, so wait for it.
         for worker in list(control._provisioning):
             worker.join(timeout=60)
+        # FLOTTA-320: the update runs on the release pipeline's own thread.
+        from flotta import releases
+
+        releases.join()
         (rollout,) = api.get("/api/rollouts", headers=OPERATOR).json()["rollouts"]
     with FleetStore(fleet) as store:
         hermes = {b.id for b in store.list_boxes() if b.runtime == "hermes"}

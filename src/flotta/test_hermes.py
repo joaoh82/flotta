@@ -111,10 +111,14 @@ def test_the_answer_is_cached_so_a_panel_cannot_spend_the_rate_limit():
     assert len(calls) == 2
 
 
-def test_a_failure_is_not_cached():
-    """Otherwise one bad minute would silence the check for ten of them."""
+def test_a_failure_is_repeated_briefly_then_asked_again():
+    """Not for ten minutes, or one bad minute would silence the check that long;
+    not at all, or every page asking would wait out the same timeout."""
     hermes.latest_release(fetch=_raising(TimeoutError("slow")), now=1.0)
-    assert hermes.latest_release(fetch=_answering("v2"), now=2.0) == ("v2", None)
+    tag, why = hermes.latest_release(fetch=_answering("v2"), now=2.0)
+    assert tag is None and "slow" in why
+    later = 1.0 + hermes.FAILED_CACHE_S + 1
+    assert hermes.latest_release(fetch=_answering("v2"), now=later) == ("v2", None)
 
 
 def _report(fleet_ref, latest, **kw):

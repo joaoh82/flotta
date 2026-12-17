@@ -1189,6 +1189,71 @@ def _upgrades() -> tuple[str, ...]:
 
 
 #: Every migration, in order. Append only.
+
+
+def _easy_updates() -> tuple[str, ...]:
+    """Updates a person can use (FLOTTA-320).
+
+    `builds` becomes the one pipeline behind every update: `testing` (staging
+    tries the Hermes first, when this control plane has a staging to ask),
+    then `building`, then `done`, and what to do with the image once it exists
+    (`after_json`: every agent, some agents, or the automatic updates). It
+    records the commit it was built at and how the staging test went.
+
+    `boxes.auto_update` is one agent's own say on automatic updates: NULL
+    follows the platform's switch, 1 is on and 0 is off. `seen_image` is the
+    image the control plane last saw the agent run, so a summary of the fleet
+    does not have to ask every machine.
+
+    `hermes_tests` is the other side of `testing`: a staging control plane
+    building a Hermes and trying it on its test agents for a production that
+    asked.
+    """
+    return (
+        # Made again: its status CHECK predates `testing` and `canceled`, and a
+        # CHECK cannot be widened in place on SQLite. Every row is kept.
+        """
+        CREATE TABLE builds_v2 (
+            id           TEXT PRIMARY KEY,
+            hermes_ref   TEXT NOT NULL,
+            status       TEXT NOT NULL CHECK (status IN
+                ('testing', 'building', 'rolling', 'done', 'failed', 'canceled')),
+            image        TEXT,
+            error        TEXT,
+            started_at   TEXT NOT NULL,
+            finished_at  TEXT,
+            after_json   TEXT,
+            commit_sha   TEXT,
+            requested_by TEXT,
+            test_state   TEXT,
+            tested       TEXT
+        )
+        """,
+        "INSERT INTO builds_v2 (id, hermes_ref, status, image, error, started_at, finished_at) "
+        "SELECT id, hermes_ref, status, image, error, started_at, finished_at FROM builds",
+        "DROP TABLE builds",
+        "ALTER TABLE builds_v2 RENAME TO builds",
+        "ALTER TABLE boxes ADD COLUMN auto_update INTEGER",
+        "ALTER TABLE boxes ADD COLUMN seen_image TEXT",
+        "ALTER TABLE boxes ADD COLUMN seen_image_at TEXT",
+        """
+        CREATE TABLE hermes_tests (
+            id          TEXT PRIMARY KEY,
+            hermes_ref  TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            image       TEXT,
+            detail      TEXT,
+            error       TEXT,
+            upgrade_ids TEXT,
+            created_at  TEXT NOT NULL,
+            updated_at  TEXT NOT NULL,
+            finished_at TEXT
+        )
+        """,
+        "CREATE INDEX hermes_tests_state ON hermes_tests (state, created_at)",
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,
@@ -2094,6 +2159,20 @@ MIGRATIONS: tuple[Migration, ...] = (
         # FLOTTA-319 (`flotta.upgrades`): an upgrade was a thread that re-imaged
         # at once, awake or not, and nothing stopped two changes to one machine.
         _upgrades(),
+    ),
+    Migration(
+        60,
+        "one update pipeline, automatic updates per agent, and staging's Hermes tests",
+        # FLOTTA-320 (`flotta.releases`): every update is the same path, tested
+        # on staging first, and an agent can be kept up to date by itself.
+        _easy_updates(),
+    ),
+    Migration(
+        61,
+        "when a build last moved on",
+        # FLOTTA-320 review: a staging test can outlast the hour a build may
+        # take, so a build's staleness is measured from when it moved on.
+        ("ALTER TABLE builds ADD COLUMN stage_at TEXT",),
     ),
 )
 

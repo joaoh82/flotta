@@ -477,10 +477,11 @@ def test_an_image_that_does_not_say_where_it_came_from_is_refused():
         upgrades.check_staged("registry/x:deployment-01ABC", env=GATE)
 
 
-def test_another_hermes_than_the_pin_is_refused():
+def test_another_hermes_than_the_pin_goes_when_its_commit_passed_staging():
+    """FLOTTA-320: a newer Hermes is tried on staging by `flotta.releases`
+    before it is built; nobody changes a pin in a pull request to update."""
     image = f"registry/x:{box_image.image_label('abc1234def56', 'v9.9.9')}"
-    with pytest.raises(upgrades.ImageNotStaged, match="(?i)change the pin"):
-        upgrades.check_staged(image, env=GATE, status_of=lambda repo, sha: "success")
+    upgrades.check_staged(image, env=GATE, status_of=lambda repo, sha: "success")
 
 
 def test_a_commit_staging_has_not_passed_is_refused():

@@ -92,3 +92,25 @@ def pytest_sessionstart(session):
         "workflow's service container, or unset CI to run the hermetic suite "
         "alone."
     )
+
+
+@pytest.fixture(autouse=True)
+def _github_is_unreachable(monkeypatch):
+    """No test asks GitHub for the newest Hermes (FLOTTA-320).
+
+    The update pipeline asks it whenever no version is named, so a test that
+    did not stub it would pass or fail with the network, and with whatever
+    Hermes was newest that day. A test that wants an answer injects `fetch`, or
+    stubs `releases.latest_hermes`; everything else sees GitHub as down, which
+    the code already handles.
+    """
+    import urllib.error
+
+    from flotta import hermes
+
+    def offline(*_args, **_kwargs):
+        raise urllib.error.URLError("the test suite does not reach GitHub")
+
+    monkeypatch.setattr(hermes, "_fetch", offline)
+    monkeypatch.setattr(hermes, "_cache", None)
+    monkeypatch.setattr(hermes, "_failed", None)

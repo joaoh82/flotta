@@ -262,7 +262,13 @@ def test_the_screen_tools_are_not_on_the_volume():
     under a PM home of their own on the rootfs instead."""
     text = _dockerfile()
     assert "ENV FLOTTA_SCREEN_PM_HOME=/opt/hermes-pm" in text
-    assert 'HERMES_HOME="$FLOTTA_SCREEN_PM_HOME" hermes pm install agent-browser cua-driver' in text
+    install = (
+        'HERMES_HOME="$FLOTTA_SCREEN_PM_HOME" hermes pm install agent-browser chromium cua-driver'
+    )
+    assert install in text
+    # From Hermes v0.23 PM's store is wherever HERMES_RUNTIME_DIR says, for
+    # every process: unset, a v1 agent's first browser call fills the volume.
+    assert "ENV HERMES_RUNTIME_DIR=/opt/hermes-pm/tools" in text
     pm_home = next(
         line for line in text.splitlines() if line.startswith("ENV FLOTTA_SCREEN_PM_HOME=")
     )
@@ -276,6 +282,14 @@ def test_hermes_is_pointed_at_the_baked_tools():
     assert "ENV AGENT_BROWSER_EXECUTABLE_PATH=/opt/screen/chrome" in text
     assert "ENV HERMES_CUA_DRIVER_CMD=/opt/screen/bin/cua-driver" in text
     assert 'ENV PATH="/opt/screen/bin:${PATH}"' in text
+
+
+def test_newer_hermes_finds_the_baked_chromium():
+    """Hermes v1's launcher reads /etc/hermes/chromium-executable-path when no
+    setting names a browser (FLOTTA-320)."""
+    text = _dockerfile()
+    assert "/etc/hermes/chromium-executable-path" in text
+    assert "readlink -f /opt/screen/chrome" in text
 
 
 def test_computer_use_has_its_python_half():
@@ -335,6 +349,45 @@ def test_the_screen_tools_are_linked_where_the_env_says(tmp_path):
     assert (out / "bin" / "agent-browser").resolve().name == "agent-browser-linux-x64"
     assert (out / "bin" / "cua-driver").resolve().name == "cua-driver"
     assert sorted(p.name for p in (out / "bin").iterdir()) == ["agent-browser", "cua-driver"]
+
+
+def _fake_newer_pm_store(tmp_path):
+    """The layout `hermes pm install chromium cua-driver` leaves from v0.23 on:
+    no agent-browser, and the env names only the store root (FLOTTA-320)."""
+    tools = tmp_path / "tools"
+    driver = tools / "cua-driver-0.52.0-linux-x64"
+    shell = tools / "chromium_headless_shell-1208" / "chrome-linux"
+    chrome = tools / "chromium-1208" / "chrome-linux64"
+    for directory, name in ((driver, "cua-driver"), (shell, "chrome"), (chrome, "chrome")):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text("#!/bin/sh\n")
+        (directory / name).chmod(0o755)
+    return {
+        "PATH": f"{driver}:{tools / 'python-3.14.9-linux-x64' / 'bin'}",
+        "PLAYWRIGHT_BROWSERS_PATH": str(tools),
+    }
+
+
+def test_newer_hermes_screen_tools_are_found_under_the_store_root(tmp_path):
+    """Every Hermes update after v0.22.5 failed the build here, because this
+    only read AGENT_BROWSER_EXECUTABLE_PATH, which v0.23 stopped exporting."""
+    done = _screen_tools(tmp_path, _fake_newer_pm_store(tmp_path))
+    assert done.returncode == 0, done.stderr
+    out = tmp_path / "screen"
+    # The full Chromium, never Playwright's headless shell: it draws the screen.
+    assert (out / "chrome").resolve().parent.parent.name == "chromium-1208"
+    assert sorted(p.name for p in (out / "bin").iterdir()) == ["cua-driver"]
+
+
+def test_newer_hermes_without_chromium_or_cua_driver_fails_the_build(tmp_path):
+    env = _fake_newer_pm_store(tmp_path)
+    no_driver = dict(env, PATH=env["PATH"].split(":", 1)[1])
+    done = _screen_tools(tmp_path / "a", no_driver)
+    assert done.returncode == 1 and "cua-driver" in done.stderr
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    done = _screen_tools(tmp_path / "b", dict(env, PLAYWRIGHT_BROWSERS_PATH=str(empty)))
+    assert done.returncode == 1 and "no Chromium" in done.stderr
 
 
 def test_a_missing_screen_tool_fails_the_build(tmp_path):

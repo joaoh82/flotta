@@ -1474,6 +1474,34 @@ org) are upgraded first; the agencies' wait until every one of yours has
 passed, and one that does not pass stops the rollout. With no agent of your
 own there is nothing to try it on, and the rollout is refused.
 
+**Keeping agents up to date (FLOTTA-320).** HQ → Fleet shows which Hermes the
+agents run and the newest there is, with one button, "Update all agents"; each
+agent's page has "Update this agent". Both go through the same steps by
+themselves: a Hermes this fleet has not run is tried on staging first, then
+built for this fleet, then your own agents move, then the clients', each as
+above. **Automatic updates** are a switch on the Fleet page
+(`FLOTTA_AUTO_UPDATE`, off by default), and each agent can follow it, or be on
+or off itself.
+
+For the staging test, production and staging share a token, and staging names
+the agents a test may move. Generate the token once (`openssl rand -hex 32`)
+and set it on both, never in a file:
+
+```
+# production control plane
+FLOTTA_STAGING_URL=https://flotta-control-staging.onrender.com
+FLOTTA_RELEASE_TEST_TOKEN=<the token>
+
+# staging control plane
+FLOTTA_RELEASE_TEST_TOKEN=<the same token>
+FLOTTA_RELEASE_TEST_AGENTS=probe--acme--agency-test
+```
+
+The token opens `POST/GET /api/hermes/tests` on staging and nothing else.
+Without `FLOTTA_STAGING_URL` (a self-hoster with no staging), a new Hermes is
+built without a test, and each agent is still checked and moved back if its
+check fails.
+
 **Staging first, on production.** Set on the production control plane only:
 
 ```
@@ -1482,8 +1510,8 @@ FLOTTA_IMAGES_STAGED_IN=joaoh82/flotta
 
 An image is then accepted only if its tag says which commit and Hermes it was
 built from (`f<commit>-h<hermes>-<time>`, which `just fly-up` and HQ's builds
-set), that commit's `staging` status is `success`, and its Hermes is the one
-this control plane pins. `$FLOTTA_GITHUB_TOKEN` is used to ask GitHub when it
+set) and that commit's `staging` status is `success`. Which Hermes is not
+asked here: a new one is tried on staging before it is built at all. `$FLOTTA_GITHUB_TOKEN` is used to ask GitHub when it
 is set. Staging's own check (`scripts/staging_check.py`) upgrades its test
 agent onto the image each commit builds, which is how a commit earns that
 status.

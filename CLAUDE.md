@@ -416,8 +416,27 @@ conventions, and the sharp edges below.
   pass, and one that does not pass stops it. **Staging first:**
   `$FLOTTA_IMAGES_STAGED_IN` (production only) accepts only an image whose tag
   names its commit and Hermes (`box/image.image_label`, set by `fly-up` and
-  `images.build_box_image`), whose commit has a green `staging` status, and
-  whose Hermes is the pin.
+  `images.build_box_image`) and whose commit has a green `staging` status.
+- **Every update is one pipeline, and a new Hermes is tried on staging by
+  itself (FLOTTA-320, migration 60, `src/flotta/releases.py`).** Up to date
+  means the newest Hermes release built at the commit this control plane runs.
+  `POST /api/updates` (every agent), `POST /api/boxes/{id}/update` (one) and the
+  automatic job all call `releases.ensure`, which uses an image that exists or
+  starts a `builds` row: `testing` (production asks staging,
+  `POST $FLOTTA_STAGING_URL/api/hermes/tests` with `$FLOTTA_RELEASE_TEST_TOKEN`;
+  staging builds that Hermes, upgrades its `$FLOTTA_RELEASE_TEST_AGENTS` while
+  they sleep and has each answer a real question) → `building` → `done`, then
+  `after_json` says who moves: a rollout, some agents, or the automatic ones. A
+  Hermes that fails on staging is never built here; nobody edits a pin. A second
+  ask for the same Hermes joins the build under way. **Automatic updates:** the
+  `FLOTTA_AUTO_UPDATE` setting (off by default) and `boxes.auto_update` (NULL
+  follows it) — the loop queues the operator's own agents first, then the
+  clients', and stops on one that failed on that image. **The fleet's Hermes**
+  (`fleet.hermes_ref`, on `/health`) moves when every agent is updated, and
+  `production.yml`/`staging.yml` build the deploy's image at it. From Hermes
+  v0.23 the image finds Chromium through PM's store (`fly/screen_tools.py`),
+  and from v1.0 `box/hermes_compat.py` keeps `hermes serve`'s socket in the
+  process (`dashboard.sessions: legacy`), or the door's socket closes 4513.
 - **"Needs you on the screen" is a handoff, and a run waits for one parked (FLOTTA-213,
   migration 36).** Hermes has no pause-for-a-person tool, so an agent with a
   screen runs `flotta-handoff "<why>" [--url]` (the `flotta-screen` skill, offered

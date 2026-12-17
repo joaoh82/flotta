@@ -48,6 +48,9 @@ TIMEOUT_S = 5.0
 CACHE_S = 600.0
 
 _cache: tuple[float, str] | None = None
+#: How long a failed answer is repeated before GitHub is asked again.
+FAILED_CACHE_S = 120.0
+_failed: tuple[float, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,36 +114,49 @@ def latest_release(
     to "is there a newer Hermes" being unknown must not take down the panel
     that also shows what each agent is running.
     """
-    global _cache
+    global _cache, _failed
 
     moment = time.monotonic() if now is None else now
     if use_cache and _cache is not None and moment - _cache[0] < CACHE_S:
         return _cache[1], None
 
-    getter = fetch or _fetch
-    try:
-        body = getter(RELEASES_URL, timeout=TIMEOUT_S)
-    except urllib.error.HTTPError as exc:
-        # 403 here is almost always the rate limit, and saying so is the
-        # difference between waiting ten minutes and going to look for an
-        # outage.
-        if exc.code == 403:
-            return None, "GitHub rate limit reached; the check will work again shortly"
-        return None, f"GitHub answered {exc.code} for the Hermes release list"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return None, f"could not reach GitHub: {exc}"
+    if use_cache and _failed is not None and moment - _failed[0] < FAILED_CACHE_S:
+        # GitHub just failed: say so again rather than make every page that
+        # asks wait for the same timeout (FLOTTA-320, where every agent's
+        # panel asks).
+        return None, _failed[1]
 
-    try:
-        tag = str(json.loads(body)["tag_name"]).strip()
-    except (ValueError, KeyError, TypeError) as exc:
-        return None, f"unreadable release list from GitHub: {exc}"
+    def ask() -> tuple[str | None, str | None]:
+        getter = fetch or _fetch
+        try:
+            body = getter(RELEASES_URL, timeout=TIMEOUT_S)
+        except urllib.error.HTTPError as exc:
+            # 403 here is almost always the rate limit, and saying so is the
+            # difference between waiting ten minutes and going to look for an
+            # outage.
+            if exc.code == 403:
+                return None, "GitHub rate limit reached; the check will work again shortly"
+            return None, f"GitHub answered {exc.code} for the Hermes release list"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, f"could not reach GitHub: {exc}"
 
-    if not tag:
-        return None, "GitHub reported a release with no tag"
+        try:
+            tag = str(json.loads(body)["tag_name"]).strip()
+        except (ValueError, KeyError, TypeError) as exc:
+            return None, f"unreadable release list from GitHub: {exc}"
 
+        if not tag:
+            return None, "GitHub reported a release with no tag"
+
+        return tag, None
+
+    tag, why = ask()
     if use_cache:
-        _cache = (moment, tag)
-    return tag, None
+        if tag:
+            _cache, _failed = (moment, tag), None
+        else:
+            _failed = (moment, why or "unknown")
+    return tag, why
 
 
 def report(

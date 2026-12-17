@@ -857,6 +857,30 @@ class FlyBackend:
                 return str(ref)
         return None
 
+    def release_images(self, app: str) -> list[str]:
+        """Every complete release's image, newest first (FLOTTA-320).
+
+        The same rule as `current_image`: only a release marked complete. An
+        update looks for the image built at one commit and one Hermes among
+        them, which is not always the newest.
+        """
+        result = self._flyctl("releases", "--json", app=app, check=False)
+        if result.returncode != 0:
+            return []
+        try:
+            releases = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError:
+            return []
+        found: list[str] = []
+        for release in releases if isinstance(releases, list) else []:
+            if not isinstance(release, dict):
+                continue
+            status = str(release.get("Status") or release.get("status") or "").lower()
+            ref = release.get("ImageRef") or release.get("imageRef")
+            if status == "complete" and ref and str(ref) not in found:
+                found.append(str(ref))
+        return found
+
     def start(self, box_id: str) -> None:
         app, mid = self._addr(box_id)
         self._settle(app, mid)

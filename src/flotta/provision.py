@@ -1666,7 +1666,13 @@ def create_box(
     # A backend that boots from no image (`local://`) is not given one, and the
     # lookup is skipped rather than ignored: it asks Fly.
     if not base.image and getattr(impl, "takes_image", True):
-        fleet_image, _ = resolve_fleet_image()
+        fleet_image, source = resolve_fleet_image()
+        if source == "release":
+            # The fleet's Hermes at this commit, when it was built: the newest
+            # release may be one agent's update not yet passed (FLOTTA-320).
+            from flotta.releases import fleet_image as pinned_image
+
+            fleet_image = pinned_image(store) or fleet_image
         if fleet_image:
             base = replace(base, image=fleet_image)
 
