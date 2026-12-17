@@ -2300,7 +2300,7 @@ def test_a_second_update_during_a_rollout_is_refused(client, fleet, monkeypatch)
 
     second = client.post("/api/hermes/update", json={"hermes_ref": "v2"})
     assert second.status_code == 409
-    assert "rollout" in second.json()["detail"]
+    assert "already under way" in second.json()["detail"]
 
 
 def test_an_abandoned_build_stops_blocking_after_an_hour(fleet):
