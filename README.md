@@ -101,8 +101,9 @@ Each item names where it lives in this repository.
 - **Ask first.** Each MCP grant has an "ask first" switch, on by default, so the agent asks a
   person before it calls that server's tools. (`src/flotta/mcp.py`)
 - **Rules per agent.** What an agent must always do, never do and be careful with, plus commands
-  it may never run and tools it does not get. The first three are instructions to the model; the
-  last two are enforced by Hermes outside the model. (`src/flotta/rules.py`)
+  it may never run and tools it does not get, and the language it speaks (English, Portuguese or
+  Dutch). The commands and tools are enforced by Hermes outside the model; the rest are
+  instructions to it. (`src/flotta/rules.py`)
 - **Pull requests.** The control plane tracks the pull requests agents open, their reviews, and
   whether a merge has been deployed to production. (`src/flotta/pulls.py`)
 - **A screen, if you want one.** An agent can have a desktop and browser that a person can watch

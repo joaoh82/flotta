@@ -98,6 +98,12 @@ _RULES_FIELDS: dict[str, dict[str, Any]] = {
         "type": "boolean",
         "description": "Whether it keeps each conversation from everyone not in it.",
     },
+    "language": {
+        "type": "string",
+        "enum": ["en", "pt", "nl"],
+        "description": "The language it speaks to people, and the one they are told in what it "
+        "is waiting for. Leave it out for whatever they write in.",
+    },
 }
 
 

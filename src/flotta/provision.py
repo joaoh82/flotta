@@ -2056,7 +2056,7 @@ def _write_rules_at_creation(
                     detail = (result.stderr or result.stdout or "").strip() or "no output"
                 else:
                     detail = None
-                    store.set_box_rules(box.id, json.dumps(rules.to_json()))
+                    store.set_box_rules(box.id, json.dumps(rules.to_store()))
     except Exception as exc:  # noqa: BLE001 - never fail a creation over its rules
         detail = str(exc) or type(exc).__name__
     if detail is not None:
@@ -2073,6 +2073,7 @@ def _write_rules_at_creation(
             "denied_commands": len(rules.denied_commands),
             "disabled_tools": list(rules.disabled_tools),
             "private_conversations": rules.private_conversations,
+            "language": rules.language,
             "by": by,
             "reason": "created",
         },
@@ -2514,7 +2515,7 @@ def set_rules(
             detail = (result.stderr or result.stdout or "").strip() or "no output"
             store.add_event("box", box.id, "rules_write_failed", {"detail": detail[:500]})
             raise ProvisionError(f"could not write the rules on {box.name}: {detail}")
-        store.set_box_rules(box.id, None if rules.empty else json.dumps(rules.to_json()))
+        store.set_box_rules(box.id, None if rules.empty else json.dumps(rules.to_store()))
     # After the write, as with instructions: the audit trail says what landed.
     store.add_event(
         "box",
@@ -2527,6 +2528,7 @@ def set_rules(
             "denied_commands": len(rules.denied_commands),
             "disabled_tools": list(rules.disabled_tools),
             "private_conversations": rules.private_conversations,
+            "language": rules.language,
             "by": by,
         },
     )

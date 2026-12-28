@@ -231,3 +231,102 @@ def test_a_merge_from_flotta_tells_the_agent_who_merged_it(api, fleet, github):
         merged_by = store.get_pull_request(pr["id"]).merged_by_person
     assert len(found) == 1
     assert f"was merged by {merged_by}." in found[0].prompt
+
+
+# -- where an open one came from, and whether it waits for a person (FLOTTA-329) --
+
+
+def _open(api):
+    answer = api.get("/api/pull-requests", headers=_as(SCOPE_FLEET_READ)).json()
+    pr = answer["pull_requests"][0]
+    return pr["session_id"], pr["waits_for_merge"]
+
+
+def _running(store, box, kind, **given):
+    run = store.create_run(box, "Do it", trigger_kind=kind, **given)
+    store.start_run(run.id)
+    return run.id
+
+
+def test_a_turns_pull_request_waits_once_the_turn_has_ended(api, fleet):
+    box = _id(fleet, "eng-a")
+    ids = {"stored_session_id": "s-42", "session_id": "live-1"}
+    with FleetStore(fleet) as store:
+        run = _running(store, box, "chat", input=ids)
+    pr = _report(api, fleet).json()["pull_request"]
+    assert _open(api) == ("s-42", False), "the agent is still at it"
+
+    with FleetStore(fleet) as store:
+        store.finish_run(run, "done")
+    assert _open(api) == ("s-42", True)
+
+    api.post(f"/api/pull-requests/{pr['id']}/merge", headers=_as(SCOPE_FLEET_WRITE))
+    assert _open(api) == (None, False)
+
+
+def test_a_notices_pull_request_is_the_conversation_it_was_told_in(api, fleet):
+    with FleetStore(fleet) as store:
+        run = _running(store, _id(fleet, "eng-a"), "notice", input={"session_id": "s-42"})
+        _report(api, fleet)
+        store.finish_run(run, "done")
+    assert _open(api) == ("s-42", True)
+
+
+def test_a_requests_pull_request_is_where_it_was_asked_and_waits_for_its_retry(api, fleet):
+    box = _id(fleet, "eng-a")
+    with FleetStore(fleet) as store:
+        turn = _running(store, box, "chat", input={"stored_session_id": "s-42"})
+        filed = store.file_request(
+            box,
+            title="New checkout page",
+            details="",
+            verdict=None,
+            judge_error=None,
+            within=None,
+            approved=False,
+            why="it waits",
+        )
+        store.finish_run(turn, "done")
+        first = _running(store, box, "request", trigger_id=filed.id)
+        _report(api, fleet)
+        store.finish_run(first, "failed", error_class="timeout")
+        assert _open(api) == ("s-42", True)
+
+        # Run again: the same pull request is being worked on once more.
+        again = _running(store, box, "request", trigger_id=filed.id)
+        store.decide_request(filed.id, approve=True, by="olivia")
+        store.set_request_work(filed.id, again)
+        assert _open(api) == ("s-42", False)
+        store.finish_run(again, "done")
+    assert _open(api) == ("s-42", True)
+
+
+def test_a_schedules_pull_request_waits_and_is_in_no_conversation(api, fleet):
+    with FleetStore(fleet) as store:
+        run = _running(store, _id(fleet, "eng-a"), "schedule")
+        _report(api, fleet)
+        store.finish_run(run, "done")
+    assert _open(api) == (None, True)
+
+
+@pytest.mark.parametrize(
+    "changes", [{"draft": True}, {"review_state": "changes_requested"}], ids=["draft", "changes"]
+)
+def test_one_that_is_the_agents_to_go_on_with_waits_for_nobody(api, fleet, changes):
+    pr = _report(api, fleet).json()["pull_request"]
+    assert _open(api)[1] is True
+    with FleetStore(fleet) as store:
+        store.update_pull_request(pr["id"], **changes)
+    assert _open(api)[1] is False
+
+
+def test_an_agent_that_merges_its_own_waits_for_a_person_only_once_out_of_turns(api, fleet):
+    from flotta.pulls import MAX_FOLLOWUPS
+
+    pr = _report(api, fleet).json()["pull_request"]
+    box = _id(fleet, "eng-a")
+    api.put(f"/api/boxes/{box}/pr-policy", json={"may_merge": True}, headers=_as(SCOPE_FLEET_WRITE))
+    assert _open(api)[1] is False
+    with FleetStore(fleet) as store:
+        store.update_pull_request(pr["id"], followups=MAX_FOLLOWUPS)
+    assert _open(api)[1] is True

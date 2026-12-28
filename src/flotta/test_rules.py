@@ -15,6 +15,7 @@ from flotta.rules import (
     Rules,
     RulesError,
     config_changes,
+    language_of,
     parse_rules,
     prompt_block,
     rules_from_json,
@@ -50,6 +51,8 @@ def test_rules_are_kept_tidy_and_in_a_fixed_order():
         {"disabled_tools": ["shell.exec"]},
         {"private_conversations": "yes"},
         {"approvals": {"mode": "off"}},
+        {"language": "fr"},
+        {"language": ["pt"]},
     ],
     ids=[
         "not-object",
@@ -60,6 +63,8 @@ def test_rules_are_kept_tidy_and_in_a_fixed_order():
         "unknown-tool",
         "not-bool",
         "unknown-field",
+        "unknown-language",
+        "language-list",
     ],
 )
 def test_what_cant_be_kept_is_refused(body):
@@ -82,6 +87,29 @@ def test_the_agent_reads_its_guidance_and_nothing_else():
     # What is enforced isn't left to the model, and isn't spelled out to it either.
     assert "git push --force" not in block
     assert prompt_block(Rules()) is None
+
+
+def test_the_agent_is_told_its_language_and_none_is_kept_as_nothing():
+    """FLOTTA-329. None is left out of the store: the build a rollback runs refuses the field."""
+    import json
+
+    rules = parse_rules({"language": "pt"})
+    assert not rules.empty
+    assert "Speak Brazilian Portuguese." in (prompt_block(rules) or "")
+    kept = json.dumps(rules.to_store())
+    assert rules_from_json(kept) == rules
+    assert language_of(kept) == "pt"
+
+    unset = parse_rules({"always": ["Be brief"], "language": None})
+    assert "language" not in unset.to_store()
+    assert unset.to_json()["language"] is None
+    assert "Speak" not in (prompt_block(unset) or "")
+    assert language_of(json.dumps(unset.to_store())) is None
+    assert language_of(None) is None
+
+
+def test_a_field_a_newer_build_wrote_is_passed_over():
+    assert rules_from_json('{"never": ["x"], "tone": "warm"}') == Rules(never=("x",))
 
 
 def test_config_holds_every_owned_key_set_or_removed():
