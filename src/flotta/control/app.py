@@ -513,6 +513,7 @@ def _box_dict(
     clients_answer_approvals: bool = False,
     client_screen_control: bool = False,
     suggests_next_steps: bool = True,
+    language: str | None = None,
     memory_mb: int | None = None,
     size_change: dict[str, Any] | None = None,
     screen_change: dict[str, Any] | None = None,
@@ -562,6 +563,10 @@ def _box_dict(
     # Whether follow-ups are proposed after its answers (FLOTTA-282): on unless
     # the agency turned them off, since each is a small call on its usage.
     out["suggests_next_steps"] = suggests_next_steps
+    # The language it is set to speak (FLOTTA-329), from its rules, which a
+    # client's people may not read: a front end says what it waits for in it.
+    # None is "not set", and the front end's own choice.
+    out["language"] = language
     # The machine's memory in MB (FLOTTA-157), from the store rather than the
     # substrate (`provision.box_sizes`); None when nothing has said. And a
     # resize under way, which restarts the agent the way a model change does.
@@ -609,6 +614,7 @@ def _with_meta(store: Any, box: Any) -> dict[str, Any]:
         screen_changes,
         size_changes,
     )
+    from flotta.rules import language_of
 
     return _box_dict(
         box,
@@ -620,6 +626,7 @@ def _with_meta(store: Any, box: Any) -> dict[str, Any]:
         clients_answer_approvals=store.clients_answer_approvals(box.id),
         client_screen_control=store.clients_control_screen(box.id),
         suggests_next_steps=store.suggests_next_steps(box.id),
+        language=language_of(store.rules_for_boxes([box.id]).get(box.id)),
         memory_mb=box_sizes(store, [box.id]).get(box.id),
         size_change=size_changes(store, [box.id]).get(box.id),
         screen_change=screen_changes(store, [box.id]).get(box.id),
@@ -4663,6 +4670,7 @@ def create_app(
             screen_changes,
             size_changes,
         )
+        from flotta.rules import language_of
 
         ids = [b.id for b in boxes]
         metas = store.meta_for_boxes(ids)
@@ -4678,6 +4686,7 @@ def create_app(
         approvers = store.client_approvers(ids)
         screen_drivers = store.client_screen_controllers(ids)
         quiet = store.next_steps_off(ids)
+        rules = store.rules_for_boxes(ids)
         return {
             "boxes": [
                 _for_reader(
@@ -4691,6 +4700,7 @@ def create_app(
                             clients_answer_approvals=b.id in approvers,
                             client_screen_control=b.id in screen_drivers,
                             suggests_next_steps=b.id not in quiet,
+                            language=language_of(rules.get(b.id)),
                             model_change=changes.get(b.id),
                             memory_mb=sizes.get(b.id),
                             size_change=resizes.get(b.id),

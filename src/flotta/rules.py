@@ -2,8 +2,8 @@
 
 **Two strengths, and the page must never pass one off as the other.**
 
-- **Guidance** is text the model reads: `always`, `never`, `careful` and
-  `private_conversations`. It goes into Hermes's `agent.system_prompt`, beside
+- **Guidance** is text the model reads: `always`, `never`, `careful`,
+  `private_conversations` and `language`. It goes into Hermes's `agent.system_prompt`, beside
   the agent's own `SOUL.md` rather than in it, so the agency's rules and the
   agent's persona are edited apart. A model can forget guidance or be talked
   round, and a person can get it read back by asking. `careful` also reaches
@@ -52,6 +52,15 @@ TOOLSETS: dict[str, str] = {
     "session_search": "Search its past conversations",
 }
 
+#: The languages an agent can be set to speak (FLOTTA-329), by the name the
+#: model is told. The product's own: a front end has its waiting and approval
+#: words in each, so one offered here and not there would be half a setting.
+LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "pt": "Brazilian Portuguese",
+    "nl": "Dutch",
+}
+
 #: The guidance `private_conversations` adds. It is guidance: see the module.
 PRIVATE_RULE = (
     "Each conversation is private to the people in it. Never repeat, summarise or hint at "
@@ -81,9 +90,20 @@ class Rules:
     denied_commands: tuple[str, ...] = ()
     disabled_tools: tuple[str, ...] = ()
     private_conversations: bool = False
+    #: One of `LANGUAGES`, or `None` for whatever it is spoken to in.
+    language: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
+
+    def to_store(self) -> dict[str, Any]:
+        """What the store keeps. No language is left out rather than kept as
+        `None`: a build from before FLOTTA-329, which a rollback runs, refuses
+        a field it does not know, and most agents have none."""
+        kept = self.to_json()
+        if self.language is None:
+            del kept["language"]
+        return kept
 
     @property
     def empty(self) -> bool:
@@ -145,6 +165,9 @@ def parse_rules(body: Any, *, kept_tools: tuple[str, ...] = ()) -> Rules:
     private = body.get("private_conversations", False)
     if not isinstance(private, bool):
         raise RulesError("private_conversations is true or false")
+    language = body.get("language")
+    if language is not None and (not isinstance(language, str) or language not in LANGUAGES):
+        raise RulesError(f"language is one of {', '.join(LANGUAGES)}, or null")
     return Rules(
         always=_lines(body.get("always"), "always", MAX_TEXT),
         never=_lines(body.get("never"), "never", MAX_TEXT),
@@ -157,6 +180,7 @@ def parse_rules(body: Any, *, kept_tools: tuple[str, ...] = ()) -> Rules:
             *(t for t in tools if t not in TOOLSETS),
         ),
         private_conversations=private,
+        language=language,
     )
 
 
@@ -164,14 +188,25 @@ def rules_from_json(raw: str | None) -> Rules:
     """What the store holds, read back. Nothing stored is no rules.
 
     Every tool group it names is kept, in the catalogue or not: it was valid
-    when written, and it is still switched off on the machine.
+    when written, and it is still switched off on the machine. A field this
+    build does not know is passed over, not refused: a newer build wrote it, and
+    a rollback must still read the rest.
     """
     if not raw:
         return Rules()
     body = json.loads(raw)
+    if isinstance(body, dict):
+        body = {key: value for key, value in body.items() if key in Rules.__slots__}
     stored = body.get("disabled_tools") if isinstance(body, dict) else None
     kept = tuple(t for t in stored if isinstance(t, str)) if isinstance(stored, list) else ()
     return parse_rules(body, kept_tools=kept)
+
+
+def language_of(raw: str | None) -> str | None:
+    """The language in what the store holds, for a list that needs nothing else of it."""
+    body = json.loads(raw) if raw else None
+    found = body.get("language") if isinstance(body, dict) else None
+    return found if isinstance(found, str) and found in LANGUAGES else None
 
 
 def prompt_block(rules: Rules) -> str | None:
@@ -189,6 +224,11 @@ def prompt_block(rules: Rules) -> str | None:
             sections.append("\n".join([title, *(f"- {item}" for item in items)]))
     if rules.private_conversations:
         sections.append(PRIVATE_RULE)
+    if rules.language is not None:
+        sections.append(
+            f"Speak {LANGUAGES[rules.language]}. Write everything a person reads in it, "
+            "unless they ask you to use another language, which you may."
+        )
     if not sections:
         return None
     head = (

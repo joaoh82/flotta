@@ -53,10 +53,29 @@ def test_the_agency_sets_and_reads_an_agents_rules(api, fleet, machine):  # noqa
         "denied_commands": ["git push --force*"],
         "disabled_tools": [],
         "private_conversations": True,
+        "language": None,
     }
     # A full replace: what is left out is emptied.
     api.put("/api/boxes/b-support/rules", json={"always": ["Be brief"]}, headers=ana)
     assert api.get("/api/boxes/b-support/rules", headers=ana).json()["rules"]["never"] == []
+
+
+def test_an_agents_language_is_said_with_the_agent(api, fleet, machine):  # noqa: F811
+    """FLOTTA-329: its client may not read the rules, and is told what it waits for in it."""
+    ana, client = _as(fleet, "ana@example.com"), _as(fleet, "cu@example.com")
+
+    def said(headers):
+        one = api.get("/api/boxes/b-support", headers=headers).json()["box"]["language"]
+        listed = api.get("/api/boxes", headers=headers).json()["boxes"]
+        return one, next(b for b in listed if b["id"] == "b-support")["language"]
+
+    assert said(client) == (None, None)
+    answer = api.put("/api/boxes/b-support/rules", json={"language": "pt"}, headers=ana)
+    assert answer.json()["rules"]["language"] == "pt"
+    assert said(ana) == said(client) == ("pt", "pt")
+    # Left out is emptied, as with every rule.
+    api.put("/api/boxes/b-support/rules", json={"always": ["Be brief"]}, headers=ana)
+    assert said(client) == (None, None)
 
 
 def test_rules_that_cant_be_kept_reach_no_machine(api, fleet, machine):  # noqa: F811

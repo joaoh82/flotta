@@ -566,10 +566,58 @@ AGENCY_ONLY: frozenset[str] = frozenset(
 )
 
 
+def place(store: Any, pr: Any, following: str | None) -> tuple[str | None, bool]:
+    """The conversation an open PR came from, and whether it waits for a person
+    to merge it (FLOTTA-329): what a conversation says it is waiting for.
+
+    The conversation is by the id its requests carry (`runs.chat_conversation`),
+    so a front end matches both the same way. A turn's PR is that turn's, a
+    request's work belongs where the request was asked, and what an agent did on
+    being told some news belongs where it was told. A schedule's has none.
+
+    It waits once the agent has done its part: the work that opened it has
+    ended, it is no draft, and no review of it is the agent's to answer. An
+    agent that may merge its own waits for nobody, until it has run out of
+    turns at the reviews.
+    """
+    from flotta.notices import session_of
+    from flotta.runs import chat_conversation
+
+    if pr.state != "open":
+        return None, False
+    session, work = None, [store.get_run(pr.run_id) if pr.run_id else None]
+    run = work[0]
+    if run is not None and run.trigger_kind == "chat":
+        session = chat_conversation(run.input)
+    elif run is not None and run.trigger_kind == "notice":
+        session = session_of(run)
+    elif run is not None and run.trigger_kind == "request" and run.trigger_id:
+        request = store.get_request(run.trigger_id)
+        if request is not None:
+            session = request.session_id
+            if request.work_run_id and request.work_run_id != run.id:
+                work.append(store.get_run(request.work_run_id))
+    if following == "needs_person":
+        return session, True
+    waits = not (
+        pr.draft
+        or following == "working"
+        or pr.review_state == "changes_requested"
+        or any(r is not None and r.status in ("pending", "running") for r in work)
+        or store.pr_policy(pr.box_id).may_merge
+    )
+    return session, waits
+
+
 def view(store: Any, pr: Any, *, for_client: bool = False) -> dict[str, Any]:
-    """A pull request as the API says it. `for_client` leaves out `AGENCY_ONLY`."""
+    """A pull request as the API says it. `for_client` leaves out `AGENCY_ONLY`.
+
+    `session_id` and `waits_for_merge` are an open one's (`place`): null and
+    false once it is merged or closed.
+    """
     out = asdict(pr)
     out["following"] = following(store, pr)
+    out["session_id"], out["waits_for_merge"] = place(store, pr, out["following"])
     out["followup_limit"] = MAX_FOLLOWUPS
     if for_client:
         for key in AGENCY_ONLY:

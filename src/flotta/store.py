@@ -6106,6 +6106,16 @@ class FleetStore:
         ).fetchone()
         return (str(row["rules"]), str(row["updated_at"])) if row else None
 
+    def rules_for_boxes(self, box_ids: list[str]) -> dict[str, str]:
+        """The rules JSON of each of these that has any, in one query."""
+        if not box_ids:
+            return {}
+        marks = ", ".join("?" for _ in box_ids)
+        rows = self._conn.execute(
+            f"SELECT box_id, rules FROM box_rules WHERE box_id IN ({marks})", tuple(box_ids)
+        ).fetchall()
+        return {str(r["box_id"]): str(r["rules"]) for r in rows}
+
     # -- MCP servers (FLOTTA-125) ------------------------------------------------
 
     def set_mcp_connection(

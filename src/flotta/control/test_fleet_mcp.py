@@ -779,6 +779,12 @@ def test_the_sizes_a_tool_offers_are_the_fleets():
     assert fleet_mcp._SIZES == MEMORY_SIZES_MB
 
 
+def test_the_languages_a_tool_offers_are_the_rules():
+    from flotta.rules import LANGUAGES
+
+    assert fleet_mcp._RULES_FIELDS["language"]["enum"] == list(LANGUAGES)
+
+
 def test_an_agent_is_asked_for_with_everything_the_new_agent_sheet_can_choose():
     rules = {"never": ["Push to main."], "careful": [], "private_conversations": True}
     asked = {
