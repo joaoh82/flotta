@@ -7,6 +7,7 @@ to end in a refusal, with the upstream never called.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 from datetime import UTC, datetime
@@ -77,10 +78,12 @@ def _spent(path, org="studio-nord"):
         return fleet.spend(org=org, since=EARLIER).eur_nano
 
 
-def _budget(path, *, org="studio-nord", client=None, box=None, nano=NANO, period="day"):
+def _budget(
+    path, *, org="studio-nord", client=None, box=None, nano=NANO, period="day", action="pause"
+):
     with FleetStore(path) as fleet:
         return fleet.set_budget(
-            org, client=client, box=box, period=period, limit_eur_nano=nano, action="pause"
+            org, client=client, box=box, period=period, limit_eur_nano=nano, action=action
         )
 
 
@@ -109,21 +112,21 @@ def test_a_check_that_raises_refuses_the_call_and_never_forwards_it(
     monkeypatch.setattr(FleetStore, name, broken)
     with _client(path, upstream) as client:
         response = _call(client)
-    assert response.status_code == 402
+    assert response.status_code == 503
     assert response.json()["error"]["code"] == "budget_unchecked"
     assert "could not be checked" in response.json()["error"]["message"]
     assert "secret" not in response.text
     assert upstream.requests == []
 
 
-def test_a_store_that_cannot_be_opened_refuses_with_a_402(upstream):
+def test_a_store_that_cannot_be_opened_refuses(upstream):
     def down():
         raise OSError("the database is away")
 
     app = create_gateway(store_factory=down, transport=upstream, env=ENV)
     with TestClient(app) as client:
         response = _call(client)
-    assert response.status_code == 402
+    assert response.status_code == 503
     assert response.json()["error"]["code"] == "budget_unchecked"
     assert upstream.requests == []
 
@@ -137,7 +140,7 @@ def test_a_store_that_fails_only_for_the_agent_lookup_refuses(path, upstream, mo
     monkeypatch.setattr(FleetStore, "get_box", broken)
     with _client(path, upstream) as client:
         response = _call(client)
-    assert response.status_code == 402
+    assert response.status_code == 503
     assert upstream.requests == []
 
 
@@ -150,7 +153,7 @@ def test_a_store_that_fails_only_for_the_check_refuses(path, upstream, monkeypat
 
     monkeypatch.setattr(budgets_module, "check_budgets", broken)
     with _client(path, upstream) as client:
-        assert _call(client).status_code == 402
+        assert _call(client).status_code == 503
     assert upstream.requests == []
 
 
@@ -247,7 +250,7 @@ def test_a_row_that_cannot_be_written_stops_the_budget_it_counts_against(
     _budget(path, box="b-one", nano=ONE_CALL)
     with _quick(path, upstream) as client:
         answers = [_call(client) for _ in range(4)]
-    assert [a.status_code for a in answers] == [200, 402, 402, 402]
+    assert [a.status_code for a in answers] == [200, 503, 503, 503]
     assert answers[1].json()["error"]["code"] == "budget_unchecked"
     assert answers[1].json()["error"]["budget"]["limit_eur"]
     assert len(upstream.requests) == 1
@@ -269,7 +272,7 @@ def test_a_write_still_running_past_the_wait_stops_the_budget_too(path, upstream
             outcomes = [_call(client).status_code for _ in range(3)]
         finally:
             release.set()
-    assert outcomes == [200, 402, 402]
+    assert outcomes == [200, 503, 503]
     assert len(upstream.requests) == 1
 
 
@@ -286,7 +289,7 @@ def test_once_the_row_is_written_calls_go_through_again(path, upstream, monkeypa
     monkeypatch.setattr(FleetStore, "record_usage", flaky)
     with _quick(path, upstream) as client:
         assert _call(client).status_code == 200
-        assert _call(client).status_code == 402
+        assert _call(client).status_code == 503
         broken["now"] = False
         # The next call tries the row again; it may need one more to see it land.
         outcomes = [_call(client).status_code for _ in range(3)]
@@ -332,7 +335,7 @@ def test_an_unwritten_row_stops_every_budget_it_counts_against_and_no_other(
     with _quick(path, upstream) as client:
         assert _call(client, box="b-two").status_code == 200
         # Its client's budget counts b-two's call, so a sibling is stopped.
-        assert _call(client).status_code == 402
+        assert _call(client).status_code == 503
         # Another client's, and another org's, do not.
         assert _call(client, box="b-three", client="bravo").status_code == 200
         assert _call(client, box="b-four", org="other").status_code == 200
@@ -402,7 +405,7 @@ def test_a_settlement_that_raises_refuses_and_does_not_forward(path, upstream, m
     monkeypatch.setattr(_Ledger, "settle", broken)
     with _quick(path, upstream) as client:
         response = _call(client)
-    assert response.status_code == 402
+    assert response.status_code == 503
     assert "secret" not in response.text
     assert upstream.requests == []
 
@@ -413,6 +416,62 @@ def test_a_row_that_is_never_written_is_logged_as_lost_at_shutdown(
     with _quick(path, upstream) as client:
         _call(client)
     assert "a usage row is lost" in caplog.text
+
+
+def test_a_late_row_never_reads_as_used_up_credits(path, upstream, monkeypatch):
+    """FLOTTA-332. Hermes ends the turn on a 402 and tries a 503 again."""
+    _budget(path, box="b-one")
+    real, tries = FleetStore.record_usage, []
+
+    def once_late(self, *args, **kwargs):
+        tries.append(1)
+        if len(tries) <= 3:
+            raise OSError("the database blinked")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FleetStore, "record_usage", once_late)
+    with _quick(path, upstream) as client:
+        assert _call(client).status_code == 200
+        codes = [_call(client).status_code for _ in range(5)]
+    assert 402 not in codes
+    assert codes[-1] == 200
+
+
+def test_a_notify_budget_stops_nothing_over_a_late_row(path, upstream, writes_fail):
+    """What a client's agent met: a budget that never stops a call stopped one."""
+    _budget(path, box="b-one", action="notify")
+    with _quick(path, upstream) as client:
+        assert [_call(client).status_code for _ in range(3)] == [200, 200, 200]
+
+
+def test_a_notify_budget_beside_a_strict_one_leaves_it_strict(path, upstream, writes_fail):
+    _budget(path, box="b-one", action="notify")
+    _budget(path, client="acme", action="pause")
+    with _quick(path, upstream) as client:
+        assert [_call(client).status_code for _ in range(2)] == [200, 503]
+
+
+def test_a_notify_budget_stops_nothing_over_a_cost_nobody_knows(path, upstream):
+    _budget(path, box="b-one", action="notify")
+    with _client(path, upstream) as client:
+        call = {**CALL, "model": "nobody/knows"}
+        for _ in range(2):  # The second has the first's unpriced row behind it.
+            answer = client.post("/v1/chat/completions", json=call, headers=_auth())
+            assert answer.status_code == 200
+
+
+@pytest.mark.parametrize("scope", ["agent", "ceiling"])
+def test_every_used_up_sentence_is_known_as_one(path, scope):
+    """What a client is told rests on it (`client_words`)."""
+    with FleetStore(path) as fleet:
+        budget = fleet.set_budget(
+            "studio-nord", client=None, box="b-one", period="day", limit_eur_nano=1, action="pause"
+        )
+        if scope == "ceiling":
+            budget = dataclasses.replace(budget, ceiling=True)
+        found = budgets_module.standing(fleet, budget, datetime.now(UTC))
+    assert budgets_module.says_used_up(found.sentence())
+    assert not budgets_module.says_used_up(budgets_module.unchecked().message)
 
 
 # -- which budgets cover a box ---------------------------------------------------

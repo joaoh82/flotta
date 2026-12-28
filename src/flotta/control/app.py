@@ -50,7 +50,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from flotta import db
+from flotta import client_words, db
 from flotta.address import parse as parse_address
 from flotta.alerts import WebhookRefused, allow_local_webhooks, check_webhook_url, run_alert_loop
 from flotta.approval_mail import run_approval_mail_loop
@@ -9139,8 +9139,8 @@ def create_app(
         trigger_name: str | None = None,
     ) -> dict[str, Any]:
         """A run as JSON. For a client's people (`viewer`: D29, FLOTTA-285),
-        without the agency's words, and with its cost only where the agency
-        shows the client's viewers that (`_cost_shown`).
+        without the agency's words or an error's (`client_words`), and with its
+        cost only where the agency shows the client's viewers that (`_cost_shown`).
 
         `trigger_name` is what the agency called the schedule or webhook that
         started it (FLOTTA-286, `store.trigger_names`), null when it has no
@@ -9153,6 +9153,7 @@ def create_app(
         if viewer:
             for field in RUN_FIELDS_WITHHELD:
                 view.pop(field, None)
+            view["output"] = client_words.run_output(run.status, run.output)
             if not spend_shown:
                 cost = None
         if cost is not None:
