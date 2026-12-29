@@ -42,6 +42,7 @@ POST /run/{run_id}/approval       {"id", "choice": "once" | "deny"}
 - **A run lasts as long as its request.** The stream ends with `done` or `error`. If it ends without either, the run failed.
 - **When Flotta hangs up, the run is over.** If a person closes the conversation mid-turn, the door keeps the request open until the turn ends.
 - **`thread_id` is stable for a conversation.** The agent keeps the conversation's history, under `/data`, which is its volume and survives sleep and restarts. Flotta reopens a conversation by asking `/threads/{id}`.
+- **Keep errors out of the thread's words.** A client's people read the thread when they reopen a conversation. To record a run that failed, start the assistant's message with `[the run failed]`: the door shows a client's people a plain sentence in its place, and the agency the whole line. An error stored without that mark is shown as the agent's own words. The Python adapter does this.
 - **Approvals offer only `once` and `deny`.** `once` is the only yes. Hermes's `session` and `always` mean nothing to an agency's code, and the web app offers only these two.
 - **A run's approvals belong to that run.** One still open when the run ends is withdrawn.
 - **`run_id` names the Flotta run.** Send it as `X-Flotta-Run` on model calls, and the usage lands on the run that spent it. The adapters do this.
