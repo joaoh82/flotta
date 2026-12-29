@@ -2229,11 +2229,14 @@ def test_a_finished_build_queues_every_agent_your_own_first(async_client, fleet,
     async_client.post("/api/hermes/update", json={"hermes_ref": "v1"})
 
     with FleetStore(fleet) as store:
-        assert _wait(lambda: store.active_rollout() is not None), "no rollout started"
+        own = store.get_box_by_name("eng-a")
+        # The agents are queued one by one after the rollout itself is stored.
+        assert _wait(lambda: {own.id, theirs.id} <= {u.box_id for u in store.list_upgrades()}), (
+            "the agents were not queued"
+        )
         rollout = store.active_rollout()
         assert rollout.image == "registry/x:built"
         by_box = {u.box_id: u for u in store.list_upgrades(rollout_id=rollout.id)}
-        own = store.get_box_by_name("eng-a")
         assert by_box[own.id].canary and by_box[own.id].waiting != "canary"
         assert by_box[theirs.id].waiting == "canary", "a client's agent waits for yours"
 
