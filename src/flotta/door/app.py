@@ -146,6 +146,7 @@ import websockets
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 
+from flotta import client_words
 from flotta.address import parse as parse_address
 from flotta.auth import (
     CHAT_PROTOCOL,
@@ -1790,6 +1791,7 @@ def create_door(
         public = TICKET_SOCKETS.get(path, CHAT_PROTOCOL)
         answer = next((p for p in (public, *TICKET_SOCKETS.values()) if p in protocols), None)
         display_ticket = websocket.query_params.get(DISPLAY_TICKET_PARAM) if screen else None
+        token: Token | None = None
         try:
             if ticketed:
                 token = admit_ticket(
@@ -1821,8 +1823,11 @@ def create_door(
             # The handshake has to be accepted before a close code carries a
             # reason a client can read; rejecting outright gives the browser an
             # opaque failure. Accept, say why, close.
+            # A client's people get the code and not the words, which name budgets.
+            theirs = token is not None and ticketed and not token.full_access
+            reason = client_words.refusal(exc.status) if theirs else str(exc)
             await websocket.accept(subprotocol=answer)
-            await websocket.close(code=4000 + min(exc.status, 999), reason=str(exc)[:120])
+            await websocket.close(code=4000 + min(exc.status, 999), reason=reason[:120])
             return
 
         await websocket.accept(subprotocol=answer)

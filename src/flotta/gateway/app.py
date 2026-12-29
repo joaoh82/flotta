@@ -755,7 +755,7 @@ def create_gateway(
             # No check, no call. There is nowhere to put an event: only this log.
             _log.exception("the store could not be read")
             refusal = budgets.unchecked()
-            raise _Refused(402, refusal.message, refusal.body()) from exc
+            raise _Refused(refusal.status, refusal.message, refusal.body()) from exc
         if box is None or is_terminal("box", box.status):
             raise _Refused(403, "this agent no longer exists")
         reason = admits(token, box_id=box.id, org=box.org, client=box.client)
@@ -838,10 +838,11 @@ def create_gateway(
     async def budget_verdict(
         box: Box, model: str, allowed: list[str]
     ) -> JSONResponse | budgets.Downgrade | None:
-        """The 402 if this call may not go out, or the model it has to go to instead.
+        """The refusal if this call may not go out, or the model it has to go to instead.
 
-        Anything unexpected is a 402 too. A fallback off the list is a refusal, never
-        the original model: an owner chooses a budget, and the operator pays for it.
+        Anything unexpected is a refusal too, a 503 (`budgets.Refusal.status`).
+        A fallback off the list is a refusal, never the original model: an owner
+        chooses a budget, and the operator pays for it.
         """
         try:
             unsettled = await ledger.settle(timeout=settle_s)
@@ -861,7 +862,7 @@ def create_gateway(
         if not isinstance(verdict, budgets.Refusal):
             return verdict
         await asyncio.to_thread(note_refusal, box, verdict)
-        return JSONResponse(verdict.body(), status_code=402)
+        return JSONResponse(verdict.body(), status_code=verdict.status)
 
     def upstream_headers(request: Request, key: str) -> dict[str, str]:
         headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARDED}

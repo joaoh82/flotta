@@ -973,7 +973,7 @@ fix the note.
 
 - **A budget check that fails open is the bug M13.3 exists not to have (FLOTTA-89).**
   The gateway turns any exception from `flotta.budgets.check_budgets`, and any store
-  it cannot read, into a 402; nothing forwards on an error. **It is not cached,** so
+  it cannot read, into a refusal; nothing forwards on an error. **It is not cached,** so
   one agent in a loop overruns by one call, and overall by at most one call per call
   in flight when the limit is crossed. An unpriced row in the period stops that
   budget until the period rolls over, since its sum is short by an unknown amount.
@@ -982,7 +982,22 @@ fix the note.
   such rows and retries them with their original moment; every budget they count
   against refuses until they land. That is in one process's memory, so a restart
   loses them (logged) and a second gateway instance would not see them.
-  The limit is whole nanos and periods are UTC. Until M13.5 every action refuses.
+  The limit is whole nanos and periods are UTC.
+  **A check that could not be made is a 503, never a 402 (FLOTTA-332).** Hermes ends
+  the turn on a 402 as exhausted credits, and tries a 503 again. A row two seconds
+  late once ended four minutes of an agent's work that way. **A `notify` budget
+  refuses nothing at all**, a late row and an unknown cost included, since it stops
+  nothing at its limit either; its alert can come late for it.
+
+- **A client's people never read an error's own text (FLOTTA-332).** It names the
+  model, the budget and the provider, and one was shown to a client's person word for
+  word. `flotta.client_words` is the one place that decides: the door passes every
+  frame for a client's socket through it (a failed `message.complete`, a JSON-RPC
+  error, Hermes's `error` and `status.update` events, a close reason), and `_run_view`
+  gives a client's reader no output for a run that did not finish. It is an allowlist:
+  a new error is hidden until it is named. The run keeps the error whole, for the
+  agency. A client is told which only for a used-up allowance (`allowance_reached`)
+  and a conversation a firewall blocks (`upstream_blocked`).
 
 - **`FLOTTA_GATEWAY_URL` is the switch that moves agents onto the gateway (FLOTTA-90).**
   Unset, nothing changes. Set, a new box gets `FLOTTA_MODEL_BASE_URL` = the gateway and

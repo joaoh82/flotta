@@ -132,6 +132,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from flotta import client_words
 from flotta.approval_choices import CLIENT_APPROVAL_CHOICES
 from flotta.auth import SCREEN_CONTROL, SCREEN_WATCH
 
@@ -428,6 +429,8 @@ class ConversationGate:
 
     async def from_client(self, frame: str | bytes) -> Step:
         step = await self._from_client(frame)
+        if self.conversation_only and step.to_client is not None:
+            step = Step(to_box=step.to_box, to_client=client_words.frame(step.to_client))
         # A person's conversation only: a run's own delivery (`run:`), an agent's
         # message to a colleague (`relay`) and a box's own token are runs or
         # turns themselves, and a run told about itself would stop its own work.
@@ -707,7 +710,15 @@ class ConversationGate:
     # -- from the box ------------------------------------------------------------
 
     async def from_box(self, frame: str) -> str | None:
-        """What to send the client for a frame from the box, if anything."""
+        """What to send the client for a frame from the box, if anything.
+
+        A client's people never get an error's own text (`client_words`). The
+        run is recorded from the frame as it came, so the agency has the reason.
+        """
+        out = await self._from_box(frame)
+        return client_words.frame(out) if out is not None and self.conversation_only else out
+
+    async def _from_box(self, frame: str) -> str | None:
         if self._turns is not None:
             self._turns.heard_box(frame)
         if self.screen is not None and self._screen_event_withheld(frame):

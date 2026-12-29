@@ -303,6 +303,22 @@ def test_a_token_for_one_agent_is_not_a_client_user(api, fleet, held):
         assert api.get(path, headers=headers).status_code == 403, path
 
 
+def test_a_client_never_reads_a_failed_runs_error(api, fleet):
+    """FLOTTA-332: the error, kept whole for the agency, was "What it said" to a client."""
+    box = _ids(fleet)[X]
+    with FleetStore(fleet) as store:
+        run = store.create_run(box, "Do it", trigger_kind="schedule")
+        store.start_run(run.id)
+        store.finish_run(run.id, "failed", output="HTTP 402: glm", error_class="agent")
+    paths = (f"/api/runs/{run.id}", f"/api/boxes/{X}/runs", "/api/clients/acme/runs", "/api/runs")
+    for path in paths:
+        body = api.get(path, headers=VIEWER).json()
+        view = body if "runs" not in body else next(r for r in body["runs"] if r["id"] == run.id)
+        assert view["output"] is None, path
+        assert (view["status"], view["error_class"]) == ("failed", "agent")
+        assert "HTTP 402" in api.get(path, headers=OWNER).text, path
+
+
 def test_a_viewer_reads_no_other_clients_runs(api, fleet):
     with FleetStore(fleet) as store:
         store.create_client("agency-x", "globex", "Globex")

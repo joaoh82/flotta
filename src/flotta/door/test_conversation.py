@@ -18,8 +18,9 @@ import threading
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
-from flotta import provision
+from flotta import client_words, provision
 from flotta.auth import SCOPE_BOX_CHAT, SCOPE_FLEET_ROUTE, mint, verify_ticket
 from flotta.backends.standin import build_app
 from flotta.control.app import create_app
@@ -1281,3 +1282,103 @@ def test_a_socket_that_may_answer_gets_the_card_and_no_waiting_line():
         assert json.loads(_box(gate, **frame)) == {"jsonrpc": "2.0", **frame}
         _box(gate, **_event("message.complete"))
         assert gate.notices() == []
+
+
+# -- a client's people never read an error (FLOTTA-332) ------------------------------
+
+#: What a client's person was shown on 28 December 2026, as Hermes sent it.
+LEAKED = (
+    "Billing or credits exhausted: HTTP 402: The budget could not be checked, because the cost "
+    "of an earlier call has not been recorded yet, so this call was refused.\n\nCustom reported "
+    "that billing, credits, or account entitlement is exhausted for z-ai/glm-5.3-flash.\nAdd "
+    "credits or update billing with that provider, then retry."
+)
+_TELLTALE = ("402", "budget", "credits", "glm", "Custom")
+
+
+def _ended(text, status="error", **more):
+    payload = {"text": text, "status": status, **more}
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": "message.complete", "session_id": "s-1", "payload": payload},
+        }
+    )
+
+
+def test_a_client_is_never_sent_an_agents_error():
+    frame = _ended(
+        LEAKED,
+        error=LEAKED,
+        billing={"model": "z-ai/glm-5.3-flash"},
+        error_surface={"layer": "billing", "code": "billing", "message": LEAKED},
+    )
+    sent = _run(_gate().from_box(frame))
+    assert not [word for word in _TELLTALE if word in sent]
+    params = json.loads(sent)["params"]
+    assert params["session_id"] == "s-1"
+    assert params["payload"] == {"text": client_words.NOT_FINISHED, "status": "error"}
+    # The agency reads it whole.
+    assert _run(_gate(conversation_only=False).from_box(frame)) == frame
+
+
+def test_a_client_is_told_an_allowance_was_reached_and_not_its_size():
+    said = "HTTP 402: This agent's budget of EUR 10 a month is used up: EUR 10.02 spent."
+    payload = json.loads(_run(_gate().from_box(_ended(said))))["params"]["payload"]
+    assert payload["error_surface"] == {"code": client_words.ALLOWANCE_CODE}
+    assert payload["text"] == client_words.ALLOWANCE_REACHED
+    assert "EUR" not in json.dumps(payload)
+
+
+def test_a_client_keeps_the_one_code_that_helps():
+    surface = {"code": "upstream_blocked", "message": LEAKED}
+    sent = _run(_gate().from_box(_ended(LEAKED, error_surface=surface)))
+    assert json.loads(sent)["params"]["payload"]["error_surface"] == {"code": "upstream_blocked"}
+
+
+def test_an_answer_reaches_a_client_as_it_was_said():
+    frame = _ended("The error is on line 402 of your budget.", status="complete")
+    assert _run(_gate().from_box(frame)) == frame
+
+
+@pytest.mark.parametrize("kind", ["error", "status.update", "notification.show"])
+def test_an_agents_troubles_mid_turn_do_not_reach_a_client(kind):
+    frame = json.dumps(
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "payload": {"text": LEAKED}}}
+    )
+    assert _run(_gate().from_box(frame)) is None
+    assert _run(_gate(conversation_only=False).from_box(frame)) == frame
+
+
+def test_a_refused_request_keeps_its_code_and_loses_its_words():
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "error": {"code": 5031, "message": LEAKED}})
+    assert json.loads(_run(_gate().from_box(frame))) == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {"code": 5031, "message": client_words.NOT_FINISHED},
+    }
+
+
+def test_an_old_failure_is_not_in_a_reopened_conversation():
+    about = {"error": LEAKED, "error_surface": {"message": LEAKED}, "kept": 1}
+    messages = [{"role": "assistant", "text": "It didn't finish.", "display_metadata": about}]
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"messages": messages}})
+    kept = json.loads(_run(_gate().from_box(frame)))["result"]["messages"][0]
+    assert kept["display_metadata"] == {"kept": 1}
+    assert kept["text"] == "It didn't finish."
+
+
+@pytest.mark.parametrize("person", ["ana", "owner"])
+def test_a_paused_agent_tells_only_the_agency_about_the_budget(fleet, monkeypatch, person):
+    async def paused(self, name, *, box_id=None, timeout_s=None):
+        raise BoxUnavailable("support is paused by budget. EUR 10 a month is used up", status=402)
+
+    monkeypatch.setattr(ControlPlane, "wake", paused)
+    protocols = Talk(fleet, person).protocols
+    headers = {"Host": HOST, "Origin": WEB_APP}
+    opening = fleet["door"].websocket_connect("/api/ws", headers=headers, subprotocols=protocols)
+    with opening as ws, pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_text()
+    assert closed.value.code == 4402
+    assert ("budget" in closed.value.reason) is (person == "owner")

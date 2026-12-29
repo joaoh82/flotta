@@ -1143,7 +1143,7 @@ would not see them.
 plane's loop writes for each hour once it is over (`model` is `machine:shared-1x-1024` or
 `volume:1gb`). They come from the agent's lifecycle events, checked against what Fly
 reports, and they count from an agent's first sweep. They use Fly's published prices, or
-yours on the Fleet page. A size with no price stops any budget covering it. They count
+yours on the Fleet page. A size with no price stops any budget covering it but a `notify` one. They count
 towards budgets, so a budget has to be larger than its agents' storage alone. The root
 filesystem of a sleeping machine isn't counted (Fly charges $0.15 a GB a month for it).
 
@@ -1151,10 +1151,14 @@ filesystem of a sleeping machine isn't counted (Fly charges $0.15 a GB a month f
 
 | Action | Calls | The agent |
 |---|---|---|
-| `notify` | carry on | nothing changes; events only |
+| `notify` | carry on, even while a cost is late or unknown | nothing changes; events only |
 | `downgrade` | go to `fallback_model`, which has to be in the catalogue | nothing changes |
 | `pause` | 402 | `paused`, and its machine sleeps once it is quiet |
 | `kill` | 402 | `paused`, and its machine is stopped at once, ending the turn |
+
+A budget that can stop calls also refuses while its sum can't be trusted: 402 when a
+call has no known cost, and 503 when the check could not be made or an earlier call's
+cost is not saved yet, which the agent tries again.
 
 The gateway acts on the next call. The control plane's loop changes the agents, so that
 part comes up to a sweep later (60 seconds by default). A `paused` agent is not woken by

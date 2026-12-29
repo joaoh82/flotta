@@ -135,7 +135,7 @@ def _budget(db: str) -> bool:
         os.mkdir(db)
         away = client.post("/v1/chat/completions", json=call)
         print(f"store gone: {away.status_code}, {json.dumps(away.json()['error']['code'])}")
-    ok = allowed == 5 and answer.status_code == 402 and away.status_code == 402 and len(events) == 1
+    ok = allowed == 5 and answer.status_code == 402 and away.status_code == 503 and len(events) == 1
     print("OK" if ok else "FAILED")
     return ok
 

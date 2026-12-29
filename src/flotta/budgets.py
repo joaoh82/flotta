@@ -2,8 +2,9 @@
 
 A budget is a limit in euros per day or month, on an org, a client or one agent.
 The gateway calls `check_budgets` before forwarding, and anything but a clean
-answer ends in a 402. **A check that fails open is the bug this exists not to
-have**, so the gateway treats an exception here as a refusal too.
+answer ends in a refusal: a 402, or a 503 when the check could not be made. **A
+check that fails open is the bug this exists not to have**, so the gateway treats
+an exception here as a refusal too.
 
 ## Not cached
 
@@ -25,7 +26,10 @@ refuse calls that fit. A failed call whose output is unknown can undercount too
 **A finished call whose row has not reached the store is not overshoot, it is a
 sum that cannot be trusted.** Every budget that row would count against refuses
 until it is written (`unsettled`), so a store that can be read and not written
-cannot wave calls through.
+cannot wave calls through. That refusal is a 503 and not a 402 (FLOTTA-332):
+nobody's money is used up, and the row usually lands a moment later. Hermes gives
+up on a 402 at once, as exhausted credits, and tries a 503 again. A 402 here once
+ended four minutes of an agent's work over a write that took two seconds.
 
 ## What cannot be priced
 
@@ -44,7 +48,10 @@ plane's sweep (`provision.enforce_budgets`) changes boxes, because it is what ca
 reach them (D10), so it acts up to one sweep later. By then the gateway has been
 refusing for that long, and refusing is what stops the spending.
 
-- **notify:** events only. Calls carry on.
+- **notify:** events only. Calls carry on, **whatever is not known**: it stops
+  nothing at its limit, so a late row or a call with no price stops nothing
+  either (FLOTTA-332). The cost is a sum that can be short, so its email can come
+  late.
 - **downgrade:** the gateway sends calls to `fallback_model` for the rest of the
   period, and the row keeps both models. A fallback that has lost its price is a
   refusal, never the original model.
@@ -56,7 +63,7 @@ refusing for that long, and refusing is what stops the spending.
   on waking. `session.interrupt` would be gentler, but it needs the box's socket,
   and the control plane has no route to one.
 
-A sum with an unpriced call in it refuses for every action (above). It pauses
+A sum with an unpriced call in it refuses for every action but notify. It pauses
 nobody new unless it is already over, and it releases nobody.
 
 ## How a paused box comes back
@@ -246,6 +253,16 @@ def _whose(budget: Budget) -> str:
     return f"Org {budget.org}'s"
 
 
+#: What `Standing.sentence` always says of a limit that is used up. A client's
+#: people are told only that much, from an error with this in it (FLOTTA-332).
+_USED_UP = ("is used up: EUR", "has reached its spending ceiling of EUR")
+
+
+def says_used_up(text: str) -> bool:
+    """Whether `text` carries a budget's own word that its limit is used up."""
+    return any(words in text for words in _USED_UP)
+
+
 @dataclass(frozen=True, slots=True)
 class Refusal:
     """Why a call may not go out."""
@@ -255,6 +272,12 @@ class Refusal:
     budget: dict[str, Any] | None = None
     #: What makes two refusals the same one, so a loop leaves one event.
     key: tuple[str, ...] = field(default=())
+
+    @property
+    def status(self) -> int:
+        """402 when it is about money; 503 when the check itself could not be
+        made, which is worth trying again. Neither forwards the call."""
+        return 503 if self.code == "budget_unchecked" else 402
 
     def body(self) -> dict[str, Any]:
         """The shape an OpenAI client reads, so an agent's log says what happened."""
@@ -412,7 +435,8 @@ def check_budgets(
             suspended_refusal(org, "call a model"),
             key=("org_suspended", org.id, org.suspended_at or ""),
         )
-    limits = covering(store, box, org)
+    # Only a budget that can stop a call may refuse one over what it can't add up.
+    limits = [b for b in covering(store, box, org) if b.action != "notify"]
     if not limits:
         return None
 
