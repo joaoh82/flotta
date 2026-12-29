@@ -247,7 +247,8 @@ def test_update_agents_queues_an_agent_whose_screen_a_person_holds(fleet, monkey
         response = client.post("/api/hermes/update", json={"hermes_ref": "v1"}, headers=OPERATOR)
         assert response.status_code == 202
         with FleetStore(fleet) as store:
-            assert _wait(lambda: store.active_rollout() is not None)
+            # The agents are queued one by one after the rollout itself is stored.
+            assert _wait(lambda: len(store.list_upgrades()) == 2)
         (rollout,) = client.get("/api/rollouts", headers=OPERATOR).json()["rollouts"]
 
     queued = {a["box_id"]: a for a in rollout["agents"]}
