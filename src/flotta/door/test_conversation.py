@@ -14,6 +14,7 @@ import asyncio
 import dataclasses
 import json
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -1367,6 +1368,41 @@ def test_an_old_failure_is_not_in_a_reopened_conversation():
     kept = json.loads(_run(_gate().from_box(frame)))["result"]["messages"][0]
     assert kept["display_metadata"] == {"kept": 1}
     assert kept["text"] == "It didn't finish."
+
+
+@pytest.mark.parametrize(
+    ("said", "read"),
+    [
+        (f"[the run failed] {LEAKED}", client_words.NOT_FINISHED),
+        (
+            "[the run failed] Error code: 402 - This agent's budget of EUR 10 a month is used up: "
+            "EUR 10.02 spent.",
+            client_words.ALLOWANCE_REACHED,
+        ),
+    ],
+)
+def test_a_custom_agents_failed_run_is_reworded_when_its_conversation_is_reopened(said, read):
+    """Seen on staging: `flotta-agent` keeps the error in the thread itself."""
+    asked = {"role": "user", "text": "[the run failed] what does this mean?"}
+    messages = [asked, {"role": "assistant", "text": said}, {"role": "assistant", "text": "ok"}]
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"messages": messages}})
+    kept = json.loads(_run(_gate().from_box(frame)))["result"]["messages"]
+    assert [m["text"] for m in kept] == [asked["text"], read, "ok"]
+    assert _run(_gate(conversation_only=False).from_box(frame)) == frame
+
+
+def test_the_mark_is_the_one_the_python_adapter_writes():
+    server = Path(__file__).parents[3] / "adapters/flotta-python/src/flotta_agent/server.py"
+    assert f'FAILED = "{client_words.FAILED_RUN_MARK}"' in server.read_text()
+
+
+def test_a_turn_that_failed_while_nobody_was_connected_keeps_its_error_back():
+    inflight = {"user": "hi", "assistant": "", "status": "error", "error": LEAKED}
+    inflight["error_surface"] = {"message": LEAKED}
+    result = {"messages": [], "inflight": inflight}
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": result})
+    kept = json.loads(_run(_gate().from_box(frame)))["result"]["inflight"]
+    assert kept == {"user": "hi", "assistant": "", "status": "error"}
 
 
 @pytest.mark.parametrize("person", ["ana", "owner"])

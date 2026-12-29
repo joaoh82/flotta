@@ -997,7 +997,10 @@ fix the note.
   gives a client's reader no output for a run that did not finish. It is an allowlist:
   a new error is hidden until it is named. The run keeps the error whole, for the
   agency. A client is told which only for a used-up allowance (`allowance_reached`)
-  and a conversation a firewall blocks (`upstream_blocked`).
+  and a conversation a firewall blocks (`upstream_blocked`). **A failure is also said
+  in the history**: `flotta-agent` writes `[the run failed] <error>` in the thread, so
+  a reopened conversation said it again until the door reworded that line too. Hermes
+  stores a neutral sentence of its own.
 
 - **`FLOTTA_GATEWAY_URL` is the switch that moves agents onto the gateway (FLOTTA-90).**
   Unset, nothing changes. Set, a new box gets `FLOTTA_MODEL_BASE_URL` = the gateway and

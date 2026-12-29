@@ -42,12 +42,17 @@ _RPC_ERRORS_KEPT = frozenset({-32601, 4007})
 #: What a stored message says of a failed turn, beside its words.
 _FAILURE_METADATA = ("error", "error_surface")
 
+#: What `flotta-agent` (adapters/flotta-python, `FAILED`) writes in a thread before
+#: a failed run's error. It is said again each time the conversation is opened.
+FAILED_RUN_MARK = "[the run failed]"
+
 #: One of these is in every frame there is anything to do to, so the rest,
 #: which is nearly all of them, are not parsed.
 _NEEDLES = (
     '"message.complete"',
     '"error',
     '"display_metadata"',
+    FAILED_RUN_MARK,
     *(f'"{e}"' for e in _EVENTS_WITHHELD),
 )
 
@@ -113,10 +118,25 @@ def _answer(raw: str, parsed: dict[str, Any]) -> str:
             return raw
         return json.dumps({**parsed, "error": {"code": code, "message": NOT_FINISHED}})
     result = parsed.get("result")
-    messages = result.get("messages") if isinstance(result, dict) else None
     changed = False
+    # Hermes's account of a turn that failed while nobody was connected.
+    inflight = result.get("inflight") if isinstance(result, dict) else None
+    if isinstance(inflight, dict) and any(key in inflight for key in _FAILURE_METADATA):
+        result["inflight"] = {k: v for k, v in inflight.items() if k not in _FAILURE_METADATA}
+        changed = True
+    messages = result.get("messages") if isinstance(result, dict) else None
     for message in messages if isinstance(messages, list) else []:
-        about = message.get("display_metadata") if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            continue
+        said = message.get("text")
+        if (
+            message.get("role") == "assistant"
+            and isinstance(said, str)
+            and said.startswith(FAILED_RUN_MARK)
+        ):
+            message["text"] = ALLOWANCE_REACHED if says_used_up(said) else NOT_FINISHED
+            changed = True
+        about = message.get("display_metadata")
         if isinstance(about, dict) and any(key in about for key in _FAILURE_METADATA):
             message["display_metadata"] = {
                 k: v for k, v in about.items() if k not in _FAILURE_METADATA
