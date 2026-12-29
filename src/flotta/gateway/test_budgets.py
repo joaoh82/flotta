@@ -229,8 +229,14 @@ def test_another_orgs_spend_does_not_count(path, upstream):
 # -- a row that has not reached the store ------------------------------------------
 
 
-def _quick(path, upstream, **kwargs):
-    return _client(path, upstream, settle_s=0.05, write_backoff_s=0.0, write_retry_s=0.0, **kwargs)
+def _quick(path, upstream, *, settle_s=10.0):
+    """A gateway that retries a row at once.
+
+    `settle_s` is long because it is a limit and not a delay: a check goes on as
+    soon as the write ends, either way. A short one makes a slow disk look like a
+    row that never landed (FLOTTA-331), so only a test of the limit sets it.
+    """
+    return _client(path, upstream, settle_s=settle_s, write_backoff_s=0.0, write_retry_s=0.0)
 
 
 @pytest.fixture
@@ -267,7 +273,7 @@ def test_a_write_still_running_past_the_wait_stops_the_budget_too(path, upstream
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(FleetStore, "record_usage", held)
-    with _quick(path, upstream) as client:
+    with _quick(path, upstream, settle_s=0.05) as client:
         try:
             outcomes = [_call(client).status_code for _ in range(3)]
         finally:
@@ -291,9 +297,8 @@ def test_once_the_row_is_written_calls_go_through_again(path, upstream, monkeypa
         assert _call(client).status_code == 200
         assert _call(client).status_code == 503
         broken["now"] = False
-        # The next call tries the row again; it may need one more to see it land.
-        outcomes = [_call(client).status_code for _ in range(3)]
-    assert outcomes[-1] == 200
+        # The next call tries the row again, and waits for it to land.
+        assert [_call(client).status_code for _ in range(3)] == [200, 200, 200]
     assert _spent(path) >= ONE_CALL
 
 
