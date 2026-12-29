@@ -681,7 +681,7 @@ def test_a_rollout_moves_through_its_states_on_postgres(pg_store):
     """FLOTTA-327: `set_rollout_state` once passed 1 or 0 to `CASE WHEN`, which
     SQLite takes and Postgres refuses, so every upgrade sweep on production
     failed as soon as a rollout moved on from its canary."""
-    rollout = pg_store.start_rollout("registry/x:1", hermes_ref="v1.0.6")
+    rollout, _ = pg_store.start_rollout("registry/x:1", hermes_ref="v1.0.6")
     pg_store.set_rollout_state(rollout.id, "rolling")
     moved = pg_store.get_rollout(rollout.id)
     assert moved.state == "rolling" and moved.finished_at is None
@@ -689,6 +689,31 @@ def test_a_rollout_moves_through_its_states_on_postgres(pg_store):
     ended = pg_store.get_rollout(rollout.id)
     assert ended.state == "failed" and ended.finished_at is not None
     assert ended.error == "an agent failed its check"
+
+
+def test_a_rollout_and_its_agents_appear_together_on_postgres(pg_store):
+    """FLOTTA-333: another connection never sees the rollout without its agents."""
+    from flotta.store import FleetStore
+
+    pg_store.create_org("acme", "Acme")
+    pg_store.create_client("acme", "default", "Default")
+    mine = pg_store.create_box("mine")
+    theirs = pg_store.create_box("theirs", org="acme")
+    seen = []
+    real = pg_store._put_upgrade
+
+    def looked_at(*args, **kwargs):
+        with FleetStore(pg_store._url) as other:
+            seen.append(other.active_rollout())
+        return real(*args, **kwargs)
+
+    pg_store._put_upgrade = looked_at
+    rollout, asked = pg_store.start_rollout("registry/x:1", canaries=[mine], others=[theirs])
+
+    assert seen == [None, None]
+    assert rollout.state == "canary"
+    assert [asked[b.id][0].waiting for b in (mine, theirs)] == [None, "canary"]
+    assert len(pg_store.list_upgrades(rollout_id=rollout.id)) == 2
 
 
 def test_an_ended_build_is_found_on_postgres(pg_store):

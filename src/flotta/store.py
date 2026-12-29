@@ -5476,41 +5476,67 @@ class FleetStore:
         """
         moment = (now or datetime.now(UTC)).isoformat()
         with self._conn.transaction(guard="upgrades"):
-            current = self._open_upgrade(box_id)
-            if current is not None:
-                if _same_image_ref(current.image, image):
-                    return current, False
-                if current.state in UPGRADE_IN_FLIGHT:
-                    raise UpgradeBusyError(
-                        f"an upgrade of this agent to {current.image} is being applied "
-                        f"({current.state}); ask again once it has finished",
-                        current,
-                    )
-                self._conn.execute(
-                    "UPDATE upgrades SET state = 'superseded', detail = ?, updated_at = ?, "
-                    "finished_at = ? WHERE id = ?",
-                    (f"replaced by a request for {image}", moment, moment, current.id),
-                )
-            upgrade_id = f"upg-{uuid.uuid4().hex[:12]}"
-            self._conn.execute(
-                "INSERT INTO upgrades (id, box_id, org_id, image, reason, requested_by, "
-                "rollout_id, canary, state, waiting, waiting_since, attempts, created_at, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?, ?)",
-                (
-                    upgrade_id,
-                    box_id,
-                    org_id,
-                    image,
-                    reason,
-                    requested_by,
-                    rollout_id,
-                    1 if canary else 0,
-                    waiting,
-                    moment if waiting else None,
-                    moment,
-                    moment,
-                ),
+            return self._put_upgrade(
+                box_id,
+                org_id=org_id,
+                image=image,
+                reason=reason,
+                requested_by=requested_by,
+                rollout_id=rollout_id,
+                canary=canary,
+                waiting=waiting,
+                moment=moment,
             )
+
+    def _put_upgrade(
+        self,
+        box_id: str,
+        *,
+        org_id: str,
+        image: str,
+        reason: str,
+        requested_by: str | None,
+        rollout_id: str | None,
+        canary: bool,
+        waiting: str | None,
+        moment: str,
+    ) -> tuple[Upgrade, bool]:
+        """`request_upgrade`, inside a transaction the caller holds on `upgrades`."""
+        current = self._open_upgrade(box_id)
+        if current is not None:
+            if _same_image_ref(current.image, image):
+                return current, False
+            if current.state in UPGRADE_IN_FLIGHT:
+                raise UpgradeBusyError(
+                    f"an upgrade of this agent to {current.image} is being applied "
+                    f"({current.state}); ask again once it has finished",
+                    current,
+                )
+            self._conn.execute(
+                "UPDATE upgrades SET state = 'superseded', detail = ?, updated_at = ?, "
+                "finished_at = ? WHERE id = ?",
+                (f"replaced by a request for {image}", moment, moment, current.id),
+            )
+        upgrade_id = f"upg-{uuid.uuid4().hex[:12]}"
+        self._conn.execute(
+            "INSERT INTO upgrades (id, box_id, org_id, image, reason, requested_by, "
+            "rollout_id, canary, state, waiting, waiting_since, attempts, created_at, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?, ?)",
+            (
+                upgrade_id,
+                box_id,
+                org_id,
+                image,
+                reason,
+                requested_by,
+                rollout_id,
+                1 if canary else 0,
+                waiting,
+                moment if waiting else None,
+                moment,
+                moment,
+            ),
+        )
         made = self.get_upgrade(upgrade_id)
         assert made is not None
         return made, True
@@ -5654,14 +5680,24 @@ class FleetStore:
         self,
         image: str,
         *,
+        canaries: Sequence[Box] = (),
+        others: Sequence[Box] = (),
         hermes_ref: str | None = None,
         build_id: str | None = None,
         requested_by: str | None = None,
-    ) -> Rollout:
-        """A rollout of `image`, in its `canary` stage; raises if one is under way."""
+    ) -> tuple[Rollout, dict[str, tuple[Upgrade, bool] | UpgradeBusyError]]:
+        """A rollout of `image` and a request for each agent; raises if one is under way.
+
+        **All in one transaction.** The loop may sweep at any moment, and a
+        rollout it met before its agents looked like one whose canaries had all
+        passed (FLOTTA-333). `others` wait for `canaries`; with none to wait
+        for, the rollout starts `rolling`. Answers what became of each agent's
+        request, by its id: `request_upgrade`'s answer, or why it was refused.
+        """
         rollout_id = f"rol-{uuid.uuid4().hex[:12]}"
         moment = _utcnow()
-        with self._conn.transaction(guard="rollouts"):
+        asked: dict[str, tuple[Upgrade, bool] | UpgradeBusyError] = {}
+        with self._conn.transaction(guard=("rollouts", "upgrades")):
             active = self.active_rollout()
             if active is not None:
                 raise BuildInProgressError(
@@ -5669,12 +5705,35 @@ class FleetStore:
                 )
             self._conn.execute(
                 "INSERT INTO rollouts (id, image, hermes_ref, build_id, state, requested_by, "
-                "created_at) VALUES (?, ?, ?, ?, 'canary', ?, ?)",
-                (rollout_id, image, hermes_ref, build_id, requested_by, moment),
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rollout_id,
+                    image,
+                    hermes_ref,
+                    build_id,
+                    "canary" if canaries else "rolling",
+                    requested_by,
+                    moment,
+                ),
             )
+            for box, canary in [(b, True) for b in canaries] + [(b, False) for b in others]:
+                try:
+                    asked[box.id] = self._put_upgrade(
+                        box.id,
+                        org_id=box.org,
+                        image=image,
+                        reason="rollout",
+                        requested_by=requested_by,
+                        rollout_id=rollout_id,
+                        canary=canary,
+                        waiting="canary" if canaries and not canary else None,
+                        moment=_utcnow(),  # Its own: the queue is read in this order.
+                    )
+                except UpgradeBusyError as exc:  # Raised before it writes anything.
+                    asked[box.id] = exc
         made = self.get_rollout(rollout_id)
         assert made is not None
-        return made
+        return made, asked
 
     def active_rollout(self) -> Rollout | None:
         row = self._conn.execute(
