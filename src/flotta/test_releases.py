@@ -439,7 +439,7 @@ def test_the_fleets_hermes_moves_when_the_rollout_is_through(fleet):
     from flotta.upgrades import _advance_rollout
 
     with FleetStore(fleet) as store:
-        rollout = store.start_rollout(_image(LATEST), hermes_ref=LATEST)
+        rollout, _ = store.start_rollout(_image(LATEST), hermes_ref=LATEST)
         store.set_rollout_state(rollout.id, "rolling")
         _advance_rollout(store)
         assert releases.fleet_hermes_ref(store) == LATEST
@@ -490,7 +490,7 @@ def test_a_restart_closes_what_it_cut_short_and_lets_it_run_again(fleet):
 def test_stop_cancels_the_build_and_every_agent_still_waiting(fleet):
     with FleetStore(fleet) as store:
         building = store.start_build(LATEST, commit=COMMIT)
-        rollout = store.start_rollout(_image(LATEST), hermes_ref=LATEST)
+        rollout, _ = store.start_rollout(_image(LATEST), hermes_ref=LATEST)
         from flotta.upgrades import request
 
         upgrade, _ = request(

@@ -428,6 +428,92 @@ def test_client_agents_wait_for_the_canary(store):
     assert store.get_rollout(rollout.id).state == "done"
 
 
+@pytest.mark.parametrize("sweeps", [1, 2])
+def test_a_sweep_never_sees_half_a_rollout(store, tmp_path, monkeypatch, sweeps):
+    """FLOTTA-333. A sweep that met the rollout before its agents took "none of
+    yours" for "all of yours passed": the clients' agents then waited for good,
+    and a second sweep ended the rollout and moved the fleet's Hermes."""
+    from flotta.releases import fleet_hermes_ref
+
+    own = agent(store, "mine")
+    theirs = agent(store, "theirs", org="acme")
+    before = fleet_hermes_ref(store)
+    real, swept = store._conn.transaction, []
+
+    @contextlib.contextmanager
+    def transaction(**kwargs):
+        with real(**kwargs):
+            yield
+        swept.append("commit")
+        with FleetStore(tmp_path / "fleet.db") as other:
+            for _ in range(sweeps):
+                upgrades.advance(other, start=lambda _id: None)
+
+    monkeypatch.setattr(store._conn, "transaction", transaction)
+    rollout, _ = upgrades.start_rollout(store, image=NEW, hermes_ref="v9.9.9", backend=Box())
+    monkeypatch.undo()
+    upgrades._running.clear()
+
+    assert swept, "no sweep ran, so this showed nothing"
+    assert store.get_rollout(rollout.id).state == "canary"
+    assert fleet_hermes_ref(store) == before
+    by_box = {u.box_id: u for u in store.list_upgrades(rollout_id=rollout.id)}
+    assert by_box[own.id].canary and by_box[theirs.id].waiting == "canary"
+
+    store.update_upgrade(by_box[own.id].id, state="done")
+    upgrades.advance(store, start=lambda _id: None)
+    upgrades._running.clear()
+    assert store.get_upgrade(by_box[theirs.id].id).waiting is None, "yours passed: theirs may go"
+
+
+def test_a_rollout_that_dies_while_queueing_leaves_nothing_behind(store, monkeypatch):
+    agent(store, "mine")
+    agent(store, "theirs", org="acme")
+    real, queued = store._conn.execute, []
+
+    def execute(sql, *args):
+        if "INSERT INTO upgrades" in sql:
+            queued.append(sql)
+            if len(queued) == 2:
+                raise sqlite3.OperationalError("the control plane went away")
+        return real(sql, *args)
+
+    monkeypatch.setattr(store._conn, "execute", execute)
+    with pytest.raises(sqlite3.OperationalError):
+        upgrades.start_rollout(store, image=NEW, backend=Box())
+    monkeypatch.undo()
+
+    assert store.active_rollout() is None, "a half-queued rollout would refuse every other"
+    assert store.list_upgrades() == []
+
+
+def test_with_your_own_already_on_it_the_clients_do_not_wait(store):
+    mine = agent(store, "mine")
+    theirs = agent(store, "theirs", org="acme")
+
+    class Mixed(Box):
+        def image_of(self, endpoint):
+            return NEW if endpoint == mine.endpoint else OLD
+
+    rollout, _ = upgrades.start_rollout(store, image=NEW, backend=Mixed())
+    assert rollout.state == "rolling"
+    (only,) = store.list_upgrades(rollout_id=rollout.id)
+    assert only.box_id == theirs.id and only.waiting is None
+
+
+def test_an_agent_being_upgraded_is_passed_by_and_the_rest_are_queued(store):
+    busy = agent(store, "mine")
+    also = agent(store, "also-mine")
+    other, _ = upgrades.request(store, busy.id, image=OLD)
+    store.claim_upgrade(other.id, from_states=("queued",), to_state="snapshotting")
+
+    rollout, report = upgrades.start_rollout(store, image=NEW, backend=Box())
+    by_box = {r["box_id"]: r for r in report}
+    assert "is being applied" in by_box[busy.id]["skipped"]
+    assert [u.box_id for u in store.list_upgrades(rollout_id=rollout.id)] == [also.id]
+    assert upgrades.EVENT_REQUESTED in [e.type for e in store.get_events("box", also.id)]
+
+
 def test_a_canary_that_does_not_pass_stops_the_rollout(store):
     agent(store, "mine")
     theirs = agent(store, "theirs", org="acme")

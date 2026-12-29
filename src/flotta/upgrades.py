@@ -100,8 +100,6 @@ def request(
     requested_by: str | None = None,
     reason: str = "requested",
     rollout_id: str | None = None,
-    canary: bool = False,
-    held: bool = False,
 ) -> tuple[Upgrade, bool]:
     """Ask for an agent to move onto `image` (the fleet's, when None).
 
@@ -136,17 +134,24 @@ def request(
         reason=reason,
         requested_by=requested_by,
         rollout_id=rollout_id,
-        canary=canary,
-        waiting="canary" if held else None,
     )
     if created:
-        store.add_event(
-            "box",
-            box.id,
-            EVENT_REQUESTED,
-            {"upgrade_id": upgrade.id, "to": target, "reason": reason, "rollout_id": rollout_id},
-        )
+        _note_requested(store, upgrade)
     return upgrade, created
+
+
+def _note_requested(store: FleetStore, upgrade: Upgrade) -> None:
+    store.add_event(
+        "box",
+        upgrade.box_id,
+        EVENT_REQUESTED,
+        {
+            "upgrade_id": upgrade.id,
+            "to": upgrade.image,
+            "reason": upgrade.reason,
+            "rollout_id": upgrade.rollout_id,
+        },
+    )
 
 
 def cancel(store: FleetStore, box_id: str, *, by: str | None = None) -> Upgrade | None:
@@ -285,28 +290,25 @@ def start_rollout(
             "there is no agent of your own to try this image on first. Create one in your own "
             "agency, then update every agent."
         )
-    rollout = store.start_rollout(
-        image, hermes_ref=hermes_ref, build_id=build_id, requested_by=requested_by
+    rollout, asked = store.start_rollout(
+        image,
+        canaries=canaries,
+        others=clients,
+        hermes_ref=hermes_ref,
+        build_id=build_id,
+        requested_by=requested_by,
     )
     for box, canary in [(b, True) for b in canaries] + [(b, False) for b in clients]:
-        try:
-            upgrade, _ = request(
-                store,
-                box.id,
-                image=image,
-                requested_by=requested_by,
-                reason="rollout",
-                rollout_id=rollout.id,
-                canary=canary,
-                held=not canary,
-            )
-            report.append(
-                {"box_id": box.id, "box": box.name, "upgrade_id": upgrade.id, "canary": canary}
-            )
-        except (UpgradeBusyError, UpgradeRefused) as exc:
-            report.append({"box_id": box.id, "box": box.name, "skipped": str(exc)})
-    if not canaries:
-        _release_clients(store, rollout)
+        answer = asked[box.id]
+        if isinstance(answer, UpgradeBusyError):
+            report.append({"box_id": box.id, "box": box.name, "skipped": str(answer)})
+            continue
+        upgrade, created = answer
+        if created:
+            _note_requested(store, upgrade)
+        report.append(
+            {"box_id": box.id, "box": box.name, "upgrade_id": upgrade.id, "canary": canary}
+        )
     return rollout, report
 
 

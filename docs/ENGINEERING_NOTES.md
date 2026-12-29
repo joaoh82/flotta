@@ -370,7 +370,10 @@ fix the note.
   stranded by a restart is retried up to `MAX_ATTEMPTS`. A **rollout**
   (`/api/rollouts`, and what `/api/hermes/update` ends in) queues every agent,
   the default org's first; the others wait (`waiting = "canary"`) until those
-  pass, and one that does not pass stops it. **Staging first:**
+  pass, and one that does not pass stops it. The rollout and its agents'
+  requests are stored in one transaction (`store.start_rollout`, FLOTTA-333): a
+  sweep that met the rollout first took "no canaries" for "all passed".
+  **Staging first:**
   `$FLOTTA_IMAGES_STAGED_IN` (production only) accepts only an image whose tag
   names its commit and Hermes (`box/image.image_label`, set by `fly-up` and
   `images.build_box_image`) and whose commit has a green `staging` status.
