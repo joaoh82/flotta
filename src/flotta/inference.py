@@ -109,6 +109,10 @@ GATEWAY_PROVIDER = "flotta-gateway"
 _CACHED_FAMILIES = ("claude", "kimi", "moonshot")
 
 
+#: The variable a box holds its gateway token in (`flotta.provision` sets it).
+GATEWAY_KEY_ENV = "FLOTTA_API_KEY"
+
+
 def gateway_provider(model: str, base_url: str) -> dict[str, Any]:
     """The `providers:` entry for a gateway in front of OpenRouter (FLOTTA-90).
 
@@ -120,8 +124,19 @@ def gateway_provider(model: str, base_url: str) -> dict[str, Any]:
     live catalogue for the rest, and says some routes answer 400 to it.
 
     This is a copy of Hermes's rule, so it can drift: re-check at a Hermes bump.
+
+    **`key_env` is what a reopened conversation calls with (FLOTTA-338).** A new
+    conversation takes its key from `model:`. A reopened one takes this entry's,
+    out of Hermes's credential pool. A budget's 402 marks the pool's only key as
+    used up until the budget resets, whoever raises it meanwhile, and an entry
+    that names no key then sends a placeholder: a 401 on every message. The name
+    of the variable and not its value, so the key is not on disk twice.
     """
-    provider: dict[str, Any] = {"api": base_url, "transport": "openai_chat"}
+    provider: dict[str, Any] = {
+        "api": base_url,
+        "transport": "openai_chat",
+        "key_env": GATEWAY_KEY_ENV,
+    }
     name = model.lower()
     if any(family in name for family in _CACHED_FAMILIES):
         provider["models"] = {model: {"prompt_caching": True}}
