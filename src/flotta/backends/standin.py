@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -332,9 +333,11 @@ async def _socket(request: web.Request) -> web.StreamResponse:
                 # answers no ping either, and the door gives it up.
                 live_id = str(frame["params"]["session_id"])
                 agent.working.add(live_id)
-                task = asyncio.create_task(_work(agent, ws, live_id, steps))
+                task = asyncio.create_task(_work(ws, steps))
                 slow.add(task)
                 task.add_done_callback(slow.discard)
+                # Here, not in the task: one cancelled before it began runs nothing of its own.
+                task.add_done_callback(lambda _, live_id=live_id: agent.working.discard(live_id))
             else:
                 await _send(ws, steps)
     finally:
@@ -357,14 +360,10 @@ async def _send(ws: web.WebSocketResponse, steps: list[Step]) -> None:
             await asyncio.sleep(0)
 
 
-async def _work(agent: Agent, ws: web.WebSocketResponse, live_id: str, steps: list[Step]) -> None:
-    """A turn that takes its time, and is the agent's until it ends or its socket does."""
-    try:
+async def _work(ws: web.WebSocketResponse, steps: list[Step]) -> None:
+    """A turn that takes its time, until it ends or its socket does."""
+    with contextlib.suppress(ConnectionError):  # The page went away; so did its turn.
         await _send(ws, steps)
-    except ConnectionError:
-        pass  # The page went away; so did its turn.
-    finally:
-        agent.working.discard(live_id)
 
 
 def _streamed(text: str, live_id: str) -> list[str]:

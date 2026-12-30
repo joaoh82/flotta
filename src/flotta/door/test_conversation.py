@@ -1381,9 +1381,12 @@ def test_an_old_failure_is_not_in_a_reopened_conversation():
 def test_a_reopened_conversation_says_as_much_of_a_failure_as_the_live_one(about, code):
     """FLOTTA-337: or it offers to carry on where that cannot help."""
     messages = [{"role": "assistant", "text": "It didn't finish.", "display_metadata": about}]
-    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"messages": messages}})
-    kept = json.loads(_run(_gate().from_box(frame)))["result"]["messages"][0]
-    assert kept["display_metadata"] == ({"error_surface": {"code": code}} if code else {})
+    result = {"messages": messages, "inflight": {"status": "error", **about}}
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": result})
+    kept = json.loads(_run(_gate().from_box(frame)))["result"]
+    said = {"error_surface": {"code": code}} if code else {}
+    assert kept["messages"][0]["display_metadata"] == said
+    assert kept["inflight"] == {"status": "error", **said}
 
 
 @pytest.mark.parametrize(

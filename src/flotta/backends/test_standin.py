@@ -655,6 +655,15 @@ def test_it_is_working_and_still_answers_until_its_turn_ends_or_its_page_goes(tm
             await asyncio.sleep(0.02)
         else:
             pytest.fail("a turn outlived its page")
+        # Gone before the turn took its first step, too.
+        gone = await _socket(http)
+        live = (await _call(gone, 1, "session.create"))["result"]["session_id"]
+        params = {"session_id": live, "text": "!work 30"}
+        submit = {"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": params}
+        await gone.send_str(json.dumps(submit))
+        await gone.close()
+        await asyncio.sleep(0.2)
+        assert await status(other, 80, live) == "idle"
         # And a turn that ends says so itself.
         live = (await _call(other, 90, "session.create"))["result"]["session_id"]
         await _turn(other, 91, live, "!work 0.1")
