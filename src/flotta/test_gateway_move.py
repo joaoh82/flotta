@@ -191,6 +191,18 @@ def test_reasoning_is_not_forced_on_models_it_might_400_on(model):
     assert "extra_body" not in gateway_provider(model, f"{GATEWAY}/v1")
 
 
+def test_a_reopened_conversation_can_find_the_key_after_a_budget_s_402(tmp_path):
+    """Hermes benches the pool's only key until the budget resets, and a reopened
+    conversation then has only this entry to take one from (FLOTTA-338)."""
+    secrets, _ = fleet_secrets(_env(), box_id="b-1")
+    apply(tmp_path, secrets)
+    written = _everything_written(tmp_path)
+    named = yaml.safe_load(written)["providers"][GATEWAY_PROVIDER]["key_env"]
+    assert secrets[named].strip()
+    # Named, not copied: the token is on disk once, in `model:`.
+    assert written.count(secrets[named]) == 1
+
+
 def test_the_box_writes_that_provider_when_the_gateway_fronts_openrouter(tmp_path):
     secrets, _ = fleet_secrets(_env(), box_id="b-1")
     assert secrets["FLOTTA_GATEWAY_UPSTREAM"] == "openrouter"

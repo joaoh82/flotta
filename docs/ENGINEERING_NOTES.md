@@ -977,6 +977,14 @@ fix the note.
   (`just gateway-smoke`). **Moving a box onto it moves Hermes off OpenRouter's URL**,
   and Hermes gates some behaviour on that URL (FLOTTA-90 has the list).
 
+- **A 402 from the gateway outlives the budget that caused it, inside Hermes (FLOTTA-338).**
+  Hermes files the agent's key in a pool of its own (`auth.json`) and marks it used up
+  until the reset date the refusal names. A new conversation reads its key from `model:`
+  and works; a reopened one asks the `flotta-gateway` provider, and one that names no key
+  then sends the placeholder `no-key-required`, a 401 on every message whatever the budget
+  is raised to. So that provider names its variable (`key_env`). Check a budget change on
+  a conversation **reopened after a restart**, never only on a new one.
+
 - **A budget check that fails open is the bug M13.3 exists not to have (FLOTTA-89).**
   The gateway turns any exception from `flotta.budgets.check_budgets`, and any store
   it cannot read, into a refusal; nothing forwards on an error. **It is not cached,** so
