@@ -249,7 +249,8 @@ fix the note.
   Scripted turns try a client against what a model does, for $0: `!tool`
   (a terminal command), `!approve` (a v2026.9.14 `approval` request,
   answered by id, then run or not), `!share` (a reply naming two files by their
-  box paths, which the real guard publishes) and `!share approve`.
+  box paths, which the real guard publishes), `!share approve`, `!work` (45 seconds of
+  tools, or `!work <seconds>`) and `!fail` (a turn that dies, keeping Hermes's row).
 - **The operator can look at an agency as its owner, and change nothing (M12.9).**
   `POST /api/orgs/{id}/view-as`, from the operator's own session (a person in
   the default org who is not one client's: `store.is_operator`), answers a

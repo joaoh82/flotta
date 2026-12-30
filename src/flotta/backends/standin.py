@@ -149,6 +149,20 @@ APPROVE_TRIGGER = "!approve"
 #: did to a client on 2026-12-14, and the box's own guard publishes them;
 #: `!share approve` publishes the page with `flotta-share --approve` (FLOTTA-316).
 SHARE_TRIGGER = "!share"
+#: `!work` takes its time (`!work 60` for a minute; 45 seconds unless told), so a
+#: page can be seen waiting on an agent at work. `!fail` begins the same way and
+#: dies, leaving the row Hermes leaves where a turn failed (FLOTTA-337). A turn is
+#: its own socket's here, so a page reloaded during `!work` finds it gone.
+WORK_TRIGGER = "!work"
+FAIL_TRIGGER = "!fail"
+WORK_SECONDS = 45.0
+#: Hermes's `PARTIAL_FAILED_TURN_NOTICE` and `FAILED_TURN_DISPLAY_KIND`, word for word.
+FAILED_TURN_NOTICE = (
+    "This turn did not complete. Some actions may already have run; verify their effects "
+    "before resending."
+)
+FAILED_TURN_KIND = "failed_turn"
+FAILED_TURN_ERROR = "HTTP 500: the stand-in was asked to fail."
 #: A reference in a prompt, quoted when the path has a space, as Hermes writes one.
 FILE_REF = re.compile(r"""@file:(?:"([^"\n]+)"|(\S+))""")
 #: uvicorn's default `ws_max_size`, which is what the door runs with.
@@ -306,6 +320,9 @@ async def _socket(request: web.Request) -> web.StreamResponse:
         if not isinstance(frame, dict):
             continue
         for step in _answer(agent, frame):
+            if isinstance(step, float):
+                await asyncio.sleep(step)
+                continue
             # Work that takes a moment is off the loop, with what it says next.
             frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
             for out in frames:
@@ -362,6 +379,44 @@ def _finish(agent: Agent, stored_id: str, live_id: str, answer: str) -> list[str
         *_streamed(answer, live_id),
         _event("message.complete", {"text": answer, "status": "complete"}, live_id),
     ]
+
+
+def _step(live_id: str, tool: str, context: str, seconds: float) -> list[str | float]:
+    """One tool that takes `seconds`: started now, finished after them."""
+    about = {"tool_id": f"call_{secrets.token_hex(6)}", "name": tool, "args": {}}
+    result = {"error": None, "exit_code": 0, "output": ""}
+    return [
+        _event("tool.start", {**about, "context": context}, live_id),
+        float(seconds),
+        _event("tool.complete", {**about, "duration_s": seconds, "result": result}, live_id),
+    ]
+
+
+def _fail(agent: Agent, stored_id: str, live_id: str) -> list[str]:
+    """End a turn as Hermes ends one that failed: its own row kept, and the error said once."""
+    surface = {"layer": "provider", "code": "server_error", "retryable": True}
+    sessions = agent.load()
+    if stored_id in sessions:
+        sessions[stored_id]["messages"].append(
+            {
+                "role": "assistant",
+                "text": FAILED_TURN_NOTICE,
+                "timestamp": time.time(),
+                "display_kind": FAILED_TURN_KIND,
+                "display_metadata": {"error": FAILED_TURN_ERROR, "error_surface": surface},
+            }
+        )
+        agent.save(sessions)
+    ended = {"text": FAILED_TURN_ERROR, "status": "error", "error_surface": surface}
+    return [_event("message.complete", ended, live_id)]
+
+
+def _work_seconds(text: str) -> float:
+    """How long `!work` was asked to take, held to ten minutes."""
+    try:
+        return min(max(float(text.split()[1]), 0.0), 600.0)
+    except (IndexError, ValueError):
+        return WORK_SECONDS
 
 
 def _answered(agent: Agent, rid: str, result: Any) -> list[str]:
@@ -490,9 +545,9 @@ def _share(agent: Agent, stored_id: str, live_id: str, *, approve: bool) -> list
     return [*_streamed(said, live_id), complete]
 
 
-def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list[str]]]:
+def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | float | Callable[[], list[str]]]:
     """Every frame one request produces, in the order they are sent; a callable
-    is work to do first, for the frames it answers with."""
+    is work to do first, for the frames it answers with, and a float a wait in seconds."""
     rid = frame.get("id")
     method = frame.get("method")
     params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
@@ -631,6 +686,23 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list
         if text.strip().startswith(SHARE_TRIGGER):
             approve = text.strip().removeprefix(SHARE_TRIGGER).strip() == "approve"
             return [*started, lambda: _share(agent, stored_id, live_id, approve=approve)]
+        if text.strip().startswith(WORK_TRIGGER):
+            seconds = _work_seconds(text)
+            return [
+                *started,
+                *_streamed("Let me look at the project first.", live_id),
+                *_step(live_id, "read_file", "src/contract.py", seconds * 0.1),
+                *_step(live_id, "patch", "src/contract.py", seconds * 0.1),
+                *_step(live_id, "terminal", "npm test", seconds * 0.8),
+                lambda: _finish(agent, stored_id, live_id, "Done: the change is in and tested."),
+            ]
+        if text.strip().startswith(FAIL_TRIGGER):
+            return [
+                *started,
+                *_streamed("Let me start on that.", live_id),
+                *_step(live_id, "patch", "src/contract.py", 2.0),
+                lambda: _fail(agent, stored_id, live_id),
+            ]
         if text.strip().startswith(TOOL_TRIGGER):
             return [
                 *started,
