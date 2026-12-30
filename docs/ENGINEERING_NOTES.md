@@ -398,6 +398,8 @@ fix the note.
   v0.23 the image finds Chromium through PM's store (`fly/screen_tools.py`),
   and from v1.0 `box/hermes_compat.py` keeps `hermes serve`'s socket in the
   process (`dashboard.sessions: legacy`), or the door's socket closes 4513.
+  It also turns off `desktop.auto_continue`, which runs a turn a stopped machine
+  cut short again by itself: a person asks for that (FLOTTA-337).
 - **"Needs you on the screen" is a handoff, and a run waits for one parked (FLOTTA-213,
   migration 36).** Hermes has no pause-for-a-person tool, so an agent with a
   screen runs `flotta-handoff "<why>" [--url]` (the `flotta-screen` skill, offered

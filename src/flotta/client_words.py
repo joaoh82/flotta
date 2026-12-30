@@ -138,8 +138,15 @@ def _answer(raw: str, parsed: dict[str, Any]) -> str:
             changed = True
         about = message.get("display_metadata")
         if isinstance(about, dict) and any(key in about for key in _FAILURE_METADATA):
-            message["display_metadata"] = {
-                k: v for k, v in about.items() if k not in _FAILURE_METADATA
-            }
+            kept = {k: v for k, v in about.items() if k not in _FAILURE_METADATA}
+            # The code the live end of the turn had, so a page opened later knows
+            # as much: whether carrying on could help (FLOTTA-337).
+            surface = about.get("error_surface")
+            code = surface.get("code") if isinstance(surface, dict) else None
+            if says_used_up(str(about.get("error") or "")):
+                kept["error_surface"] = {"code": ALLOWANCE_CODE}
+            elif isinstance(code, str) and code in _CODES_KEPT:
+                kept["error_surface"] = {"code": code}
+            message["display_metadata"] = kept
             changed = True
     return json.dumps(parsed) if changed else raw

@@ -7,7 +7,13 @@ from pathlib import Path
 import yaml
 
 from flotta.box import hermes_compat
-from flotta.box.hermes_compat import LAUNCHER_FILE, RELAY_FILE, apply, settle
+from flotta.box.hermes_compat import (
+    AUTO_CONTINUE_FILE,
+    LAUNCHER_FILE,
+    RELAY_FILE,
+    apply,
+    settle,
+)
 
 ARGS = "--no-sandbox,--disable-dev-shm-usage,--disk-cache-dir=/var/cache/flotta-chromium"
 
@@ -92,3 +98,20 @@ def test_the_entrypoint_runs_it_before_hermes_serve():
     entry = (Path(hermes_compat.__file__).parents[3] / "fly" / "box_entrypoint.sh").read_text()
     step = entry.index("-m flotta.box.hermes_compat")
     assert step < entry.index("hermes serve", step)
+
+
+def test_an_interrupted_turn_is_not_run_again_by_itself(tmp_path):
+    """FLOTTA-337: carrying on is a person's to ask for."""
+    home = _home(tmp_path, {"desktop": {"ssh_path": "x"}})
+    src = _hermes(tmp_path, AUTO_CONTINUE_FILE)
+    assert "desktop.auto_continue.enabled: false" in apply(home, src=src, env={})
+    assert _read(home)["desktop"] == {"ssh_path": "x", "auto_continue": {"enabled": False}}
+    assert "already set" in apply(home, src=src, env={})
+
+
+def test_running_it_again_is_left_on_where_somebody_turned_it_on():
+    for config in ({"desktop": {"auto_continue": {"enabled": True}}}, {"desktop": "odd"}):
+        settled, notes = settle(
+            config, relays=False, launcher=False, browser_args=None, continues=True
+        )
+        assert settled == config and notes == []

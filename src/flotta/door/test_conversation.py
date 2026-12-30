@@ -1371,6 +1371,22 @@ def test_an_old_failure_is_not_in_a_reopened_conversation():
 
 
 @pytest.mark.parametrize(
+    ("about", "code"),
+    [
+        ({"error": LEAKED, "error_surface": {"code": "upstream_blocked"}}, "upstream_blocked"),
+        ({"error": LEAKED, "error_surface": {"code": "server_error", "message": LEAKED}}, None),
+        ({"error": "HTTP 402: EUR 10 a month is used up: EUR 10.02"}, client_words.ALLOWANCE_CODE),
+    ],
+)
+def test_a_reopened_conversation_says_as_much_of_a_failure_as_the_live_one(about, code):
+    """FLOTTA-337: or it offers to carry on where that cannot help."""
+    messages = [{"role": "assistant", "text": "It didn't finish.", "display_metadata": about}]
+    frame = json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"messages": messages}})
+    kept = json.loads(_run(_gate().from_box(frame)))["result"]["messages"][0]
+    assert kept["display_metadata"] == ({"error_surface": {"code": code}} if code else {})
+
+
+@pytest.mark.parametrize(
     ("said", "read"),
     [
         (f"[the run failed] {LEAKED}", client_words.NOT_FINISHED),
