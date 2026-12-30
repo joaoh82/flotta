@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from flotta.backends import standin
 from flotta.backends.standin import (
     INSTRUCTIONS_ENV,
     METHOD_NOT_FOUND,
@@ -592,3 +594,79 @@ def test_it_shares_what_it_made_with_the_code_a_box_runs(tmp_path, monkeypatch, 
     _run(test, tmp_path)
     assert len(sent) == (1 if "approve" in text else 2)
     assert ("approve=1" in sent[0]) == ("approve" in text)
+
+
+def test_it_takes_its_time_and_says_what_it_does(tmp_path):
+    async def test(http):
+        ws = await _socket(http)
+        live = (await _call(ws, 1, "session.create"))["result"]["session_id"]
+        began = time.monotonic()
+        _, events = await _turn(ws, 2, live, "!work 0.5")
+        assert time.monotonic() - began >= 0.5
+        assert [e["payload"]["name"] for e in events if e["type"] == "tool.start"] == [
+            "read_file",
+            "patch",
+            "terminal",
+        ]
+        assert events[-1]["payload"]["status"] == "complete"
+
+    _run(test, tmp_path)
+
+
+def test_a_turn_it_fails_is_kept_as_hermes_keeps_one(tmp_path):
+    async def test(http):
+        ws = await _socket(http)
+        created = (await _call(ws, 1, "session.create"))["result"]
+        _, events = await _turn(ws, 2, created["session_id"], "!fail")
+        assert events[-1]["payload"]["status"] == "error"
+        resumed = await _call(ws, 3, "session.resume", {"session_id": created["stored_session_id"]})
+        kept = resumed["result"]["messages"][-1]
+        assert kept["role"] == "assistant" and kept["display_kind"] == "failed_turn"
+        assert kept["display_metadata"]["error"] == standin.FAILED_TURN_ERROR
+
+    _run(test, tmp_path)
+
+
+def test_how_long_it_works_is_bounded():
+    assert standin._work_seconds("!work") == standin.WORK_SECONDS
+    assert standin._work_seconds("!work soon") == standin.WORK_SECONDS
+    assert standin._work_seconds("!work 99999") == 600
+
+
+def test_it_is_working_and_still_answers_until_its_turn_ends_or_its_page_goes(tmp_path):
+    async def status(ws, rid, live):
+        rows = (await _call(ws, rid, "session.active_list"))["result"]["sessions"]
+        return next(row["status"] for row in rows if row["id"] == live)
+
+    async def test(http):
+        ws, other = await _socket(http), await _socket(http)
+        live = (await _call(ws, 1, "session.create"))["result"]["session_id"]
+        work = {"session_id": live, "text": "!work 30"}
+        assert "result" in await _call(ws, 2, "prompt.submit", work)
+        # On its own socket, which is still read, and on another's.
+        assert await status(ws, 3, live) == "working"
+        assert await status(other, 1, live) == "working"
+        busy = await _call(ws, 4, "prompt.submit", {"session_id": live, "text": "hello"})
+        assert busy["error"]["code"] == standin.SESSION_BUSY
+        await ws.close()
+        for attempt in range(50):
+            if await status(other, 2 + attempt, live) == "idle":
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("a turn outlived its page")
+        # Gone before the turn took its first step, too.
+        gone = await _socket(http)
+        live = (await _call(gone, 1, "session.create"))["result"]["session_id"]
+        params = {"session_id": live, "text": "!work 30"}
+        submit = {"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": params}
+        await gone.send_str(json.dumps(submit))
+        await gone.close()
+        await asyncio.sleep(0.2)
+        assert await status(other, 80, live) == "idle"
+        # And a turn that ends says so itself.
+        live = (await _call(other, 90, "session.create"))["result"]["session_id"]
+        await _turn(other, 91, live, "!work 0.1")
+        assert await status(other, 92, live) == "idle"
+
+    _run(test, tmp_path)

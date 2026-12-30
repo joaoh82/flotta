@@ -249,7 +249,8 @@ fix the note.
   Scripted turns try a client against what a model does, for $0: `!tool`
   (a terminal command), `!approve` (a v2026.9.14 `approval` request,
   answered by id, then run or not), `!share` (a reply naming two files by their
-  box paths, which the real guard publishes) and `!share approve`.
+  box paths, which the real guard publishes), `!share approve`, `!work` (45 seconds of
+  tools, or `!work <seconds>`) and `!fail` (a turn that dies, keeping Hermes's row).
 - **The operator can look at an agency as its owner, and change nothing (M12.9).**
   `POST /api/orgs/{id}/view-as`, from the operator's own session (a person in
   the default org who is not one client's: `store.is_operator`), answers a
@@ -397,6 +398,8 @@ fix the note.
   v0.23 the image finds Chromium through PM's store (`fly/screen_tools.py`),
   and from v1.0 `box/hermes_compat.py` keeps `hermes serve`'s socket in the
   process (`dashboard.sessions: legacy`), or the door's socket closes 4513.
+  It also turns off `desktop.auto_continue`, which runs a turn a stopped machine
+  cut short again by itself: a person asks for that (FLOTTA-337).
 - **"Needs you on the screen" is a handoff, and a run waits for one parked (FLOTTA-213,
   migration 36).** Hermes has no pause-for-a-person tool, so an agent with a
   screen runs `flotta-handoff "<why>" [--url]` (the `flotta-screen` skill, offered

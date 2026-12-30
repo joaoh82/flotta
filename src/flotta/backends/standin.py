@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -90,6 +91,7 @@ TICKET_TTL_S = 30
 METHOD_NOT_FOUND = -32601
 #: What Hermes answers a `prompt.submit` naming a session it does not hold.
 SESSION_NOT_FOUND = 4001
+SESSION_BUSY = 4009
 #: What Hermes's `config.set` answers a key it has no setter for.
 UNKNOWN_CONFIG_KEY = 4002
 
@@ -149,6 +151,22 @@ APPROVE_TRIGGER = "!approve"
 #: did to a client on 2026-12-14, and the box's own guard publishes them;
 #: `!share approve` publishes the page with `flotta-share --approve` (FLOTTA-316).
 SHARE_TRIGGER = "!share"
+#: `!work` takes its time (`!work 60` for a minute; 45 seconds unless told), so a
+#: page can be seen waiting on an agent at work. `!fail` begins the same way and
+#: dies, leaving the row Hermes leaves where a turn failed (FLOTTA-337). A turn is
+#: its own socket's here, so a page reloaded during `!work` finds it gone.
+WORK_TRIGGER = "!work"
+FAIL_TRIGGER = "!fail"
+WORK_SECONDS = 45.0
+#: Hermes's `PARTIAL_FAILED_TURN_NOTICE` and `FAILED_TURN_DISPLAY_KIND`, word for word.
+FAILED_TURN_NOTICE = (
+    "This turn did not complete. Some actions may already have run; verify their effects "
+    "before resending."
+)
+FAILED_TURN_KIND = "failed_turn"
+FAILED_TURN_ERROR = "HTTP 500: the stand-in was asked to fail."
+#: A frame to send, seconds to wait, or work to do first for the frames it answers with.
+Step = str | float | Callable[[], list[str]]
 #: A reference in a prompt, quoted when the path has a space, as Hermes writes one.
 FILE_REF = re.compile(r"""@file:(?:"([^"\n]+)"|(\S+))""")
 #: uvicorn's default `ws_max_size`, which is what the door runs with.
@@ -182,6 +200,8 @@ class Agent:
         #: An approval asked and not yet answered: its request id -> (live id, stored id).
         self.asked: dict[str, tuple[str, str]] = {}
         self.attachments = home / "hermes" / "attachments"
+        #: The live ids with a turn that is taking its time (`!work`, `!fail`).
+        self.working: set[str] = set()
         #: Images waiting for the next `prompt.submit`: live id -> paths.
         self.images: dict[str, list[str]] = {}
 
@@ -296,24 +316,54 @@ async def _socket(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
     request.app[SOCKETS].add(ws)
     await ws.send_str(_event("gateway.ready", {"skin": {}, "change_events": True, "standin": True}))
-    async for message in ws:
-        if message.type is not WSMsgType.TEXT:
-            break
-        try:
-            frame = json.loads(message.data)
-        except ValueError:
-            continue
-        if not isinstance(frame, dict):
-            continue
-        for step in _answer(agent, frame):
-            # Work that takes a moment is off the loop, with what it says next.
-            frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
-            for out in frames:
-                await ws.send_str(out)
-                # A beat between frames, so a client sees a stream rather than one
-                # burst: that is the shape it has to handle on a real box.
-                await asyncio.sleep(0)
+    slow: set[asyncio.Task[None]] = set()
+    try:
+        async for message in ws:
+            if message.type is not WSMsgType.TEXT:
+                break
+            try:
+                frame = json.loads(message.data)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            steps = _answer(agent, frame)
+            if any(isinstance(step, float) for step in steps):
+                # Beside the loop, which must keep reading: a socket nobody reads
+                # answers no ping either, and the door gives it up.
+                live_id = str(frame["params"]["session_id"])
+                agent.working.add(live_id)
+                task = asyncio.create_task(_work(ws, steps))
+                slow.add(task)
+                task.add_done_callback(slow.discard)
+                # Here, not in the task: one cancelled before it began runs nothing of its own.
+                task.add_done_callback(lambda _, live_id=live_id: agent.working.discard(live_id))
+            else:
+                await _send(ws, steps)
+    finally:
+        for task in slow:
+            task.cancel()
     return ws
+
+
+async def _send(ws: web.WebSocketResponse, steps: list[Step]) -> None:
+    for step in steps:
+        if isinstance(step, float):
+            await asyncio.sleep(step)
+            continue
+        # Work that takes a moment is off the loop, with what it says next.
+        frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
+        for out in frames:
+            await ws.send_str(out)
+            # A beat between frames, so a client sees a stream rather than one
+            # burst: that is the shape it has to handle on a real box.
+            await asyncio.sleep(0)
+
+
+async def _work(ws: web.WebSocketResponse, steps: list[Step]) -> None:
+    """A turn that takes its time, until it ends or its socket does."""
+    with contextlib.suppress(ConnectionError):  # The page went away; so did its turn.
+        await _send(ws, steps)
 
 
 def _streamed(text: str, live_id: str) -> list[str]:
@@ -362,6 +412,44 @@ def _finish(agent: Agent, stored_id: str, live_id: str, answer: str) -> list[str
         *_streamed(answer, live_id),
         _event("message.complete", {"text": answer, "status": "complete"}, live_id),
     ]
+
+
+def _step(live_id: str, tool: str, context: str, seconds: float) -> list[str | float]:
+    """One tool that takes `seconds`: started now, finished after them."""
+    about = {"tool_id": f"call_{secrets.token_hex(6)}", "name": tool, "args": {}}
+    result = {"error": None, "exit_code": 0, "output": ""}
+    return [
+        _event("tool.start", {**about, "context": context}, live_id),
+        float(seconds),
+        _event("tool.complete", {**about, "duration_s": seconds, "result": result}, live_id),
+    ]
+
+
+def _fail(agent: Agent, stored_id: str, live_id: str) -> list[str]:
+    """End a turn as Hermes ends one that failed: its own row kept, and the error said once."""
+    surface = {"layer": "provider", "code": "server_error", "retryable": True}
+    sessions = agent.load()
+    if stored_id in sessions:
+        sessions[stored_id]["messages"].append(
+            {
+                "role": "assistant",
+                "text": FAILED_TURN_NOTICE,
+                "timestamp": time.time(),
+                "display_kind": FAILED_TURN_KIND,
+                "display_metadata": {"error": FAILED_TURN_ERROR, "error_surface": surface},
+            }
+        )
+        agent.save(sessions)
+    ended = {"text": FAILED_TURN_ERROR, "status": "error", "error_surface": surface}
+    return [_event("message.complete", ended, live_id)]
+
+
+def _work_seconds(text: str) -> float:
+    """How long `!work` was asked to take, held to ten minutes."""
+    try:
+        return min(max(float(text.split()[1]), 0.0), 600.0)
+    except (IndexError, ValueError):
+        return WORK_SECONDS
 
 
 def _answered(agent: Agent, rid: str, result: Any) -> list[str]:
@@ -490,9 +578,9 @@ def _share(agent: Agent, stored_id: str, live_id: str, *, approve: bool) -> list
     return [*_streamed(said, live_id), complete]
 
 
-def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list[str]]]:
+def _answer(agent: Agent, frame: dict[str, Any]) -> list[Step]:
     """Every frame one request produces, in the order they are sent; a callable
-    is work to do first, for the frames it answers with."""
+    is work to do first, for the frames it answers with, and a float a wait in seconds."""
     rid = frame.get("id")
     method = frame.get("method")
     params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
@@ -594,6 +682,8 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list
         stored_id = agent.live.get(live_id)
         if stored_id is None or stored_id not in sessions:
             return [_error(rid, SESSION_NOT_FOUND, f"session not found: {live_id}")]
+        if live_id in agent.working:
+            return [_error(rid, SESSION_BUSY, "session busy")]
         agent.unbuilt.discard(live_id)
         text = str(params.get("text") or "")
         messages = sessions[stored_id]["messages"]
@@ -631,6 +721,23 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list
         if text.strip().startswith(SHARE_TRIGGER):
             approve = text.strip().removeprefix(SHARE_TRIGGER).strip() == "approve"
             return [*started, lambda: _share(agent, stored_id, live_id, approve=approve)]
+        if text.strip().startswith(WORK_TRIGGER):
+            seconds = _work_seconds(text)
+            return [
+                *started,
+                *_streamed("Let me look at the project first.", live_id),
+                *_step(live_id, "read_file", "src/contract.py", seconds * 0.1),
+                *_step(live_id, "patch", "src/contract.py", seconds * 0.1),
+                *_step(live_id, "terminal", "npm test", seconds * 0.8),
+                lambda: _finish(agent, stored_id, live_id, "Done: the change is in and tested."),
+            ]
+        if text.strip().startswith(FAIL_TRIGGER):
+            return [
+                *started,
+                *_streamed("Let me start on that.", live_id),
+                *_step(live_id, "patch", "src/contract.py", 2.0),
+                lambda: _fail(agent, stored_id, live_id),
+            ]
         if text.strip().startswith(TOOL_TRIGGER):
             return [
                 *started,
@@ -698,12 +805,11 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | Callable[[], list
         return [_result(rid, {"detached": detached, "count": len(kept)})]
 
     if method == "session.active_list":
-        # A turn ends in the frame that starts it here, unless it asked for an approval.
-        waiting = {live_id for live_id, _stored_id in agent.asked.values()}
-        rows = [
-            {"id": live_id, "status": "waiting" if live_id in waiting else "idle"}
-            for live_id in agent.live
-        ]
+        # A turn ends in the frame that starts it here, unless it asked for an
+        # approval or is taking its time.
+        status = dict.fromkeys(agent.working, "working")
+        status |= {live_id: "waiting" for live_id, _stored_id in agent.asked.values()}
+        rows = [{"id": live_id, "status": status.get(live_id, "idle")} for live_id in agent.live]
         return [_result(rid, {"sessions": rows})]
 
     if rid is None:

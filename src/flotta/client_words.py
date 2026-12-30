@@ -110,6 +110,20 @@ def _event(raw: str, parsed: dict[str, Any]) -> str | None:
     return json.dumps({**parsed, "params": {**params, "payload": said}})
 
 
+def _without_error(failed: dict[str, Any]) -> dict[str, Any]:
+    """A failure Hermes kept, without its words. It keeps the code the live end of
+    the turn had, so a page opened later knows as much: whether carrying on could
+    help (FLOTTA-337)."""
+    kept = {k: v for k, v in failed.items() if k not in _FAILURE_METADATA}
+    surface = failed.get("error_surface")
+    code = surface.get("code") if isinstance(surface, dict) else None
+    if says_used_up(str(failed.get("error") or "")):
+        kept["error_surface"] = {"code": ALLOWANCE_CODE}
+    elif isinstance(code, str) and code in _CODES_KEPT:
+        kept["error_surface"] = {"code": code}
+    return kept
+
+
 def _answer(raw: str, parsed: dict[str, Any]) -> str:
     error = parsed.get("error")
     if error is not None:
@@ -122,7 +136,7 @@ def _answer(raw: str, parsed: dict[str, Any]) -> str:
     # Hermes's account of a turn that failed while nobody was connected.
     inflight = result.get("inflight") if isinstance(result, dict) else None
     if isinstance(inflight, dict) and any(key in inflight for key in _FAILURE_METADATA):
-        result["inflight"] = {k: v for k, v in inflight.items() if k not in _FAILURE_METADATA}
+        result["inflight"] = _without_error(inflight)
         changed = True
     messages = result.get("messages") if isinstance(result, dict) else None
     for message in messages if isinstance(messages, list) else []:
@@ -138,8 +152,6 @@ def _answer(raw: str, parsed: dict[str, Any]) -> str:
             changed = True
         about = message.get("display_metadata")
         if isinstance(about, dict) and any(key in about for key in _FAILURE_METADATA):
-            message["display_metadata"] = {
-                k: v for k, v in about.items() if k not in _FAILURE_METADATA
-            }
+            message["display_metadata"] = _without_error(about)
             changed = True
     return json.dumps(parsed) if changed else raw

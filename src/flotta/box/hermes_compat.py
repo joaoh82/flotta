@@ -24,6 +24,14 @@ newer Hermes never migrates, so the image's `AGENT_BROWSER_ARGS` (no sandbox as
 root, and Chromium's cache off the 1 GB volume) would reach nothing. It is
 copied into `browser.chromium_args` when nothing is there.
 
+## Interrupted work waits for a person
+
+When a machine stops in the middle of a turn, Hermes runs that turn again by
+itself for whoever opens the conversation within 15 minutes
+(`desktop.auto_continue`, on by default). It could repeat what was done, and
+spend, with nobody having asked. A page says the agent stopped and offers to
+carry on instead (FLOTTA-337), so it is off unless somebody set it.
+
 ## Only where this Hermes has the key
 
 Each key is written only when the Hermes in the image is one that reads it,
@@ -50,6 +58,9 @@ RELAY_FILE = "hermes_cli/web_server_session_relay.py"
 #: The file of a Hermes whose browser launcher reads `browser.chromium_args`.
 LAUNCHER_FILE = "browser/launcher.py"
 
+#: The file of a Hermes that runs an interrupted turn again by itself.
+AUTO_CONTINUE_FILE = "tui_gateway/session_auto_continue.py"
+
 SESSIONS_LEGACY = "legacy"
 BROWSER_ARGS_ENV = "AGENT_BROWSER_ARGS"
 
@@ -64,6 +75,7 @@ def settle(
     relays: bool,
     launcher: bool,
     browser_args: str | None,
+    continues: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """The config with what this Hermes needs, and a note for each change.
 
@@ -87,6 +99,14 @@ def settle(
         if wanted and isinstance(section, dict) and _empty(section.get("chromium_args")):
             config["browser"] = {**section, "chromium_args": wanted}
             notes.append(f"browser.chromium_args: {wanted}")
+    if continues:
+        section = config.get("desktop")
+        section = {} if section is None else section
+        auto = section.get("auto_continue") if isinstance(section, dict) else section
+        auto = {} if auto is None else auto
+        if isinstance(section, dict) and isinstance(auto, dict) and _empty(auto.get("enabled")):
+            config["desktop"] = {**section, "auto_continue": {**auto, "enabled": False}}
+            notes.append("desktop.auto_continue.enabled: false")
     return config, notes
 
 
@@ -110,7 +130,8 @@ def _apply(home: Path, *, src: Path | None, env: dict[str, str] | None) -> str:
     source = src or Path(environ.get(HERMES_SRC_ENV) or DEFAULT_HERMES_SRC)
     relays = (source / RELAY_FILE).is_file()
     launcher = (source / LAUNCHER_FILE).is_file()
-    if not relays and not launcher:
+    continues = (source / AUTO_CONTINUE_FILE).is_file()
+    if not relays and not launcher and not continues:
         return "hermes compat: nothing to do for this Hermes"
 
     path = home / "config.yaml"
@@ -122,7 +143,11 @@ def _apply(home: Path, *, src: Path | None, env: dict[str, str] | None) -> str:
         return f"hermes compat left alone: {path} is not a mapping"
 
     settled, notes = settle(
-        loaded, relays=relays, launcher=launcher, browser_args=environ.get(BROWSER_ARGS_ENV)
+        loaded,
+        relays=relays,
+        launcher=launcher,
+        browser_args=environ.get(BROWSER_ARGS_ENV),
+        continues=continues,
     )
     if not notes:
         return "hermes compat: already set"
