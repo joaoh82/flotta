@@ -631,3 +631,33 @@ def test_how_long_it_works_is_bounded():
     assert standin._work_seconds("!work") == standin.WORK_SECONDS
     assert standin._work_seconds("!work soon") == standin.WORK_SECONDS
     assert standin._work_seconds("!work 99999") == 600
+
+
+def test_it_is_working_and_still_answers_until_its_turn_ends_or_its_page_goes(tmp_path):
+    async def status(ws, rid, live):
+        rows = (await _call(ws, rid, "session.active_list"))["result"]["sessions"]
+        return next(row["status"] for row in rows if row["id"] == live)
+
+    async def test(http):
+        ws, other = await _socket(http), await _socket(http)
+        live = (await _call(ws, 1, "session.create"))["result"]["session_id"]
+        work = {"session_id": live, "text": "!work 30"}
+        assert "result" in await _call(ws, 2, "prompt.submit", work)
+        # On its own socket, which is still read, and on another's.
+        assert await status(ws, 3, live) == "working"
+        assert await status(other, 1, live) == "working"
+        busy = await _call(ws, 4, "prompt.submit", {"session_id": live, "text": "hello"})
+        assert busy["error"]["code"] == standin.SESSION_BUSY
+        await ws.close()
+        for attempt in range(50):
+            if await status(other, 2 + attempt, live) == "idle":
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("a turn outlived its page")
+        # And a turn that ends says so itself.
+        live = (await _call(other, 90, "session.create"))["result"]["session_id"]
+        await _turn(other, 91, live, "!work 0.1")
+        assert await status(other, 92, live) == "idle"
+
+    _run(test, tmp_path)

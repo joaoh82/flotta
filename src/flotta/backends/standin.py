@@ -90,6 +90,7 @@ TICKET_TTL_S = 30
 METHOD_NOT_FOUND = -32601
 #: What Hermes answers a `prompt.submit` naming a session it does not hold.
 SESSION_NOT_FOUND = 4001
+SESSION_BUSY = 4009
 #: What Hermes's `config.set` answers a key it has no setter for.
 UNKNOWN_CONFIG_KEY = 4002
 
@@ -163,6 +164,8 @@ FAILED_TURN_NOTICE = (
 )
 FAILED_TURN_KIND = "failed_turn"
 FAILED_TURN_ERROR = "HTTP 500: the stand-in was asked to fail."
+#: A frame to send, seconds to wait, or work to do first for the frames it answers with.
+Step = str | float | Callable[[], list[str]]
 #: A reference in a prompt, quoted when the path has a space, as Hermes writes one.
 FILE_REF = re.compile(r"""@file:(?:"([^"\n]+)"|(\S+))""")
 #: uvicorn's default `ws_max_size`, which is what the door runs with.
@@ -196,6 +199,8 @@ class Agent:
         #: An approval asked and not yet answered: its request id -> (live id, stored id).
         self.asked: dict[str, tuple[str, str]] = {}
         self.attachments = home / "hermes" / "attachments"
+        #: The live ids with a turn that is taking its time (`!work`, `!fail`).
+        self.working: set[str] = set()
         #: Images waiting for the next `prompt.submit`: live id -> paths.
         self.images: dict[str, list[str]] = {}
 
@@ -310,27 +315,56 @@ async def _socket(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
     request.app[SOCKETS].add(ws)
     await ws.send_str(_event("gateway.ready", {"skin": {}, "change_events": True, "standin": True}))
-    async for message in ws:
-        if message.type is not WSMsgType.TEXT:
-            break
-        try:
-            frame = json.loads(message.data)
-        except ValueError:
-            continue
-        if not isinstance(frame, dict):
-            continue
-        for step in _answer(agent, frame):
-            if isinstance(step, float):
-                await asyncio.sleep(step)
+    slow: set[asyncio.Task[None]] = set()
+    try:
+        async for message in ws:
+            if message.type is not WSMsgType.TEXT:
+                break
+            try:
+                frame = json.loads(message.data)
+            except ValueError:
                 continue
-            # Work that takes a moment is off the loop, with what it says next.
-            frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
-            for out in frames:
-                await ws.send_str(out)
-                # A beat between frames, so a client sees a stream rather than one
-                # burst: that is the shape it has to handle on a real box.
-                await asyncio.sleep(0)
+            if not isinstance(frame, dict):
+                continue
+            steps = _answer(agent, frame)
+            if any(isinstance(step, float) for step in steps):
+                # Beside the loop, which must keep reading: a socket nobody reads
+                # answers no ping either, and the door gives it up.
+                live_id = str(frame["params"]["session_id"])
+                agent.working.add(live_id)
+                task = asyncio.create_task(_work(agent, ws, live_id, steps))
+                slow.add(task)
+                task.add_done_callback(slow.discard)
+            else:
+                await _send(ws, steps)
+    finally:
+        for task in slow:
+            task.cancel()
     return ws
+
+
+async def _send(ws: web.WebSocketResponse, steps: list[Step]) -> None:
+    for step in steps:
+        if isinstance(step, float):
+            await asyncio.sleep(step)
+            continue
+        # Work that takes a moment is off the loop, with what it says next.
+        frames = [step] if isinstance(step, str) else await asyncio.to_thread(step)
+        for out in frames:
+            await ws.send_str(out)
+            # A beat between frames, so a client sees a stream rather than one
+            # burst: that is the shape it has to handle on a real box.
+            await asyncio.sleep(0)
+
+
+async def _work(agent: Agent, ws: web.WebSocketResponse, live_id: str, steps: list[Step]) -> None:
+    """A turn that takes its time, and is the agent's until it ends or its socket does."""
+    try:
+        await _send(ws, steps)
+    except ConnectionError:
+        pass  # The page went away; so did its turn.
+    finally:
+        agent.working.discard(live_id)
 
 
 def _streamed(text: str, live_id: str) -> list[str]:
@@ -545,7 +579,7 @@ def _share(agent: Agent, stored_id: str, live_id: str, *, approve: bool) -> list
     return [*_streamed(said, live_id), complete]
 
 
-def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | float | Callable[[], list[str]]]:
+def _answer(agent: Agent, frame: dict[str, Any]) -> list[Step]:
     """Every frame one request produces, in the order they are sent; a callable
     is work to do first, for the frames it answers with, and a float a wait in seconds."""
     rid = frame.get("id")
@@ -649,6 +683,8 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | float | Callable[
         stored_id = agent.live.get(live_id)
         if stored_id is None or stored_id not in sessions:
             return [_error(rid, SESSION_NOT_FOUND, f"session not found: {live_id}")]
+        if live_id in agent.working:
+            return [_error(rid, SESSION_BUSY, "session busy")]
         agent.unbuilt.discard(live_id)
         text = str(params.get("text") or "")
         messages = sessions[stored_id]["messages"]
@@ -770,12 +806,11 @@ def _answer(agent: Agent, frame: dict[str, Any]) -> list[str | float | Callable[
         return [_result(rid, {"detached": detached, "count": len(kept)})]
 
     if method == "session.active_list":
-        # A turn ends in the frame that starts it here, unless it asked for an approval.
-        waiting = {live_id for live_id, _stored_id in agent.asked.values()}
-        rows = [
-            {"id": live_id, "status": "waiting" if live_id in waiting else "idle"}
-            for live_id in agent.live
-        ]
+        # A turn ends in the frame that starts it here, unless it asked for an
+        # approval or is taking its time.
+        status = dict.fromkeys(agent.working, "working")
+        status |= {live_id: "waiting" for live_id, _stored_id in agent.asked.values()}
+        rows = [{"id": live_id, "status": status.get(live_id, "idle")} for live_id in agent.live]
         return [_result(rid, {"sessions": rows})]
 
     if rid is None:
